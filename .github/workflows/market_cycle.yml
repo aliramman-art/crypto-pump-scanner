@@ -1,3 +1,4 @@
+
 name: Market Cycle Detector
 
 on:
@@ -15,7 +16,8 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -26,33 +28,37 @@ jobs:
           python-version: "3.11"
 
       - name: Restore detector state
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
-          path: market_cycle_state.db
-          key: market-cycle-state-${{ github.ref_name }}-${{ github.run_id }}
+          path: market_cycle_state.json
+          key: market-cycle-state-${{ github.run_id }}
           restore-keys: |
-            market-cycle-state-${{ github.ref_name }}-
+            market-cycle-state-
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests matplotlib
+          pip install requests pandas matplotlib
 
-      - name: Run market cycle detector
+      - name: Run Market Cycle Detector
         env:
-          KRAKEN_SYMBOL: PF_XAUTUSD
-          KRAKEN_TIMEFRAME: 5m
-          KRAKEN_CONFIRM_TIMEFRAME: 15m
-          CANDLE_LIMIT: 240
-          PIVOT_WINDOW: 3
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python market_cycle_detector.py
+          PYTHONUNBUFFERED: "1"
+        run: python -u market_cycle_detector.py
 
-      - name: Upload chart
-        if: always() && hashFiles('market_cycle.png') != ''
-        uses: actions/upload-artifact@v4
+      - name: Save detector state
+        uses: actions/cache/save@v4
+        if: always() && hashFiles('market_cycle_state.json') != ''
         with:
-          name: market-cycle-chart
-          path: market_cycle.png
+          path: market_cycle_state.json
+          key: market-cycle-state-${{ github.run_id }}
+
+      - name: Upload market charts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: market-cycle-charts-${{ github.run_number }}
+          path: market_cycle_charts/
+          if-no-files-found: warn
           retention-days: 7
