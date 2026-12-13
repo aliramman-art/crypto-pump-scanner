@@ -18,7 +18,7 @@ from matplotlib.patches import Rectangle
 # NDS POSITIVE CYCLE MONITOR
 # BTC: XBTUSDT - Kraken Spot
 # GOLD: PF_XAUUSD - Kraken Futures
-# TIMEFRAME: 1 MINUTE
+# TIMEFRAMES: 5 MINUTES / 15 MINUTES / 1 HOUR
 # RUN: EVERY 5 MINUTES
 # PAPER / ANALYSIS ONLY - NO ORDERS
 # ============================================================
@@ -33,6 +33,24 @@ PIVOT_RIGHT = 3
 
 RETRACE_LEVEL = 0.864
 RETRACE_TOLERANCE = 0.025
+
+TIMEFRAMES = {
+    "5M": {
+        "minutes": 5,
+        "spot_interval": 5,
+        "futures_resolution": "5m"
+    },
+    "15M": {
+        "minutes": 15,
+        "spot_interval": 15,
+        "futures_resolution": "15m"
+    },
+    "1H": {
+        "minutes": 60,
+        "spot_interval": 60,
+        "futures_resolution": "1h"
+    }
+}
 
 OUTPUT_DIR = Path("charts")
 OUTPUT_DIR.mkdir(exist_ok=True)
@@ -64,7 +82,7 @@ SESSION.headers.update({
 # DATA
 # ============================================================
 
-def clean_data(df):
+def clean_data(df, timeframe_minutes):
 
     cols = [
         "time", "open", "high",
@@ -92,16 +110,16 @@ def clean_data(df):
     df = df.drop_duplicates("time")
 
     # فقط کندل‌های بسته‌شده
-    current_minute = pd.Timestamp.now(
+    current_bucket = pd.Timestamp.now(
         tz="UTC"
-    ).floor("min")
+    ).floor(f"{timeframe_minutes}min")
 
-    df = df[df["time"] < current_minute]
+    df = df[df["time"] < current_bucket]
 
     return df.tail(CANDLE_COUNT).reset_index(drop=True)
 
 
-def fetch_btc():
+def fetch_btc(timeframe_minutes):
 
     url = "https://api.kraken.com/0/public/OHLC"
 
@@ -109,7 +127,7 @@ def fetch_btc():
         url,
         params={
             "pair": "XBTUSDT",
-            "interval": 1
+            "interval": timeframe_minutes
         },
         timeout=30
     )
@@ -138,17 +156,17 @@ def fetch_btc():
         df["time"], unit="s", utc=True
     )
 
-    return clean_data(df)
+    return clean_data(df, timeframe_minutes)
 
 
-def fetch_gold():
+def fetch_gold(timeframe_minutes, resolution):
 
     now = int(time.time())
-    start = now - CANDLE_COUNT * 60 - 600
+    start = now - CANDLE_COUNT * timeframe_minutes * 60 - 600
 
     url = (
         "https://futures.kraken.com/"
-        "api/charts/v1/trade/PF_XAUUSD/1m"
+        f"api/charts/v1/trade/PF_XAUUSD/{resolution}"
     )
 
     r = SESSION.get(
@@ -188,7 +206,7 @@ def fetch_gold():
         if col not in df.columns:
             df[col] = 0
 
-    return clean_data(df)
+    return clean_data(df, timeframe_minutes)
 
 
 # ============================================================
@@ -272,17 +290,6 @@ def find_pivots(df):
 
 # ============================================================
 # POSITIVE HOOK TYPE A
-#
-# Based on page 22:
-#
-# T -> Peak 1 -> Trough 1 -> Peak 2
-#   -> Trough 2 -> Peak 3 -> Trough 3
-#
-# Peak 1 < Peak 2 < Peak 3
-# Trough 1 > Trough 2 > Trough 3
-#
-# Trough 3 is expected near 86.4% retracement
-# of the move from T to Peak 3.
 # ============================================================
 
 def retracement_price(start, peak):
@@ -419,10 +426,6 @@ def find_partial_hook(pivots):
 
 # ============================================================
 # POSITIVE CYCLE STAGES
-#
-# Hook detection is based on the ideal Hook A geometry.
-# Rally / correction / Flag are visual candidate stages.
-# They are not claimed as fully automated official NDS rules.
 # ============================================================
 
 def detect_cycle(pivots, hooks, last_price):
@@ -620,6 +623,7 @@ def draw_text(
 def create_chart(
     name,
     symbol,
+    timeframe,
     df,
     pivots,
     hooks,
@@ -724,13 +728,7 @@ def create_chart(
             alpha=0.75
         )
 
-    # ========================================================
     # Visible pivots and node labels
-    # Special sequence: H1-L1-H2-L2
-    # H2 > H1 and L2 < L1
-    # Only these four node labels use font size 24.
-    # ========================================================
-
     visible = [
         p for p in pivots
         if p["i"] >= offset
@@ -1009,7 +1007,7 @@ def create_chart(
 
     # Header
     ax.set_title(
-        f"{name} | {symbol} | NDS POSITIVE CYCLE | 1m\n"
+        f"{name} | {symbol} | NDS POSITIVE CYCLE | {timeframe}\n"
         f"{cycle['stage']} | LAST PRICE: {last_price:,.4f}",
         color="white",
         fontsize=15,
@@ -1175,6 +1173,7 @@ def telegram_message(message):
 def make_report(
     name,
     symbol,
+    timeframe,
     df,
     pivots,
     hooks,
@@ -1189,6 +1188,7 @@ def make_report(
 
     lines = [
         f"NDS POSITIVE CYCLE | {name} | {symbol}",
+        f"Timeframe: {timeframe}",
         f"Version: {VERSION}",
         f"Price: {last:,.4f}",
         f"Last closed candle: {last_time}",
@@ -1276,16 +1276,29 @@ def make_report(
 # PROCESS
 # ============================================================
 
-def process_market(name, config):
+def process_market(name, config, timeframe_name, timeframe_config):
 
     symbol = config["symbol"]
+    timeframe_minutes = timeframe_config["minutes"]
 
-    log.info("Downloading %s", symbol)
+    log.info(
+        "Downloading %s | %s",
+        symbol,
+        timeframe_name
+    )
 
     if config["source"] == "SPOT":
-        df = fetch_btc()
+
+        df = fetch_btc(
+            timeframe_config["spot_interval"]
+        )
+
     else:
-        df = fetch_gold()
+
+        df = fetch_gold(
+            timeframe_minutes,
+            timeframe_config["futures_resolution"]
+        )
 
     if len(df) < 80:
         raise RuntimeError(
@@ -1303,12 +1316,13 @@ def process_market(name, config):
     )
 
     filename = OUTPUT_DIR / (
-        f"{name.lower()}_nds_positive_cycle.png"
+        f"{name.lower()}_{timeframe_name.lower()}_nds_positive_cycle.png"
     )
 
     create_chart(
         name,
         symbol,
+        timeframe_name,
         df,
         pivots,
         hooks,
@@ -1319,6 +1333,7 @@ def process_market(name, config):
     report = make_report(
         name,
         symbol,
+        timeframe_name,
         df,
         pivots,
         hooks,
@@ -1334,8 +1349,9 @@ def process_market(name, config):
     )
 
     log.info(
-        "%s completed | %s",
+        "%s | %s completed | %s",
         name,
+        timeframe_name,
         cycle["stage"]
     )
 
@@ -1350,19 +1366,28 @@ def main():
 
     for name, config in MARKETS.items():
 
-        try:
-            process_market(name, config)
+        for timeframe_name, timeframe_config in TIMEFRAMES.items():
 
-        except Exception as exc:
+            try:
 
-            log.exception(
-                "Processing error: %s",
-                name
-            )
+                process_market(
+                    name,
+                    config,
+                    timeframe_name,
+                    timeframe_config
+                )
 
-            errors.append(
-                f"{name}: {str(exc)}"
-            )
+            except Exception as exc:
+
+                log.exception(
+                    "Processing error: %s | %s",
+                    name,
+                    timeframe_name
+                )
+
+                errors.append(
+                    f"{name} {timeframe_name}: {str(exc)}"
+                )
 
     if errors:
 
