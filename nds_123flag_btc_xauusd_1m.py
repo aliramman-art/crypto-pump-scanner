@@ -1,6 +1,7 @@
 
 import os
 import time
+import json
 import logging
 from pathlib import Path
 
@@ -14,16 +15,16 @@ import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 from matplotlib.patches import Rectangle
 
+
 # ============================================================
-# NDS POSITIVE CYCLE MONITOR
+# NDS POSITIVE / NEGATIVE HOOK CYCLE MONITOR
 # BTC: XBTUSDT - Kraken Spot
 # GOLD: PF_XAUUSD - Kraken Futures
-# TIMEFRAMES: 5 MINUTES / 15 MINUTES / 1 HOUR
-# RUN: EVERY 5 MINUTES
+# TIMEFRAMES: 5M / 15M / 1H
 # PAPER / ANALYSIS ONLY - NO ORDERS
 # ============================================================
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 CANDLE_COUNT = 500
 PLOT_CANDLES = 220
@@ -33,6 +34,8 @@ PIVOT_RIGHT = 3
 
 RETRACE_LEVEL = 0.864
 RETRACE_TOLERANCE = 0.025
+
+STATE_FILE = Path("nds_signal_state.json")
 
 TIMEFRAMES = {
     "5M": {
@@ -70,12 +73,53 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s"
 )
+
 log = logging.getLogger("NDS")
 
 SESSION = requests.Session()
 SESSION.headers.update({
-    "User-Agent": "NDS-Positive-Cycle-Monitor/2.0"
+    "User-Agent": "NDS-Hook-Cycle-Monitor/2.1"
 })
+
+
+# ============================================================
+# SIGNAL STATE
+# ============================================================
+
+def load_signal_state():
+
+    if not STATE_FILE.exists():
+        return {}
+
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        return data if isinstance(data, dict) else {}
+
+    except Exception:
+        log.exception("Could not read signal state.")
+        return {}
+
+
+def save_signal_state(state):
+
+    temp_file = STATE_FILE.with_suffix(".tmp")
+
+    with open(temp_file, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, ensure_ascii=False)
+
+    temp_file.replace(STATE_FILE)
+
+
+def signal_key(market, timeframe, signal):
+
+    return (
+        f"{market}|{timeframe}|"
+        f"{signal['hook_type']}|"
+        f"{signal['direction']}|"
+        f"{signal['pivot']['time']}"
+    )
 
 
 # ============================================================
@@ -109,11 +153,11 @@ def clean_data(df, timeframe_minutes):
     df = df.sort_values("time")
     df = df.drop_duplicates("time")
 
-    # فقط کندل‌های بسته‌شده
     current_bucket = pd.Timestamp.now(
         tz="UTC"
     ).floor(f"{timeframe_minutes}min")
 
+    # فقط کندل‌های بسته‌شده
     df = df[df["time"] < current_bucket]
 
     return df.tail(CANDLE_COUNT).reset_index(drop=True)
@@ -162,7 +206,12 @@ def fetch_btc(timeframe_minutes):
 def fetch_gold(timeframe_minutes, resolution):
 
     now = int(time.time())
-    start = now - CANDLE_COUNT * timeframe_minutes * 60 - 600
+
+    start = (
+        now
+        - CANDLE_COUNT * timeframe_minutes * 60
+        - 600
+    )
 
     url = (
         "https://futures.kraken.com/"
@@ -195,7 +244,6 @@ def fetch_gold(timeframe_minutes, resolution):
             "Gold candle response has no time field."
         )
 
-    # API زمان را بر حسب میلی‌ثانیه برمی‌گرداند.
     df["time"] = pd.to_datetime(
         df["time"], unit="ms", utc=True
     )
@@ -257,7 +305,6 @@ def find_pivots(df):
 
     raw.sort(key=lambda p: p["i"])
 
-    # حذف پیوت‌های متوالی هم‌نوع
     pivots = []
 
     for p in raw:
@@ -281,7 +328,6 @@ def find_pivots(df):
         else:
             pivots.append(p)
 
-    # شماره‌گذاری نودهای شناسایی‌شده
     for n, p in enumerate(pivots, start=1):
         p["node"] = n
 
@@ -289,7 +335,7 @@ def find_pivots(df):
 
 
 # ============================================================
-# POSITIVE HOOK TYPE A
+# RETRACEMENT
 # ============================================================
 
 def retracement_price(start, peak):
@@ -299,66 +345,232 @@ def retracement_price(start, peak):
     )
 
 
-def find_positive_hooks(pivots):
+def negative_retracement_price(start_high, trough):
+
+    return trough + (
+        (start_high - trough) * RETRACE_LEVEL
+    )
+
+
+# ============================================================
+# HOOK DETECTION
+# ============================================================
+
+def detect_hook_candidates(pivots, hook_type):
+
+    """
+    Positive:
+        Anchor = starting low.
+        Three highs should rise.
+        Three lows should descend.
+
+    Negative:
+        Anchor = starting high.
+        Three lows should descend.
+        Three highs should rise.
+
+    The signal is generated as soon as the third
+    high or third low is confirmed.
+
+    H3 = SELL
+    L3 = BUY
+
+    86.4% is NOT a signal condition.
+    """
 
     hooks = []
 
-    for start in range(len(pivots)):
+    anchor_kind = "L" if hook_type == "POSITIVE" else "H"
 
-        seq = pivots[start:start+7]
+    for start_index in range(len(pivots)):
 
-        if len(seq) < 7:
+        anchor = pivots[start_index]
+
+        if anchor["kind"] != anchor_kind:
             continue
 
-        kinds = "".join(
-            p["kind"] for p in seq
-        )
+        following = pivots[start_index + 1:]
 
-        if kinds != "LHLHLHL":
+        if len(following) < 4:
             continue
 
-        prices = [p["price"] for p in seq]
+        highs = []
+        lows = []
+        selected = []
 
-        start_low = prices[0]
+        terminal = None
 
-        h1 = prices[1]
-        l1 = prices[2]
-        h2 = prices[3]
-        l2 = prices[4]
-        h3 = prices[5]
-        l3 = prices[6]
+        for p in following:
 
-        # سه قله صعودی
-        peaks_ok = h1 < h2 < h3
+            selected.append(p)
 
-        # سه دره نزولی
-        troughs_ok = l1 > l2 > l3
+            if p["kind"] == "H":
+                highs.append(p)
+            else:
+                lows.append(p)
 
-        if not (peaks_ok and troughs_ok):
+            # اولین پیوت سوم
+            if len(highs) >= 3:
+                terminal = highs[2]
+                break
+
+            if len(lows) >= 3:
+                terminal = lows[2]
+                break
+
+        if terminal is None:
             continue
 
-        target = retracement_price(
-            start_low, h3
+        # برای ارزیابی هندسه، حداقل دو پیوت از نوع مقابل
+        if len(highs) < 2 or len(lows) < 2:
+            continue
+
+        high_prices = [p["price"] for p in highs]
+        low_prices = [p["price"] for p in lows]
+
+        if hook_type == "POSITIVE":
+
+            # قله‌ها صعودی و دره‌ها نزولی
+            peaks_ok = all(
+                high_prices[i] < high_prices[i + 1]
+                for i in range(len(high_prices) - 1)
+            )
+
+            troughs_ok = all(
+                low_prices[i] > low_prices[i + 1]
+                for i in range(len(low_prices) - 1)
+            )
+
+            anchor_ok = all(
+                p["price"] > anchor["price"]
+                for p in selected
+            )
+
+        else:
+
+            # هوک منفی: تصویر آینه‌ای هوک مثبت
+            troughs_ok = all(
+                low_prices[i] > low_prices[i + 1]
+                for i in range(len(low_prices) - 1)
+            )
+
+            peaks_ok = all(
+                high_prices[i] < high_prices[i + 1]
+                for i in range(len(high_prices) - 1)
+            )
+
+            anchor_ok = all(
+                p["price"] < anchor["price"]
+                for p in selected
+            )
+
+        if not (peaks_ok and troughs_ok and anchor_ok):
+            continue
+
+        direction = (
+            "SELL" if terminal["kind"] == "H"
+            else "BUY"
         )
 
-        tolerance = abs(
-            h3 - start_low
-        ) * RETRACE_TOLERANCE
+        if hook_type == "POSITIVE":
 
-        completed = (
-            abs(l3 - target) <= tolerance
-        )
+            target = (
+                retracement_price(
+                    anchor["price"],
+                    highs[2]["price"]
+                )
+                if len(highs) >= 3
+                else None
+            )
 
+        else:
+
+            target = (
+                negative_retracement_price(
+                    anchor["price"],
+                    lows[2]["price"]
+                )
+                if len(lows) >= 3
+                else None
+            )
+
+        points = [anchor] + selected
+
+        # سیگنال به پیوت سوم وابسته است، نه به 86.4
         hooks.append({
-            "points": seq,
-            "start": seq[0],
-            "peak3": seq[5],
-            "end": seq[6],
+            "type": hook_type,
+            "points": points,
+            "start": anchor,
+            "highs": highs,
+            "lows": lows,
+            "terminal": terminal,
+            "direction": direction,
             "target": target,
-            "completed": completed
+            "completed": (
+                len(highs) >= 3 and len(lows) >= 3
+            )
         })
 
-    return hooks
+    # حذف کاندیداهای تکراری با پیوت پایانی یکسان
+    unique = {}
+    for hook in hooks:
+        key = (
+            hook["type"],
+            hook["terminal"]["i"],
+            hook["direction"]
+        )
+        unique[key] = hook
+
+    return list(unique.values())
+
+
+def find_positive_hooks(pivots):
+
+    return detect_hook_candidates(
+        pivots,
+        "POSITIVE"
+    )
+
+
+def find_negative_hooks(pivots):
+
+    return detect_hook_candidates(
+        pivots,
+        "NEGATIVE"
+    )
+
+
+def find_all_hooks(pivots):
+
+    return (
+        find_positive_hooks(pivots)
+        + find_negative_hooks(pivots)
+    )
+
+
+def find_hook_signals(hooks):
+
+    signals = []
+
+    for hook in hooks:
+
+        p = hook["terminal"]
+
+        signals.append({
+            "hook_type": hook["type"],
+            "direction": hook["direction"],
+            "pivot": p,
+            "price": p["price"],
+            "time": p["time"],
+            "node": p["node"],
+            "target": hook["target"]
+        })
+
+    signals.sort(
+        key=lambda s: s["pivot"]["i"]
+    )
+
+    return signals
 
 
 # ============================================================
@@ -394,13 +606,10 @@ def find_partial_hook(pivots):
             if len(kinds) < len(pattern):
                 continue
 
-            candidate = kinds[:len(pattern)]
-
-            if candidate != pattern:
+            if kinds[:len(pattern)] != pattern:
                 continue
 
             pts = seq[:len(pattern)]
-
             prices = [p["price"] for p in pts]
 
             valid = True
@@ -443,12 +652,18 @@ def detect_cycle(pivots, hooks, last_price):
         "notes": []
     }
 
-    completed_hooks = [
-        h for h in hooks if h["completed"]
+    positive_hooks = [
+        h for h in hooks
+        if h["type"] == "POSITIVE"
     ]
 
-    if hooks:
-        result["hook1"] = hooks[0]
+    completed_hooks = [
+        h for h in positive_hooks
+        if h["completed"] and h["target"] is not None
+    ]
+
+    if positive_hooks:
+        result["hook1"] = positive_hooks[0]
 
     if len(completed_hooks) >= 2:
         result["hook1"] = completed_hooks[-2]
@@ -458,6 +673,7 @@ def detect_cycle(pivots, hooks, last_price):
         result["hook1"] = completed_hooks[0]
 
     if not result["hook1"]:
+
         partial = find_partial_hook(pivots)
 
         if partial:
@@ -465,9 +681,7 @@ def detect_cycle(pivots, hooks, last_price):
                 f"POSITIVE HOOK 1 FORMING "
                 f"({len(partial)}/7 NODES)"
             )
-            result["notes"].append(
-                "Positive Hook Type A is incomplete."
-            )
+
         return result
 
     if not result["hook2"]:
@@ -477,7 +691,7 @@ def detect_cycle(pivots, hooks, last_price):
         return result
 
     h2 = result["hook2"]
-    hook2_end_i = h2["end"]["i"]
+    hook2_end_i = h2["terminal"]["i"]
 
     later = [
         p for p in pivots
@@ -493,8 +707,7 @@ def detect_cycle(pivots, hooks, last_price):
         )
         return result
 
-    # Rally 1 candidate: upward movement after Hook 2.
-    rally_start = h2["end"]
+    rally_start = h2["terminal"]
     rally_end = highs[0]
 
     if rally_end["price"] > rally_start["price"]:
@@ -503,11 +716,8 @@ def detect_cycle(pivots, hooks, last_price):
             rally_start, rally_end
         )
 
-        result["stage"] = (
-            "RALLY 1 CANDIDATE"
-        )
+        result["stage"] = "RALLY 1 CANDIDATE"
 
-    # Correction candidate after Rally 1.
     correction_lows = [
         p for p in lows
         if p["i"] > rally_end["i"]
@@ -522,11 +732,8 @@ def detect_cycle(pivots, hooks, last_price):
         rally_end, correction_low
     )
 
-    result["stage"] = (
-        "RALLY 1 | CORRECTION FORMING"
-    )
+    result["stage"] = "RALLY 1 | CORRECTION FORMING"
 
-    # Rally 2 candidate after correction.
     rally2_highs = [
         p for p in highs
         if p["i"] > correction_low["i"]
@@ -543,11 +750,8 @@ def detect_cycle(pivots, hooks, last_price):
             correction_low, rally2_end
         )
 
-        result["stage"] = (
-            "RALLY 2 CANDIDATE"
-        )
+        result["stage"] = "RALLY 2 CANDIDATE"
 
-    # Flag candidate after Rally 2.
     flag_lows = [
         p for p in lows
         if p["i"] > rally2_end["i"]
@@ -561,11 +765,8 @@ def detect_cycle(pivots, hooks, last_price):
             rally2_end, flag_low
         )
 
-        result["stage"] = (
-            "FLAG CANDIDATE | CYCLE F PHASE"
-        )
+        result["stage"] = "FLAG CANDIDATE | CYCLE F PHASE"
 
-    # 86.4% correction measured from start of Rally 1.
     if result["rally1"]:
 
         start_rally1 = result["rally1"][0]
@@ -581,15 +782,13 @@ def detect_cycle(pivots, hooks, last_price):
         if last_price <= target * (
             1 + RETRACE_TOLERANCE
         ):
-            result["stage"] = (
-                "86.4% RETRACEMENT AREA"
-            )
+            result["stage"] = "86.4% RETRACEMENT AREA"
 
     return result
 
 
 # ============================================================
-# CHART
+# CHART HELPERS
 # ============================================================
 
 def draw_text(
@@ -616,7 +815,7 @@ def draw_text(
             edgecolor=color,
             alpha=0.94
         ),
-        zorder=10
+        zorder=15
     )
 
 
@@ -627,6 +826,7 @@ def create_chart(
     df,
     pivots,
     hooks,
+    signals,
     cycle,
     filename
 ):
@@ -654,13 +854,16 @@ def create_chart(
     )
 
     for a in [ax, vol_ax]:
+
         a.set_facecolor("#101722")
+
         a.grid(
             True,
             color="#475569",
             alpha=0.30,
             linewidth=0.7
         )
+
         a.tick_params(
             colors="#cbd5e1",
             labelsize=9
@@ -673,7 +876,9 @@ def create_chart(
     )
 
     if len(x) < 2:
-        raise RuntimeError("Not enough candles to plot.")
+        raise RuntimeError(
+            "Not enough candles to plot."
+        )
 
     candle_width = (
         (x[1] - x[0]) * 0.72
@@ -718,22 +923,15 @@ def create_chart(
 
         ax.add_patch(rect)
 
-        volume = float(row["volume"])
-
         vol_ax.bar(
             x[i],
-            volume,
+            float(row["volume"]),
             width=candle_width,
             color=color,
             alpha=0.75
         )
 
-    # Visible pivots and node labels
-    visible = [
-        p for p in pivots
-        if p["i"] >= offset
-    ]
-
+    # Special node detection
     special_nodes = set()
 
     for j in range(len(pivots) - 3):
@@ -757,17 +955,19 @@ def create_chart(
             for p in seq:
                 special_nodes.add(p["node"])
 
+    visible = [
+        p for p in pivots
+        if p["i"] >= offset
+    ]
+
+    # Draw nodes
     for p in visible:
 
         xi = x[p["i"] - offset]
 
-        is_special = (
-            p["node"] in special_nodes
+        node_fontsize = (
+            24 if p["node"] in special_nodes else 8
         )
-
-        node_fontsize = 24 if is_special else 8
-
-        marker_size = 70
 
         if p["kind"] == "H":
 
@@ -775,7 +975,7 @@ def create_chart(
                 xi,
                 p["price"],
                 marker="v",
-                s=marker_size,
+                s=70,
                 color="#ffca28",
                 edgecolors="#111827",
                 zorder=8
@@ -798,7 +998,7 @@ def create_chart(
                 xi,
                 p["price"],
                 marker="^",
-                s=marker_size,
+                s=70,
                 color="#42a5f5",
                 edgecolors="#111827",
                 zorder=8
@@ -815,14 +1015,13 @@ def create_chart(
                 box_color="#123654"
             )
 
-    # Hook drawing
-    hook_colors = [
-        "#00e5a8",
-        "#d58cff",
-        "#ffb74d"
-    ]
+    # Draw positive and negative hooks
+    hook_colors = {
+        "POSITIVE": "#00e5a8",
+        "NEGATIVE": "#d58cff"
+    }
 
-    for hook_index, hook in enumerate(hooks[-3:]):
+    for hook in hooks[-6:]:
 
         pts = [
             p for p in hook["points"]
@@ -838,12 +1037,11 @@ def create_chart(
         ]
 
         yy = [
-            p["price"] for p in pts
+            p["price"]
+            for p in pts
         ]
 
-        color = hook_colors[
-            hook_index % len(hook_colors)
-        ]
+        color = hook_colors[hook["type"]]
 
         ax.plot(
             xx,
@@ -852,45 +1050,64 @@ def create_chart(
             linewidth=2.5,
             marker="o",
             markersize=5,
-            zorder=9,
-            label=f"Positive Hook {hook_index+1}"
+            zorder=9
         )
 
-        labels = [
-            "T",
-            "P1",
-            "T1",
-            "P2",
-            "T2",
-            "P3",
-            "T3"
-        ]
+        ax.text(
+            xx[0],
+            yy[0],
+            f" {hook['type']} START",
+            color=color,
+            fontsize=8,
+            fontweight="bold"
+        )
 
-        for p, label in zip(pts, labels):
+        # 86.4% display only
+        if hook["target"] is not None:
 
-            xi = x[p["i"] - offset]
+            ax.axhline(
+                hook["target"],
+                color=color,
+                linestyle=":",
+                linewidth=1.3,
+                alpha=0.7
+            )
+
+    # BUY / SELL signal labels
+    for signal in signals:
+
+        p = signal["pivot"]
+
+        if p["i"] < offset:
+            continue
+
+        xi = x[p["i"] - offset]
+
+        if signal["direction"] == "BUY":
 
             draw_text(
                 ax,
                 xi,
                 p["price"],
-                label,
-                color=color,
-                offset=(0, 30 if p["kind"] == "H" else -32),
-                fontsize=8,
-                box_color="#25213b"
+                "BUY",
+                color="#00ff7f",
+                offset=(0, -48),
+                fontsize=12,
+                box_color="#064b32"
             )
 
-        # 86.4% level for this hook
-        target = hook["target"]
+        else:
 
-        ax.axhline(
-            target,
-            color=color,
-            linestyle=":",
-            linewidth=1.5,
-            alpha=0.9
-        )
+            draw_text(
+                ax,
+                xi,
+                p["price"],
+                "SELL",
+                color="#ff5252",
+                offset=(0, 48),
+                fontsize=12,
+                box_color="#641c25"
+            )
 
     # Cycle component drawing
     def draw_leg(leg, label, color, linestyle="-"):
@@ -903,15 +1120,17 @@ def create_chart(
         if a["i"] < offset and b["i"] < offset:
             return
 
-        if a["i"] >= offset:
-            xa = x[a["i"] - offset]
-        else:
-            xa = x[0]
+        xa = (
+            x[a["i"] - offset]
+            if a["i"] >= offset
+            else x[0]
+        )
 
-        if b["i"] >= offset:
-            xb = x[b["i"] - offset]
-        else:
-            xb = x[-1]
+        xb = (
+            x[b["i"] - offset]
+            if b["i"] >= offset
+            else x[-1]
+        )
 
         ax.plot(
             [xa, xb],
@@ -922,13 +1141,10 @@ def create_chart(
             zorder=7
         )
 
-        xm = (xa + xb) / 2
-        ym = (a["price"] + b["price"]) / 2
-
         draw_text(
             ax,
-            xm,
-            ym,
+            (xa + xb) / 2,
+            (a["price"] + b["price"]) / 2,
             label,
             color=color,
             offset=(0, 20),
@@ -962,7 +1178,7 @@ def create_chart(
         "--"
     )
 
-    # 86.4% correction from Rally 1 start
+    # Rally 1 retracement
     if cycle["retracement"] is not None:
 
         target = cycle["retracement"]
@@ -992,7 +1208,6 @@ def create_chart(
             )
         )
 
-    # Current price
     last_price = float(
         df.iloc[-1]["close"]
     )
@@ -1005,9 +1220,8 @@ def create_chart(
         alpha=0.55
     )
 
-    # Header
     ax.set_title(
-        f"{name} | {symbol} | NDS POSITIVE CYCLE | {timeframe}\n"
+        f"{name} | {symbol} | NDS HOOK CYCLE | {timeframe}\n"
         f"{cycle['stage']} | LAST PRICE: {last_price:,.4f}",
         color="white",
         fontsize=15,
@@ -1048,17 +1262,40 @@ def create_chart(
         for spine in a.spines.values():
             spine.set_color("#475569")
 
-    # Information panel
+    recent_signals = [
+        s for s in signals
+        if s["pivot"]["i"] >= offset
+    ]
+
+    signal_lines = []
+
+    for s in recent_signals[-5:]:
+
+        signal_lines.append(
+            f"{s['direction']} | {s['hook_type']} | "
+            f"N{s['node']} | {s['price']:,.4f}"
+        )
+
     info = [
-        "NDS POSITIVE CYCLE PROGRESS",
-        f"Hook 1: {'COMPLETED' if cycle['hook1'] and cycle['hook1']['completed'] else 'NOT CONFIRMED'}",
-        f"Hook 2: {'COMPLETED' if cycle['hook2'] and cycle['hook2']['completed'] else 'WAITING'}",
+        "NDS HOOK CYCLE PROGRESS",
+        f"Positive Hooks: {sum(h['type'] == 'POSITIVE' for h in hooks)}",
+        f"Negative Hooks: {sum(h['type'] == 'NEGATIVE' for h in hooks)}",
+        f"BUY/SELL signals: {len(signals)}",
+        f"Hook 1: {'YES' if cycle['hook1'] else 'WAITING'}",
+        f"Hook 2: {'YES' if cycle['hook2'] else 'WAITING'}",
         f"Rally 1: {'CANDIDATE' if cycle['rally1'] else 'WAITING'}",
         f"Correction: {'CANDIDATE' if cycle['correction'] else 'WAITING'}",
         f"Rally 2: {'CANDIDATE' if cycle['rally2'] else 'WAITING'}",
         f"Flag F: {'CANDIDATE' if cycle['flag'] else 'WAITING'}",
-        f"86.4%: {cycle['retracement']:,.4f}" if cycle["retracement"] else "86.4%: NOT CALCULATED"
+        (
+            f"86.4%: {cycle['retracement']:,.4f}"
+            if cycle["retracement"] is not None
+            else "86.4%: NOT CALCULATED"
+        )
     ]
+
+    if signal_lines:
+        info += ["", "RECENT SIGNALS:"] + signal_lines
 
     ax.text(
         0.012,
@@ -1177,7 +1414,9 @@ def make_report(
     df,
     pivots,
     hooks,
-    cycle
+    signals,
+    cycle,
+    new_signals
 ):
 
     last = float(df.iloc[-1]["close"])
@@ -1187,7 +1426,7 @@ def make_report(
     )
 
     lines = [
-        f"NDS POSITIVE CYCLE | {name} | {symbol}",
+        f"NDS HOOK CYCLE | {name} | {symbol}",
         f"Timeframe: {timeframe}",
         f"Version: {VERSION}",
         f"Price: {last:,.4f}",
@@ -1208,16 +1447,18 @@ def make_report(
 
     lines += [
         "",
-        "POSITIVE HOOK TYPE A:"
+        "HOOK STRUCTURES:"
     ]
 
     if hooks:
 
-        for i, hook in enumerate(hooks[-3:], start=1):
+        for i, hook in enumerate(hooks[-8:], start=1):
 
             lines.append(
-                f"Hook candidate {i}: "
-                f"{'COMPLETED' if hook['completed'] else '86.4% NOT CONFIRMED'}"
+                f"{i}. {hook['type']} HOOK | "
+                f"{hook['direction']} | "
+                f"Terminal: N{hook['terminal']['node']} "
+                f"{hook['terminal']['kind']}"
             )
 
             lines.append(
@@ -1225,26 +1466,60 @@ def make_report(
             )
 
             lines.append(
-                f"Peak 3: {hook['peak3']['price']:,.4f}"
+                f"Terminal price: {hook['terminal']['price']:,.4f}"
             )
 
             lines.append(
-                f"Trough 3: {hook['end']['price']:,.4f}"
-            )
-
-            lines.append(
-                f"86.4% target: {hook['target']:,.4f}"
+                "86.4% target: "
+                + (
+                    f"{hook['target']:,.4f}"
+                    if hook["target"] is not None
+                    else "Not available yet"
+                )
             )
 
     else:
-        partial = find_partial_hook(pivots)
+        lines.append("No valid hook structure found.")
 
-        if partial:
+    lines += [
+        "",
+        "SIGNAL RULES:",
+        "H3 = SELL",
+        "L3 = BUY",
+        "86.4% is not a signal condition.",
+        "",
+        "NEW SIGNALS:"
+    ]
+
+    if new_signals:
+
+        for s in new_signals:
+
             lines.append(
-                f"Hook forming: {len(partial)}/7 nodes"
+                f"{s['direction']} | {s['hook_type']} HOOK | "
+                f"N{s['node']} | {s['price']:,.4f} | "
+                f"{s['time'].strftime('%Y-%m-%d %H:%M UTC')}"
             )
-        else:
-            lines.append("No positive Hook A sequence found.")
+
+    else:
+        lines.append("No new signals in this run.")
+
+    lines += [
+        "",
+        "ALL DETECTED SIGNALS:"
+    ]
+
+    if signals:
+
+        for s in signals[-10:]:
+
+            lines.append(
+                f"{s['direction']} | {s['hook_type']} | "
+                f"N{s['node']} | {s['price']:,.4f}"
+            )
+
+    else:
+        lines.append("No signals detected.")
 
     lines += [
         "",
@@ -1264,8 +1539,8 @@ def make_report(
         ),
         "",
         "IMPORTANT:",
-        "Node numbers are detected pivot numbering.",
-        "Rally / Correction / Flag are heuristic candidates.",
+        "Pivot nodes are algorithmically detected.",
+        "Hook geometry is a heuristic approximation.",
         "No live orders. Analysis only."
     ]
 
@@ -1273,10 +1548,85 @@ def make_report(
 
 
 # ============================================================
-# PROCESS
+# SIGNAL PROCESSING
 # ============================================================
 
-def process_market(name, config, timeframe_name, timeframe_config):
+def process_new_signals(
+    market,
+    timeframe,
+    signals,
+    state
+):
+
+    new_signals = []
+
+    for signal in signals:
+
+        key = signal_key(
+            market,
+            timeframe,
+            signal
+        )
+
+        if key in state:
+            continue
+
+        state[key] = {
+            "direction": signal["direction"],
+            "hook_type": signal["hook_type"],
+            "price": signal["price"],
+            "time": str(signal["time"]),
+            "node": signal["node"]
+        }
+
+        new_signals.append(signal)
+
+    if new_signals:
+        save_signal_state(state)
+
+    return new_signals
+
+
+def send_new_signal_alerts(
+    market,
+    symbol,
+    timeframe,
+    new_signals
+):
+
+    for s in new_signals:
+
+        emoji = (
+            "🟢" if s["direction"] == "BUY"
+            else "🔴"
+        )
+
+        message = (
+            f"{emoji} NDS {s['direction']} SIGNAL\n"
+            f"Market: {market} | {symbol}\n"
+            f"Timeframe: {timeframe}\n"
+            f"Hook: {s['hook_type']}\n"
+            f"Node: N{s['node']} ({s['pivot']['kind']})\n"
+            f"Price: {s['price']:,.4f}\n"
+            f"Time: {s['time']}\n\n"
+            f"86.4% is not used as a signal condition.\n"
+            f"Analysis only. No orders."
+        )
+
+        telegram_message(message)
+
+
+# ============================================================
+# PROCESS MARKET
+# ============================================================
+
+def process_market(
+    name,
+    config,
+    timeframe_name,
+    timeframe_config,
+    state
+):
 
     symbol = config["symbol"]
     timeframe_minutes = timeframe_config["minutes"]
@@ -1307,16 +1657,33 @@ def process_market(name, config, timeframe_name, timeframe_config):
 
     pivots = find_pivots(df)
 
-    hooks = find_positive_hooks(pivots)
+    positive_hooks = find_positive_hooks(pivots)
+    negative_hooks = find_negative_hooks(pivots)
 
+    hooks = positive_hooks + negative_hooks
+
+    hooks.sort(
+        key=lambda h: h["terminal"]["i"]
+    )
+
+    signals = find_hook_signals(hooks)
+
+    new_signals = process_new_signals(
+        name,
+        timeframe_name,
+        signals,
+        state
+    )
+
+    # چرخه مثبت قبلی همچنان مستقل باقی می‌ماند.
     cycle = detect_cycle(
         pivots,
-        hooks,
+        positive_hooks,
         float(df.iloc[-1]["close"])
     )
 
     filename = OUTPUT_DIR / (
-        f"{name.lower()}_{timeframe_name.lower()}_nds_positive_cycle.png"
+        f"{name.lower()}_{timeframe_name.lower()}_nds_hook_cycle.png"
     )
 
     create_chart(
@@ -1326,6 +1693,7 @@ def process_market(name, config, timeframe_name, timeframe_config):
         df,
         pivots,
         hooks,
+        signals,
         cycle,
         filename
     )
@@ -1337,7 +1705,9 @@ def process_market(name, config, timeframe_name, timeframe_config):
         df,
         pivots,
         hooks,
-        cycle
+        signals,
+        cycle,
+        new_signals
     )
 
     print("\n" + "=" * 70)
@@ -1348,11 +1718,20 @@ def process_market(name, config, timeframe_name, timeframe_config):
         report
     )
 
+    send_new_signal_alerts(
+        name,
+        symbol,
+        timeframe_name,
+        new_signals
+    )
+
     log.info(
-        "%s | %s completed | %s",
+        "%s | %s completed | %s | Signals: %s | New: %s",
         name,
         timeframe_name,
-        cycle["stage"]
+        cycle["stage"],
+        len(signals),
+        len(new_signals)
     )
 
 
@@ -1364,6 +1743,8 @@ def main():
 
     errors = []
 
+    state = load_signal_state()
+
     for name, config in MARKETS.items():
 
         for timeframe_name, timeframe_config in TIMEFRAMES.items():
@@ -1374,7 +1755,8 @@ def main():
                     name,
                     config,
                     timeframe_name,
-                    timeframe_config
+                    timeframe_config,
+                    state
                 )
 
             except Exception as exc:
