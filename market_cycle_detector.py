@@ -1,31 +1,25 @@
 
 #!/usr/bin/env python3
-# ============================================================
-# MARKET CYCLE DETECTOR v2.0
-# Kraken Futures | GOLD + BTC
-# M5 Analysis + M15 Confirmation
-# PAPER ANALYSIS ONLY - NO ORDERS
-# ============================================================
+# MARKET CYCLE DETECTOR v2.1
+# Kraken Futures: GOLD + BTC
+# Paper analysis only. No orders are executed.
 
 import os
 import json
 import logging
-from pathlib import Path
 from datetime import datetime, timezone
+from pathlib import Path
 
 import requests
-import pandas as pd
-
 import matplotlib
 matplotlib.use("Agg")
-
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
-from matplotlib.patches import Rectangle
+import pandas as pd
 
 
 # ============================================================
-# CONFIG
+# CONFIGURATION
 # ============================================================
 
 BASE_URL = "https://futures.kraken.com/api/charts/v1/trade"
@@ -38,64 +32,51 @@ MARKETS = {
 TIMEFRAME = "5m"
 CONFIRM_TF = "15m"
 
-CANDLE_COUNT = 300
-
 PIVOT_LEFT = 3
 PIVOT_RIGHT = 3
+CANDLE_COUNT = 300
 
 STATE_FILE = Path("market_cycle_state.json")
 CHART_DIR = Path("market_cycle_charts")
+CHART_DIR.mkdir(exist_ok=True)
 
-HEARTBEAT_SECONDS = 6 * 60 * 60
-
-CHART_DIR.mkdir(parents=True, exist_ok=True)
-
-TELEGRAM_TOKEN = (
+BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN")
     or os.getenv("TELEGRAM_TOKEN")
 )
 
-TELEGRAM_CHAT = (
+CHAT_ID = (
     os.getenv("TELEGRAM_CHAT_ID")
     or os.getenv("TELEGRAM_CHAT")
 )
 
-FORCE_TELEGRAM = (
-    os.getenv("FORCE_TELEGRAM", "").lower() == "true"
-)
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s UTC | %(levelname)s | %(message)s"
+    format="%(asctime)s UTC | %(levelname)s | %(message)s",
 )
 
-log = logging.getLogger("MarketCycleDetector")
+log = logging.getLogger("market-cycle")
 
 
 # ============================================================
-# FETCH KRAKEN CANDLES
+# KRAKEN DATA
 # ============================================================
 
-def fetch_candles(symbol, resolution):
+def fetch_candles(symbol: str, resolution: str) -> pd.DataFrame:
 
     url = f"{BASE_URL}/{symbol}/{resolution}"
 
     response = requests.get(
         url,
         timeout=25,
-        headers={
-            "User-Agent": "MarketCycleDetector/2.0"
-        }
+        headers={"User-Agent": "MarketCycleDetector/2.1"},
     )
 
     response.raise_for_status()
 
     payload = response.json()
-
     candles = payload.get("candles")
-
-    if candles is None and isinstance(payload.get("data"), dict):
-        candles = payload["data"].get("candles")
 
     if not isinstance(candles, list) or not candles:
         raise RuntimeError(
@@ -107,19 +88,11 @@ def fetch_candles(symbol, resolution):
     for candle in candles:
 
         try:
-
-            stamp = float(
-                candle.get("time", candle.get("timestamp"))
-            )
-
-            if stamp > 10_000_000_000:
-                stamp /= 1000
-
             rows.append({
                 "time": pd.to_datetime(
-                    stamp,
-                    unit="s",
-                    utc=True
+                    int(candle["time"]),
+                    unit="ms",
+                    utc=True,
                 ),
                 "open": float(candle["open"]),
                 "high": float(candle["high"]),
@@ -148,7 +121,7 @@ def fetch_candles(symbol, resolution):
 
     if len(df) < 50:
         raise RuntimeError(
-            f"{symbol}: insufficient candles: {len(df)}"
+            f"{symbol}: too few candles ({len(df)})"
         )
 
     return df.tail(CANDLE_COUNT).reset_index(drop=True)
@@ -158,60 +131,52 @@ def fetch_candles(symbol, resolution):
 # PIVOT DETECTION
 # ============================================================
 
-def find_pivots(df):
+def find_pivots(df: pd.DataFrame):
 
     highs = []
     lows = []
 
-    for i in range(
-        PIVOT_LEFT,
-        len(df) - PIVOT_RIGHT
-    ):
+    left = PIVOT_LEFT
+    right = PIVOT_RIGHT
 
-        window = df.iloc[
-            i - PIVOT_LEFT:
-            i + PIVOT_RIGHT + 1
+    for i in range(left, len(df) - right):
+
+        high = df.loc[i, "high"]
+        low = df.loc[i, "low"]
+
+        high_window = df.loc[
+            i-left:i+right, "high"
         ]
 
-        high = float(df.iloc[i]["high"])
-        low = float(df.iloc[i]["low"])
+        low_window = df.loc[
+            i-left:i+right, "low"
+        ]
 
-        if high >= float(window["high"].max()):
-
+        # Strict pivot detection avoids repeated equal pivots.
+        if (
+            high == high_window.max()
+            and (high_window == high).sum() == 1
+        ):
             highs.append({
                 "i": i,
-                "price": high,
-                "time": df.iloc[i]["time"],
-                "type": "H",
+                "price": float(high),
+                "time": df.loc[i, "time"],
             })
 
-        if low <= float(window["low"].min()):
-
+        if (
+            low == low_window.min()
+            and (low_window == low).sum() == 1
+        ):
             lows.append({
                 "i": i,
-                "price": low,
-                "time": df.iloc[i]["time"],
-                "type": "L",
+                "price": float(low),
+                "time": df.loc[i, "time"],
             })
 
     return highs, lows
 
 
-def combine_pivots(highs, lows):
-
-    pivots = highs + lows
-
-    pivots.sort(key=lambda x: x["i"])
-
-    return pivots
-
-
-# ============================================================
-# BASIC STRUCTURE FUNCTIONS
-# ============================================================
-
 def rising(values):
-
     return (
         len(values) >= 2
         and values[-1] > values[-2]
@@ -219,19 +184,22 @@ def rising(values):
 
 
 def falling(values):
-
     return (
         len(values) >= 2
         and values[-1] < values[-2]
     )
 
 
-def near_equal(a, b, tolerance=0.0025):
+def near_equal(a, b, tolerance):
 
     return abs(a - b) <= (
         max(abs(a), abs(b), 1e-12) * tolerance
     )
 
+
+# ============================================================
+# MARKET BIAS
+# ============================================================
 
 def market_bias(df):
 
@@ -253,322 +221,14 @@ def market_bias(df):
 
 
 # ============================================================
-# LOW VOLUME SPIKE
-# Large candle + low volume
+# MARKET CLASSIFICATION
 # ============================================================
 
-def detect_low_volume_spike(df):
-
-    markers = []
-
-    if len(df) < 25:
-        return markers
-
-    for i in range(20, len(df)):
-
-        candle = df.iloc[i]
-
-        previous = df.iloc[i-20:i]
-
-        candle_range = (
-            float(candle["high"])
-            - float(candle["low"])
-        )
-
-        average_range = (
-            previous["high"] - previous["low"]
-        ).mean()
-
-        average_volume = previous["volume"].median()
-
-        if average_range <= 0 or average_volume <= 0:
-            continue
-
-        large_candle = (
-            candle_range >= average_range * 1.5
-        )
-
-        low_volume = (
-            float(candle["volume"])
-            <= average_volume * 0.60
-        )
-
-        if large_candle and low_volume:
-
-            if candle["close"] >= candle["open"]:
-                label = "BULLISH LVS"
-            else:
-                label = "BEARISH LVS"
-
-            markers.append({
-                "i": i,
-                "price": float(candle["high"]),
-                "label": label,
-                "kind": "LVS",
-            })
-
-    return markers
-
-
-# ============================================================
-# SELLERS MOVE IN
-# Bearish candle with elevated volume near recent high
-# ============================================================
-
-def detect_sellers_move_in(df, highs):
-
-    markers = []
-
-    if len(df) < 25:
-        return markers
-
-    recent_highs = highs[-3:]
-
-    if not recent_highs:
-        return markers
-
-    reference_high = max(
-        x["price"] for x in recent_highs
-    )
-
-    for i in range(20, len(df)):
-
-        candle = df.iloc[i]
-
-        previous = df.iloc[i-20:i]
-
-        average_volume = previous["volume"].median()
-
-        if average_volume <= 0:
-            continue
-
-        bearish = (
-            float(candle["close"])
-            < float(candle["open"])
-        )
-
-        elevated_volume = (
-            float(candle["volume"])
-            >= average_volume * 1.5
-        )
-
-        near_high = (
-            float(candle["high"])
-            >= reference_high * 0.997
-        )
-
-        if bearish and elevated_volume and near_high:
-
-            markers.append({
-                "i": i,
-                "price": float(candle["high"]),
-                "label": "SELLERS MOVE IN",
-                "kind": "SELLERS",
-            })
-
-    return markers
-
-
-# ============================================================
-# HOOK / RALLY / U-FLAG PATTERN MARKERS
-# ============================================================
-
-def detect_structure_markers(highs, lows, pivots):
-
-    markers = []
-
-    # --------------------------------------------------------
-    # POSITIVE HOOKS: two higher lows
-    # --------------------------------------------------------
-
-    if len(lows) >= 2:
-
-        last_lows = lows[-2:]
-
-        if last_lows[1]["price"] > last_lows[0]["price"]:
-
-            markers.append({
-                "i": last_lows[0]["i"],
-                "price": last_lows[0]["price"],
-                "label": "HOOK 1",
-                "kind": "HOOK",
-            })
-
-            markers.append({
-                "i": last_lows[1]["i"],
-                "price": last_lows[1]["price"],
-                "label": "HOOK 2",
-                "kind": "HOOK",
-            })
-
-    # --------------------------------------------------------
-    # POSITIVE RALLIES: two higher highs
-    # --------------------------------------------------------
-
-    if len(highs) >= 2:
-
-        last_highs = highs[-2:]
-
-        if last_highs[1]["price"] > last_highs[0]["price"]:
-
-            markers.append({
-                "i": last_highs[0]["i"],
-                "price": last_highs[0]["price"],
-                "label": "RALLY 1",
-                "kind": "RALLY",
-            })
-
-            markers.append({
-                "i": last_highs[1]["i"],
-                "price": last_highs[1]["price"],
-                "label": "RALLY 2",
-                "kind": "RALLY",
-            })
-
-    # --------------------------------------------------------
-    # NEGATIVE HOOKS: two lower highs
-    # --------------------------------------------------------
-
-    if len(highs) >= 2:
-
-        last_highs = highs[-2:]
-
-        if last_highs[1]["price"] < last_highs[0]["price"]:
-
-            markers.append({
-                "i": last_highs[0]["i"],
-                "price": last_highs[0]["price"],
-                "label": "NEG HOOK 1",
-                "kind": "NEG_HOOK",
-            })
-
-            markers.append({
-                "i": last_highs[1]["i"],
-                "price": last_highs[1]["price"],
-                "label": "NEG HOOK 2",
-                "kind": "NEG_HOOK",
-            })
-
-    # --------------------------------------------------------
-    # DOWNWARD RALLIES: two lower lows
-    # --------------------------------------------------------
-
-    if len(lows) >= 2:
-
-        last_lows = lows[-2:]
-
-        if last_lows[1]["price"] < last_lows[0]["price"]:
-
-            markers.append({
-                "i": last_lows[0]["i"],
-                "price": last_lows[0]["price"],
-                "label": "DOWN RALLY 1",
-                "kind": "DOWN_RALLY",
-            })
-
-            markers.append({
-                "i": last_lows[1]["i"],
-                "price": last_lows[1]["price"],
-                "label": "DOWN RALLY 2",
-                "kind": "DOWN_RALLY",
-            })
-
-    # --------------------------------------------------------
-    # U FLAG AT TOP: H-L-H with approximately equal highs
-    # --------------------------------------------------------
-
-    for i in range(len(pivots) - 2):
-
-        p1, p2, p3 = pivots[i:i+3]
-
-        if (
-            p1["type"] == "H"
-            and p2["type"] == "L"
-            and p3["type"] == "H"
-        ):
-
-            if near_equal(
-                p1["price"],
-                p3["price"],
-                0.004
-            ):
-
-                markers.append({
-                    "i": p3["i"],
-                    "price": p3["price"],
-                    "label": "U FLAG",
-                    "kind": "U_FLAG",
-                })
-
-    # --------------------------------------------------------
-    # INVERTED U AT BOTTOM: L-H-L
-    # --------------------------------------------------------
-
-    for i in range(len(pivots) - 2):
-
-        p1, p2, p3 = pivots[i:i+3]
-
-        if (
-            p1["type"] == "L"
-            and p2["type"] == "H"
-            and p3["type"] == "L"
-        ):
-
-            if near_equal(
-                p1["price"],
-                p3["price"],
-                0.004
-            ):
-
-                markers.append({
-                    "i": p3["i"],
-                    "price": p3["price"],
-                    "label": "INVERTED U",
-                    "kind": "INVERTED_U",
-                })
-
-    # --------------------------------------------------------
-    # FINAL TOP / FINAL BOTTOM
-    # These are candidate structural points, not confirmations.
-    # --------------------------------------------------------
-
-    if highs:
-
-        last = highs[-1]
-
-        markers.append({
-            "i": last["i"],
-            "price": last["price"],
-            "label": "FINAL TOP",
-            "kind": "FINAL_TOP",
-        })
-
-    if lows:
-
-        last = lows[-1]
-
-        markers.append({
-            "i": last["i"],
-            "price": last["price"],
-            "label": "FINAL BOTTOM",
-            "kind": "FINAL_BOTTOM",
-        })
-
-    return markers
-
-
-# ============================================================
-# MARKET CYCLE CLASSIFICATION
-# ============================================================
-
-def classify(m5, m15):
+def classify(m5: pd.DataFrame, m15: pd.DataFrame):
 
     highs, lows = find_pivots(m5)
 
-    pivots = combine_pivots(highs, lows)
-
-    price = float(m5["close"].iloc[-1])
-
+    price = float(m5.close.iloc[-1])
     bias15 = market_bias(m15)
 
     if len(highs) < 2 or len(lows) < 2:
@@ -576,16 +236,12 @@ def classify(m5, m15):
         return {
             "stage": "INSUFFICIENT_STRUCTURE",
             "score": 0,
-            "note": "تعداد پیوت‌های تأییدشده برای تشخیص چرخه کافی نیست.",
+            "note": "برای تشخیص چرخه هنوز پیوت‌های تأییدشده کافی نیست.",
             "price": price,
             "pivot_high": highs[-1]["price"] if highs else None,
             "pivot_low": lows[-1]["price"] if lows else None,
             "bias15": bias15,
             "volume_spike": False,
-            "highs": highs,
-            "lows": lows,
-            "pivots": pivots,
-            "markers": [],
         }
 
     h = [x["price"] for x in highs[-3:]]
@@ -600,20 +256,25 @@ def classify(m5, m15):
     hl = rising(l[-2:])
     ll = falling(l[-2:])
 
-    equal_highs = near_equal(h[-1], h[-2])
-    equal_lows = near_equal(l[-1], l[-2])
+    equal_highs = near_equal(
+        h[-1], h[-2], 0.0025
+    )
 
-    volume = m5["volume"].tail(30)
+    equal_lows = near_equal(
+        l[-1], l[-2], 0.0025
+    )
 
-    volume_base = (
-        volume.iloc[:-1].median()
-        if len(volume) > 2
+    vol = m5["volume"].tail(30)
+
+    vol_base = (
+        vol.iloc[:-1].median()
+        if len(vol) > 2
         else 0
     )
 
     volume_spike = bool(
-        volume_base > 0
-        and volume.iloc[-1] > volume_base * 1.8
+        vol_base > 0
+        and vol.iloc[-1] > vol_base * 1.8
     )
 
     recent_high = max(h[-2:])
@@ -631,33 +292,33 @@ def classify(m5, m15):
         and float(closes.iloc[-2]) > recent_high
     )
 
-    bull_points = 12 if bias15 == "BULLISH" else 0
-    bear_points = 12 if bias15 == "BEARISH" else 0
+    bull_pts = 12 if bias15 == "BULLISH" else 0
+    bear_pts = 12 if bias15 == "BEARISH" else 0
 
     if breakout:
 
         stage = "MARKUP_BREAKOUT"
-        score = min(92, 72 + bull_points)
+        score = min(92, 72 + bull_pts)
 
         note = (
-            "بسته‌شدن دو کندل زیرساختی بالای سقف اخیر؛ "
+            "بسته‌شدن چند کندل بالای سقف ساختاری؛ "
             "شکست صعودی در حال تأیید است."
         )
 
     elif breakdown:
 
         stage = "MARKDOWN_BREAKDOWN"
-        score = min(92, 72 + bear_points)
+        score = min(92, 72 + bear_pts)
 
         note = (
-            "بسته‌شدن دو کندل زیر کف ساختاری؛ "
+            "بسته‌شدن چند کندل زیر کف ساختاری؛ "
             "شکست نزولی در حال تأیید است."
         )
 
     elif hh and hl:
 
         stage = "MARKUP"
-        score = min(88, 65 + bull_points)
+        score = min(88, 65 + bull_pts)
 
         note = (
             "سقف بالاتر و کف بالاتر؛ "
@@ -667,7 +328,7 @@ def classify(m5, m15):
     elif lh and ll:
 
         stage = "MARKDOWN"
-        score = min(88, 65 + bear_points)
+        score = min(88, 65 + bear_pts)
 
         note = (
             "سقف پایین‌تر و کف پایین‌تر؛ "
@@ -686,7 +347,7 @@ def classify(m5, m15):
 
         note = (
             "پیشروی سقف‌ها متوقف یا ضعیف شده؛ "
-            "توزیع احتمالی است، اما شکست نزولی تأیید نشده."
+            "توزیع احتمالی است، اما شکست نزولی هنوز تأیید نشده."
         )
 
     elif (equal_lows or hl) and bias15 != "BULLISH":
@@ -701,7 +362,7 @@ def classify(m5, m15):
 
         note = (
             "فشار نزولی در کف ضعیف شده؛ "
-            "انباشت احتمالی است، اما شکست صعودی تأیید نشده."
+            "انباشت احتمالی است، اما شکست صعودی هنوز تأیید نشده."
         )
 
     else:
@@ -710,36 +371,21 @@ def classify(m5, m15):
         score = 52
 
         note = (
-            "ساختار بینابینی است و جهت روشن یا شکست تأییدشده‌ای دیده نمی‌شود."
+            "ساختار بینابینی است و جهت روشن "
+            "یا شکست تأییدشده‌ای دیده نمی‌شود."
         )
 
-    if bias15 == "BEARISH" and stage in (
-        "DISTRIBUTION_TOP",
-        "MARKUP"
+    if (
+        bias15 == "BEARISH"
+        and stage in ("DISTRIBUTION_TOP", "MARKUP")
     ):
+        note += " تایم‌فریم ۱۵ دقیقه زمینه نزولی دارد."
 
-        note += " زمینه تایم‌فریم ۱۵ دقیقه نزولی است."
-
-    elif bias15 == "BULLISH" and stage in (
-        "ACCUMULATION_BOTTOM",
-        "MARKDOWN"
+    elif (
+        bias15 == "BULLISH"
+        and stage in ("ACCUMULATION_BOTTOM", "MARKDOWN")
     ):
-
-        note += " زمینه تایم‌فریم ۱۵ دقیقه صعودی است."
-
-    markers = detect_structure_markers(
-        highs,
-        lows,
-        pivots
-    )
-
-    markers.extend(
-        detect_low_volume_spike(m5)
-    )
-
-    markers.extend(
-        detect_sellers_move_in(m5, highs)
-    )
+        note += " تایم‌فریم ۱۵ دقیقه زمینه صعودی دارد."
 
     return {
         "stage": stage,
@@ -750,146 +396,58 @@ def classify(m5, m15):
         "pivot_low": last_low,
         "bias15": bias15,
         "volume_spike": volume_spike,
-        "highs": highs,
-        "lows": lows,
-        "pivots": pivots,
-        "markers": markers,
     }
 
 
 # ============================================================
-# JSON STATE
-# No SQLite and no old database schema.
+# STATE MANAGEMENT
 # ============================================================
 
 def load_state():
 
     try:
-
-        if not STATE_FILE.exists():
-            return {}
-
         data = json.loads(
             STATE_FILE.read_text(encoding="utf-8")
         )
 
-        if isinstance(data, dict):
-            return data
+        return data if isinstance(data, dict) else {}
 
-        return {}
-
-    except Exception as exc:
-
-        log.warning(
-            "Could not read state file. Starting fresh: %s",
-            exc
-        )
-
+    except Exception:
         return {}
 
 
 def save_state(state):
 
-    temporary_file = STATE_FILE.with_suffix(".tmp")
-
-    temporary_file.write_text(
+    STATE_FILE.write_text(
         json.dumps(
             state,
             ensure_ascii=False,
-            indent=2
+            indent=2,
         ),
-        encoding="utf-8"
+        encoding="utf-8",
     )
-
-    temporary_file.replace(STATE_FILE)
-
-
-def should_send_alert(state, symbol, stage, now):
-
-    previous = state.get(symbol, {})
-
-    previous_stage = previous.get("stage")
-
-    previous_sent = float(
-        previous.get("sent_at", 0)
-    )
-
-    changed = previous_stage != stage
-
-    heartbeat_due = (
-        now.timestamp() - previous_sent
-        >= HEARTBEAT_SECONDS
-    )
-
-    return changed or heartbeat_due or FORCE_TELEGRAM
 
 
 # ============================================================
-# CHART DRAWING
+# CHART GENERATION
 # ============================================================
 
-def make_chart(symbol, label, df, result):
+def make_chart(symbol, df, result):
 
     path = CHART_DIR / (
-        f"{label.lower()}_market_cycle.png"
+        f"{symbol.lower()}_market_cycle.png"
     )
 
     view = df.tail(100).copy()
 
-    fig, ax = plt.subplots(figsize=(16, 9))
+    fig, ax = plt.subplots(figsize=(12, 6))
 
-    # --------------------------------------------------------
-    # Candlesticks
-    # --------------------------------------------------------
-
-    for _, candle in view.iterrows():
-
-        x = mdates.date2num(candle["time"])
-
-        bullish = (
-            candle["close"] >= candle["open"]
-        )
-
-        body_color = (
-            "green" if bullish else "red"
-        )
-
-        ax.plot(
-            [x, x],
-            [candle["low"], candle["high"]],
-            color=body_color,
-            linewidth=1
-        )
-
-        body_low = min(
-            candle["open"],
-            candle["close"]
-        )
-
-        body_height = abs(
-            candle["close"] - candle["open"]
-        )
-
-        if body_height == 0:
-            body_height = max(
-                abs(candle["close"]) * 0.00005,
-                0.00001
-            )
-
-        rectangle = Rectangle(
-            (x - 0.0012, body_low),
-            0.0024,
-            body_height,
-            facecolor=body_color,
-            edgecolor=body_color,
-            alpha=0.75
-        )
-
-        ax.add_patch(rectangle)
-
-    # --------------------------------------------------------
-    # Last pivot levels
-    # --------------------------------------------------------
+    ax.plot(
+        view["time"],
+        view["close"],
+        linewidth=1.2,
+        label="Close",
+    )
 
     if result.get("pivot_high") is not None:
 
@@ -897,9 +455,7 @@ def make_chart(symbol, label, df, result):
             result["pivot_high"],
             linestyle="--",
             linewidth=1,
-            color="darkred",
-            alpha=0.7,
-            label="Last Pivot High"
+            label="Last pivot high",
         )
 
     if result.get("pivot_low") is not None:
@@ -908,136 +464,31 @@ def make_chart(symbol, label, df, result):
             result["pivot_low"],
             linestyle="--",
             linewidth=1,
-            color="darkgreen",
-            alpha=0.7,
-            label="Last Pivot Low"
+            label="Last pivot low",
         )
-
-    # --------------------------------------------------------
-    # Pivot points
-    # --------------------------------------------------------
-
-    for pivot in result.get("pivots", []):
-
-        if pivot["i"] < view.index.min():
-            continue
-
-        color = (
-            "red" if pivot["type"] == "H"
-            else "green"
-        )
-
-        marker = (
-            "^" if pivot["type"] == "H"
-            else "v"
-        )
-
-        ax.scatter(
-            pivot["time"],
-            pivot["price"],
-            color=color,
-            marker=marker,
-            s=35,
-            zorder=5
-        )
-
-    # --------------------------------------------------------
-    # Pattern markers
-    # --------------------------------------------------------
-
-    marker_colors = {
-        "HOOK": "blue",
-        "RALLY": "green",
-        "NEG_HOOK": "red",
-        "DOWN_RALLY": "darkred",
-        "U_FLAG": "purple",
-        "INVERTED_U": "orange",
-        "FINAL_TOP": "darkred",
-        "FINAL_BOTTOM": "darkgreen",
-        "SELLERS": "black",
-        "LVS": "magenta",
-    }
-
-    for marker in result.get("markers", []):
-
-        i = marker["i"]
-
-        if i not in df.index:
-            continue
-
-        if i < view.index.min():
-            continue
-
-        candle_time = df.loc[i, "time"]
-
-        color = marker_colors.get(
-            marker["kind"],
-            "black"
-        )
-
-        ax.scatter(
-            candle_time,
-            marker["price"],
-            color=color,
-            s=65,
-            zorder=8
-        )
-
-        ax.annotate(
-            marker["label"],
-            (candle_time, marker["price"]),
-            xytext=(0, 12),
-            textcoords="offset points",
-            ha="center",
-            fontsize=7,
-            color=color,
-            fontweight="bold",
-            bbox={
-                "boxstyle": "round,pad=0.2",
-                "fc": "white",
-                "ec": color,
-                "alpha": 0.8
-            }
-        )
-
-    # --------------------------------------------------------
-    # Chart titles
-    # --------------------------------------------------------
 
     ax.set_title(
-        f"{label} | {symbol} | "
-        f"{result['stage']} | "
-        f"Score {result['score']}/100",
-        fontsize=13,
-        fontweight="bold"
+        f"{symbol} | {result['stage']} | "
+        f"Heuristic {result['score']}/100"
     )
 
     ax.set_xlabel("UTC")
     ax.set_ylabel("Price")
 
     ax.grid(alpha=0.25)
-
-    ax.xaxis_date()
+    ax.legend(loc="best")
 
     ax.xaxis.set_major_formatter(
         mdates.DateFormatter(
             "%m-%d %H:%M",
-            tz=timezone.utc
+            tz=timezone.utc,
         )
     )
 
-    ax.legend(loc="best")
-
     fig.autofmt_xdate()
-
     fig.tight_layout()
 
-    fig.savefig(
-        path,
-        dpi=150,
-        bbox_inches="tight"
-    )
-
+    fig.savefig(path, dpi=140)
     plt.close(fig)
 
     return path
@@ -1049,68 +500,102 @@ def make_chart(symbol, label, df, result):
 
 def telegram_send(message, photo_path=None):
 
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT:
+    if not BOT_TOKEN or not CHAT_ID:
 
-        log.warning(
-            "Telegram secrets are missing."
+        log.error(
+            "Telegram secrets are missing. "
+            "Check TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID."
         )
 
         return False
 
-    base_url = (
-        f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
+    base = (
+        f"https://api.telegram.org/bot{BOT_TOKEN}"
     )
 
-    try:
+    # First attempt: send chart + caption.
+    if photo_path and Path(photo_path).exists():
 
-        if photo_path and Path(photo_path).exists():
+        try:
 
             with open(photo_path, "rb") as photo:
 
                 response = requests.post(
-                    base_url + "/sendPhoto",
+                    base + "/sendPhoto",
                     data={
-                        "chat_id": TELEGRAM_CHAT,
+                        "chat_id": CHAT_ID,
                         "caption": message[:1024],
                     },
                     files={
-                        "photo": photo
+                        "photo": photo,
                     },
-                    timeout=35
+                    timeout=40,
                 )
 
-        else:
+            response.raise_for_status()
 
-            response = requests.post(
-                base_url + "/sendMessage",
-                data={
-                    "chat_id": TELEGRAM_CHAT,
-                    "text": message,
-                    "disable_web_page_preview": True,
-                },
-                timeout=25
+            result = response.json()
+
+            if result.get("ok") is True:
+
+                log.info(
+                    "Telegram photo report sent successfully."
+                )
+
+                return True
+
+            raise RuntimeError(
+                f"Telegram rejected photo: {result}"
             )
+
+        except Exception as exc:
+
+            log.exception(
+                "Telegram photo send failed: %s",
+                exc,
+            )
+
+            log.warning(
+                "Trying to send text report instead."
+            )
+
+    # Fallback: send text report.
+    try:
+
+        response = requests.post(
+            base + "/sendMessage",
+            data={
+                "chat_id": CHAT_ID,
+                "text": message[:4000],
+                "disable_web_page_preview": True,
+            },
+            timeout=30,
+        )
 
         response.raise_for_status()
 
-        data = response.json()
+        result = response.json()
 
-        if not data.get("ok"):
+        if result.get("ok") is True:
 
-            log.error(
-                "Telegram rejected message: %s",
-                data
+            log.info(
+                "Telegram text report sent successfully."
             )
 
-            return False
+            return True
 
-        return True
+        log.error(
+            "Telegram rejected text message: %s",
+            result,
+        )
+
+        return False
 
     except Exception as exc:
 
         log.exception(
-            "Telegram send failed: %s",
-            exc
+            "Telegram text send failed: %s",
+            exc,
         )
 
         return False
@@ -1120,7 +605,9 @@ def telegram_send(message, photo_path=None):
 # REPORT
 # ============================================================
 
-def format_report(symbol, label, result, updated):
+def format_report(symbol, result, updated):
+
+    label = MARKETS.get(symbol, symbol)
 
     return (
         f"MARKET CYCLE DETECTOR | {label}\n"
@@ -1129,12 +616,12 @@ def format_report(symbol, label, result, updated):
         f"Price: {result['price']:.4f}\n"
         f"Heuristic score: {result['score']}/100\n"
         f"15m context: {result['bias15']}\n"
-        f"Last pivot high: {result['pivot_high']}\n"
-        f"Last pivot low: {result['pivot_low']}\n"
+        f"Last pivot high: "
+        f"{result['pivot_high'] if result['pivot_high'] is not None else 'N/A'}\n"
+        f"Last pivot low: "
+        f"{result['pivot_low'] if result['pivot_low'] is not None else 'N/A'}\n"
         f"Volume spike: "
         f"{'YES' if result['volume_spike'] else 'NO'}\n"
-        f"Detected markers: "
-        f"{len(result.get('markers', []))}\n"
         f"Note: {result['note']}\n"
         f"Updated: {updated}\n"
         f"Paper analysis only. No orders executed."
@@ -1147,12 +634,16 @@ def format_report(symbol, label, result, updated):
 
 def main():
 
-    log.info("Starting Market Cycle Detector v2.0")
+    log.info("Starting Market Cycle Detector v2.1")
 
-    log.info(
-        "Markets: %s",
-        list(MARKETS.keys())
-    )
+    log.info("Markets: %s", list(MARKETS.keys()))
+
+    if not BOT_TOKEN or not CHAT_ID:
+
+        log.error(
+            "Telegram configuration is incomplete. "
+            "Reports cannot be sent."
+        )
 
     state = load_state()
 
@@ -1162,121 +653,139 @@ def main():
         "%Y-%m-%d %H:%M UTC"
     )
 
-    successful = 0
+    successful_markets = 0
+    successful_telegram = 0
 
     for symbol, label in MARKETS.items():
 
+        log.info(
+            "Analyzing %s (%s)",
+            label,
+            symbol,
+        )
+
         try:
 
-            log.info(
-                "Analyzing %s (%s)",
-                label,
-                symbol
-            )
-
-            # M5 main analysis
+            # Fetch market data.
             m5 = fetch_candles(
                 symbol,
-                TIMEFRAME
+                TIMEFRAME,
             )
 
-            # M15 confirmation
             m15 = fetch_candles(
                 symbol,
-                CONFIRM_TF
+                CONFIRM_TF,
             )
 
+            # Analyze market.
             result = classify(
                 m5,
-                m15
+                m15,
             )
 
+            # Generate chart.
             chart = make_chart(
                 symbol,
-                label,
                 m5,
-                result
+                result,
             )
 
+            # Build report.
             report = format_report(
                 symbol,
-                label,
                 result,
-                updated
+                updated,
             )
 
             print("\n" + report)
 
-            alert_due = should_send_alert(
-                state,
-                symbol,
-                result["stage"],
-                now
+            successful_markets += 1
+
+            previous = state.get(symbol, {})
+
+            # IMPORTANT:
+            # No stage-change condition.
+            # No six-hour waiting period.
+            # Every successful analysis sends a Telegram report.
+            sent = telegram_send(
+                report,
+                chart,
             )
 
-            if alert_due:
+            if sent:
 
-                sent = telegram_send(
-                    report,
-                    chart
-                )
+                successful_telegram += 1
 
-                if sent:
-
-                    state[symbol] = {
-                        "stage": result["stage"],
-                        "sent_at": now.timestamp(),
-                        "price": result["price"],
-                    }
+                # Save successful send time only after Telegram confirms.
+                state[symbol] = {
+                    "stage": result["stage"],
+                    "sent_at": now.timestamp(),
+                    "price": result["price"],
+                    "telegram_status": "sent",
+                }
 
             else:
 
-                previous = state.get(
-                    symbol,
-                    {}
-                )
-
+                # Keep the previous successful send time.
                 state[symbol] = {
                     "stage": result["stage"],
-                    "sent_at": previous.get(
-                        "sent_at",
-                        now.timestamp()
-                    ),
+                    "sent_at": previous.get("sent_at", 0),
                     "price": result["price"],
+                    "telegram_status": "failed",
                 }
 
-            successful += 1
+                log.error(
+                    "%s report was NOT delivered to Telegram.",
+                    label,
+                )
 
         except Exception as exc:
 
             log.exception(
-                "%s analysis failed",
-                symbol
+                "%s analysis failed: %s",
+                label,
+                exc,
             )
 
-            error_message = (
-                f"MARKET CYCLE ERROR\n"
-                f"Asset: {label}\n"
+            error_report = (
+                f"MARKET CYCLE DETECTOR ERROR | {label}\n"
                 f"Symbol: {symbol}\n"
-                f"Error: {type(exc).__name__}: {exc}"
+                f"Error: {type(exc).__name__}: {exc}\n"
+                f"Updated: {updated}"
             )
 
-            print(error_message)
+            telegram_send(error_report)
 
-            telegram_send(error_message)
-
+    # Save state after processing both markets.
     save_state(state)
 
-    if successful == 0:
+    log.info(
+        "Analysis completed: %d/%d markets.",
+        successful_markets,
+        len(MARKETS),
+    )
+
+    log.info(
+        "Telegram reports delivered: %d/%d.",
+        successful_telegram,
+        successful_markets,
+    )
+
+    if successful_markets == 0:
 
         raise SystemExit(
             "No markets were successfully analyzed."
         )
 
+    if successful_telegram < successful_markets:
+
+        log.warning(
+            "Some Telegram reports were not delivered. "
+            "Check Telegram errors above."
+        )
+
     log.info(
-        "Completed: %d/%d markets",
-        successful,
-        len(MARKETS)
+        "Market Cycle Detector v2.1 completed."
     )
 
 
