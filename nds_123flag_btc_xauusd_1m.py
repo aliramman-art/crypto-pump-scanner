@@ -20,7 +20,7 @@ from matplotlib.patches import Rectangle
 # NDS POSITIVE / NEGATIVE HOOK CYCLE MONITOR
 # BTC: XBTUSDT - Kraken Spot
 # GOLD: PF_XAUUSD - Kraken Futures
-# TIMEFRAMES: 5M / 15M / 1H
+# TIMEFRAMES: 1M / 5M / 1H
 # PAPER / ANALYSIS ONLY - NO ORDERS
 # ============================================================
 
@@ -38,20 +38,20 @@ RETRACE_TOLERANCE = 0.025
 STATE_FILE = Path("nds_signal_state.json")
 
 TIMEFRAMES = {
+    "1H": {
+        "minutes": 60,
+        "spot_interval": 60,
+        "futures_resolution": "1h"
+    },
     "5M": {
         "minutes": 5,
         "spot_interval": 5,
         "futures_resolution": "5m"
     },
-    "15M": {
-        "minutes": 15,
-        "spot_interval": 15,
-        "futures_resolution": "15m"
-    },
-    "1H": {
-        "minutes": 60,
-        "spot_interval": 60,
-        "futures_resolution": "1h"
+    "1M": {
+        "minutes": 1,
+        "spot_interval": 1,
+        "futures_resolution": "1m"
     }
 }
 
@@ -1351,7 +1351,7 @@ def telegram_credentials():
     return token, chat_id
 
 
-def telegram_photo(filename, caption):
+def telegram_photo(filename, caption=""):
 
     token, chat_id = telegram_credentials()
 
@@ -1370,7 +1370,7 @@ def telegram_photo(filename, caption):
             url,
             data={
                 "chat_id": chat_id,
-                "caption": caption[:1024]
+                "caption": caption
             },
             files={"photo": photo},
             timeout=45
@@ -1698,26 +1698,13 @@ def process_market(
         filename
     )
 
-    report = make_report(
-        name,
-        symbol,
-        timeframe_name,
-        df,
-        pivots,
-        hooks,
-        signals,
-        cycle,
-        new_signals
-    )
-
-    print("\n" + "=" * 70)
-    print(report)
-
+    # ارسال تصویر بدون گزارش و کپشن
     telegram_photo(
         str(filename),
-        report
+        ""
     )
 
+    # پیام سیگنال‌های جدید همچنان جداگانه ارسال می‌شود.
     send_new_signal_alerts(
         name,
         symbol,
