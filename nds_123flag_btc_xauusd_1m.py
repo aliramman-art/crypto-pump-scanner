@@ -1,8 +1,16 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+NDS Double Hook MTF
+M15: bullish impulse followed by bearish correction >= 86.4% of that impulse.
+M1: two consecutive bullish hooks, then a close above both hook highs.
+Paper trading only. No private API keys and no live orders.
+"""
 
 import os
-import time
-import json
+import sqlite3
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
@@ -12,1762 +20,837 @@ import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import matplotlib.dates as mdates
 from matplotlib.patches import Rectangle
 
 
 # ============================================================
-# NDS POSITIVE / NEGATIVE HOOK CYCLE MONITOR
-# BTC: XBTUSDT - Kraken Spot
-# GOLD: PF_XAUUSD - Kraken Futures
-# TIMEFRAMES: 1M / 5M / 1H
-# PAPER / ANALYSIS ONLY - NO ORDERS
+# CONFIG
 # ============================================================
 
-VERSION = "2.1.0"
+DB_PATH = Path(os.getenv("NDS_DB_PATH", "nds_double_hook.sqlite3"))
+CHART_DIR = Path("charts")
+CHART_DIR.mkdir(exist_ok=True)
 
-CANDLE_COUNT = 500
-PLOT_CANDLES = 220
-
-PIVOT_LEFT = 3
-PIVOT_RIGHT = 3
-
-RETRACE_LEVEL = 0.864
-RETRACE_TOLERANCE = 0.025
-
-STATE_FILE = Path("nds_signal_state.json")
-
-TIMEFRAMES = {
-    "1H": {
-        "minutes": 60,
-        "spot_interval": 60,
-        "futures_resolution": "1h"
-    },
-    "5M": {
-        "minutes": 5,
-        "spot_interval": 5,
-        "futures_resolution": "5m"
-    },
-    "1M": {
-        "minutes": 1,
-        "spot_interval": 1,
-        "futures_resolution": "1m"
-    }
-}
-
-OUTPUT_DIR = Path("charts")
-OUTPUT_DIR.mkdir(exist_ok=True)
-
+# BTC: Kraken Spot. GOLD: Kraken Futures public chart API.
 MARKETS = {
     "BTC": {
+        "kind": "spot",
         "symbol": "XBTUSDT",
-        "source": "SPOT"
+        "display": "BTC / XBTUSDT",
     },
-    "XAUUSD": {
+    "GOLD": {
+        "kind": "futures",
         "symbol": "PF_XAUUSD",
-        "source": "FUTURES"
-    }
+        "display": "GOLD / PF_XAUUSD",
+    },
 }
+
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN", "")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_CHAT", "")
+
+ATR_PERIOD = 14
+PIVOT_LEFT = 3
+PIVOT_RIGHT = 3
+MIN_BULL_LEG_ATR = 2.0
+MIN_BEAR_CORRECTION_ATR = 0.8
+M15_RETRACE_TRIGGER = 0.864
+M15_TP_RETRACE = 0.864
+
+M1_HISTORY = 700
+M15_HISTORY = 700
+CHART_CANDLES = 180
+PAPER_QUANTITY = 1.0
+
+# No minimum RR filter is imposed by default. Set to 1.0, 1.5, etc. if desired.
+MIN_RR = float(os.getenv("MIN_RR", "0"))
+SIGNAL_LOOKBACK_MINUTES = 10  # workflow runs every 5 minutes
+
+REQUEST_TIMEOUT = 25
+USER_AGENT = "NDS-Double-Hook-MTF/1.0"
+
+
+# ============================================================
+# LOGGING / DATABASE
+# ============================================================
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s"
 )
-
 log = logging.getLogger("NDS")
 
-SESSION = requests.Session()
-SESSION.headers.update({
-    "User-Agent": "NDS-Hook-Cycle-Monitor/2.1"
-})
 
-
-# ============================================================
-# SIGNAL STATE
-# ============================================================
-
-def load_signal_state():
-
-    if not STATE_FILE.exists():
-        return {}
-
-    try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-
-        return data if isinstance(data, dict) else {}
-
-    except Exception:
-        log.exception("Could not read signal state.")
-        return {}
-
-
-def save_signal_state(state):
-
-    temp_file = STATE_FILE.with_suffix(".tmp")
-
-    with open(temp_file, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2, ensure_ascii=False)
-
-    temp_file.replace(STATE_FILE)
-
-
-def signal_key(market, timeframe, signal):
-
-    return (
-        f"{market}|{timeframe}|"
-        f"{signal['hook_type']}|"
-        f"{signal['direction']}|"
-        f"{signal['pivot']['time']}"
-    )
-
-
-# ============================================================
-# DATA
-# ============================================================
-
-def clean_data(df, timeframe_minutes):
-
-    cols = [
-        "time", "open", "high",
-        "low", "close", "volume"
-    ]
-
-    df = df[cols].copy()
-
-    df["time"] = pd.to_datetime(
-        df["time"], utc=True, errors="coerce"
-    )
-
-    for col in [
-        "open", "high", "low", "close", "volume"
-    ]:
-        df[col] = pd.to_numeric(
-            df[col], errors="coerce"
+def db_connect():
+    con = sqlite3.connect(DB_PATH)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS trades (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL,
+            setup_key TEXT NOT NULL,
+            signal_time TEXT NOT NULL,
+            entry REAL NOT NULL,
+            stop_loss REAL NOT NULL,
+            take_profit REAL NOT NULL,
+            quantity REAL NOT NULL,
+            status TEXT NOT NULL,
+            exit_time TEXT,
+            exit_price REAL,
+            pnl REAL,
+            pnl_pct REAL,
+            result TEXT
         )
+    """)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS signals (
+            symbol TEXT PRIMARY KEY,
+            last_signal_key TEXT
+        )
+    """)
+    con.commit()
+    return con
 
-    df = df.dropna(
-        subset=["time", "open", "high", "low", "close"]
+
+def get_open_trade(con, symbol):
+    row = con.execute(
+        """SELECT id, setup_key, signal_time, entry, stop_loss,
+                  take_profit, quantity
+           FROM trades
+           WHERE symbol=? AND status='OPEN'
+           ORDER BY id DESC LIMIT 1""",
+        (symbol,)
+    ).fetchone()
+    return row
+
+
+def get_last_signal_key(con, symbol):
+    row = con.execute(
+        "SELECT last_signal_key FROM signals WHERE symbol=?", (symbol,)
+    ).fetchone()
+    return row[0] if row else None
+
+
+def set_last_signal_key(con, symbol, key):
+    con.execute(
+        """INSERT INTO signals(symbol,last_signal_key) VALUES(?,?)
+           ON CONFLICT(symbol) DO UPDATE SET last_signal_key=excluded.last_signal_key""",
+        (symbol, key)
     )
-
-    df = df.sort_values("time")
-    df = df.drop_duplicates("time")
-
-    current_bucket = pd.Timestamp.now(
-        tz="UTC"
-    ).floor(f"{timeframe_minutes}min")
-
-    # فقط کندل‌های بسته‌شده
-    df = df[df["time"] < current_bucket]
-
-    return df.tail(CANDLE_COUNT).reset_index(drop=True)
+    con.commit()
 
 
-def fetch_btc(timeframe_minutes):
+# ============================================================
+# MARKET DATA
+# ============================================================
 
+def http_get(url, params=None):
+    response = requests.get(
+        url,
+        params=params,
+        timeout=REQUEST_TIMEOUT,
+        headers={"User-Agent": USER_AGENT}
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def fetch_spot_ohlc(pair, interval):
     url = "https://api.kraken.com/0/public/OHLC"
-
-    r = SESSION.get(
-        url,
-        params={
-            "pair": "XBTUSDT",
-            "interval": timeframe_minutes
-        },
-        timeout=30
-    )
-
-    r.raise_for_status()
-    data = r.json()
-
+    data = http_get(url, {"pair": pair, "interval": interval})
     if data.get("error"):
-        raise RuntimeError(str(data["error"]))
-
-    result = data["result"]
-
-    pair_key = next(
-        k for k in result if k != "last"
-    )
-
+        raise RuntimeError(f"Kraken Spot error: {data['error']}")
+    result = data.get("result", {})
+    pair_key = next((k for k in result.keys() if k != "last"), None)
+    if not pair_key:
+        raise RuntimeError(f"No OHLC data returned for {pair}")
+    rows = result[pair_key]
     df = pd.DataFrame(
-        result[pair_key],
-        columns=[
-            "time", "open", "high", "low",
-            "close", "vwap", "volume", "count"
-        ]
+        rows,
+        columns=["time", "open", "high", "low", "close", "vwap", "volume", "count"]
     )
+    df = df[["time", "open", "high", "low", "close", "volume"]].copy()
+    df["time"] = pd.to_datetime(df["time"].astype(float), unit="s", utc=True)
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    return clean_closed_candles(df, interval)
 
-    df["time"] = pd.to_datetime(
-        df["time"], unit="s", utc=True
-    )
 
-    return clean_data(df, timeframe_minutes)
+def fetch_futures_ohlc(symbol, resolution):
+    # Kraken Futures public chart endpoint:
+    # /api/charts/{price_type}/{symbol}/{resolution}
+    now = int(datetime.now(timezone.utc).timestamp())
+    minutes = 1 if resolution == "1m" else 15
+    start = now - (M1_HISTORY if minutes == 1 else M15_HISTORY) * minutes * 60
+    url = f"https://futures.kraken.com/api/charts/v1/trade/{symbol}/{resolution}"
+    data = http_get(url, {"from": start, "to": now})
 
-
-def fetch_gold(timeframe_minutes, resolution):
-
-    now = int(time.time())
-
-    start = (
-        now
-        - CANDLE_COUNT * timeframe_minutes * 60
-        - 600
-    )
-
-    url = (
-        "https://futures.kraken.com/"
-        f"api/charts/v1/trade/PF_XAUUSD/{resolution}"
-    )
-
-    r = SESSION.get(
-        url,
-        params={
-            "from": start,
-            "to": now
-        },
-        timeout=30
-    )
-
-    r.raise_for_status()
-
-    data = r.json()
-    candles = data.get("candles", [])
-
+    candles = data.get("candles")
+    if candles is None and isinstance(data.get("result"), dict):
+        candles = data["result"].get("candles")
     if not candles:
-        raise RuntimeError(
-            "No gold candles returned: " + str(data)
-        )
+        raise RuntimeError(f"No Futures candles returned for {symbol} {resolution}")
 
     df = pd.DataFrame(candles)
+    rename = {
+        "time": "time", "open": "open", "high": "high",
+        "low": "low", "close": "close", "volume": "volume"
+    }
+    df = df.rename(columns=rename)
+    required = ["time", "open", "high", "low", "close"]
+    if not all(c in df.columns for c in required):
+        raise RuntimeError(f"Unexpected Kraken Futures candle format: {list(df.columns)}")
 
-    if "time" not in df.columns:
-        raise RuntimeError(
-            "Gold candle response has no time field."
-        )
-
-    df["time"] = pd.to_datetime(
-        df["time"], unit="ms", utc=True
-    )
-
-    for col in [
-        "open", "high", "low", "close", "volume"
-    ]:
-        if col not in df.columns:
-            df[col] = 0
-
-    return clean_data(df, timeframe_minutes)
+    # Kraken Futures chart timestamps are normally milliseconds.
+    raw_time = pd.to_numeric(df["time"], errors="coerce")
+    unit = "ms" if raw_time.dropna().median() > 10**11 else "s"
+    df["time"] = pd.to_datetime(raw_time, unit=unit, utc=True)
+    if "volume" not in df:
+        df["volume"] = 0.0
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    return clean_closed_candles(df[["time", "open", "high", "low", "close", "volume"]], minutes)
 
 
-# ============================================================
-# PIVOTS / NODES
-# ============================================================
+def clean_closed_candles(df, interval_minutes):
+    df = df.dropna(subset=["time", "open", "high", "low", "close"]).copy()
+    df = df.sort_values("time").drop_duplicates("time").reset_index(drop=True)
+    now = pd.Timestamp.now(tz="UTC")
+    # Ignore the still-forming candle. Candle timestamp is its opening time.
+    df = df[df["time"] + pd.Timedelta(minutes=interval_minutes) <= now]
+    return df.reset_index(drop=True)
 
-def find_pivots(df):
 
-    raw = []
-
-    for i in range(
-        PIVOT_LEFT,
-        len(df) - PIVOT_RIGHT
-    ):
-
-        hw = df["high"].iloc[
-            i-PIVOT_LEFT:i+PIVOT_RIGHT+1
-        ]
-
-        lw = df["low"].iloc[
-            i-PIVOT_LEFT:i+PIVOT_RIGHT+1
-        ]
-
-        h = float(df.iloc[i]["high"])
-        l = float(df.iloc[i]["low"])
-
-        if (
-            h == hw.max()
-            and (hw == h).sum() == 1
-        ):
-            raw.append({
-                "i": i,
-                "price": h,
-                "kind": "H",
-                "time": df.iloc[i]["time"]
-            })
-
-        if (
-            l == lw.min()
-            and (lw == l).sum() == 1
-        ):
-            raw.append({
-                "i": i,
-                "price": l,
-                "kind": "L",
-                "time": df.iloc[i]["time"]
-            })
-
-    raw.sort(key=lambda p: p["i"])
-
-    pivots = []
-
-    for p in raw:
-
-        if not pivots:
-            pivots.append(p)
-            continue
-
-        prev = pivots[-1]
-
-        if prev["kind"] == p["kind"]:
-
-            if p["kind"] == "H":
-                if p["price"] > prev["price"]:
-                    pivots[-1] = p
-
-            else:
-                if p["price"] < prev["price"]:
-                    pivots[-1] = p
-
-        else:
-            pivots.append(p)
-
-    for n, p in enumerate(pivots, start=1):
-        p["node"] = n
-
-    return pivots
+def fetch_market_data(market):
+    kind = market["kind"]
+    symbol = market["symbol"]
+    if kind == "spot":
+        m1 = fetch_spot_ohlc(symbol, 1)
+        m15 = fetch_spot_ohlc(symbol, 15)
+    else:
+        m1 = fetch_futures_ohlc(symbol, "1m")
+        m15 = fetch_futures_ohlc(symbol, "15m")
+    if len(m1) < 100 or len(m15) < 50:
+        raise RuntimeError(f"Not enough candles for {symbol}: M1={len(m1)}, M15={len(m15)}")
+    return m1, m15
 
 
 # ============================================================
-# RETRACEMENT
+# INDICATORS AND PIVOTS
 # ============================================================
 
-def retracement_price(start, peak):
+def add_atr(df, period=ATR_PERIOD):
+    out = df.copy()
+    prev_close = out["close"].shift(1)
+    tr = pd.concat([
+        out["high"] - out["low"],
+        (out["high"] - prev_close).abs(),
+        (out["low"] - prev_close).abs()
+    ], axis=1).max(axis=1)
+    out["atr"] = tr.rolling(period).mean()
+    return out
 
-    return peak - (
-        (peak - start) * RETRACE_LEVEL
-    )
 
+def find_pivots(df, left=PIVOT_LEFT, right=PIVOT_RIGHT):
+    """Confirmed fractal pivots. A pivot is only available after right bars close."""
+    highs = []
+    lows = []
+    h = df["high"].to_numpy()
+    l = df["low"].to_numpy()
 
-def negative_retracement_price(start_high, trough):
+    for i in range(left, len(df) - right):
+        high_window = h[i-left:i+right+1]
+        low_window = l[i-left:i+right+1]
 
-    return trough + (
-        (start_high - trough) * RETRACE_LEVEL
-    )
+        if h[i] == np.max(high_window) and np.sum(high_window == h[i]) == 1:
+            highs.append(i)
+        if l[i] == np.min(low_window) and np.sum(low_window == l[i]) == 1:
+            lows.append(i)
+
+    return highs, lows
 
 
 # ============================================================
-# HOOK DETECTION
+# M15 SETUP: BULLISH IMPULSE + DEEP BEARISH CORRECTION
 # ============================================================
 
-def detect_hook_candidates(pivots, hook_type):
-
+def detect_m15_setup(m15):
     """
-    Positive:
-        Anchor = starting low.
-        Three highs should rise.
-        Three lows should descend.
+    Returns latest valid:
+      A = start of prior bullish impulse (swing low)
+      B = end of bullish impulse (swing high)
+      C = end/current low of bearish correction
+      TP = 86.4% upward retracement of bearish correction C->B
 
-    Negative:
-        Anchor = starting high.
-        Three lows should descend.
-        Three highs should rise.
-
-    The signal is generated as soon as the third
-    high or third low is confirmed.
-
-    H3 = SELL
-    L3 = BUY
-
-    86.4% is NOT a signal condition.
+    The bearish correction must retrace at least 86.4% of A->B.
     """
+    data = add_atr(m15).reset_index(drop=True)
+    pivot_highs, pivot_lows = find_pivots(data)
 
-    hooks = []
-
-    anchor_kind = "L" if hook_type == "POSITIVE" else "H"
-
-    for start_index in range(len(pivots)):
-
-        anchor = pivots[start_index]
-
-        if anchor["kind"] != anchor_kind:
+    candidates = []
+    for a_idx in pivot_lows:
+        a_price = float(data.loc[a_idx, "low"])
+        atr_a = data.loc[a_idx, "atr"]
+        if pd.isna(atr_a) or atr_a <= 0:
             continue
 
-        following = pivots[start_index + 1:]
-
-        if len(following) < 4:
-            continue
-
-        highs = []
-        lows = []
-        selected = []
-
-        terminal = None
-
-        for p in following:
-
-            selected.append(p)
-
-            if p["kind"] == "H":
-                highs.append(p)
-            else:
-                lows.append(p)
-
-            # اولین پیوت سوم
-            if len(highs) >= 3:
-                terminal = highs[2]
-                break
-
-            if len(lows) >= 3:
-                terminal = lows[2]
-                break
-
-        if terminal is None:
-            continue
-
-        # برای ارزیابی هندسه، حداقل دو پیوت از نوع مقابل
-        if len(highs) < 2 or len(lows) < 2:
-            continue
-
-        high_prices = [p["price"] for p in highs]
-        low_prices = [p["price"] for p in lows]
-
-        if hook_type == "POSITIVE":
-
-            # قله‌ها صعودی و دره‌ها نزولی
-            peaks_ok = all(
-                high_prices[i] < high_prices[i + 1]
-                for i in range(len(high_prices) - 1)
-            )
-
-            troughs_ok = all(
-                low_prices[i] > low_prices[i + 1]
-                for i in range(len(low_prices) - 1)
-            )
-
-            anchor_ok = all(
-                p["price"] > anchor["price"]
-                for p in selected
-            )
-
-        else:
-
-            # هوک منفی: تصویر آینه‌ای هوک مثبت
-            troughs_ok = all(
-                low_prices[i] > low_prices[i + 1]
-                for i in range(len(low_prices) - 1)
-            )
-
-            peaks_ok = all(
-                high_prices[i] < high_prices[i + 1]
-                for i in range(len(high_prices) - 1)
-            )
-
-            anchor_ok = all(
-                p["price"] < anchor["price"]
-                for p in selected
-            )
-
-        if not (peaks_ok and troughs_ok and anchor_ok):
-            continue
-
-        direction = (
-            "SELL" if terminal["kind"] == "H"
-            else "BUY"
-        )
-
-        if hook_type == "POSITIVE":
-
-            target = (
-                retracement_price(
-                    anchor["price"],
-                    highs[2]["price"]
-                )
-                if len(highs) >= 3
-                else None
-            )
-
-        else:
-
-            target = (
-                negative_retracement_price(
-                    anchor["price"],
-                    lows[2]["price"]
-                )
-                if len(lows) >= 3
-                else None
-            )
-
-        points = [anchor] + selected
-
-        # سیگنال به پیوت سوم وابسته است، نه به 86.4
-        hooks.append({
-            "type": hook_type,
-            "points": points,
-            "start": anchor,
-            "highs": highs,
-            "lows": lows,
-            "terminal": terminal,
-            "direction": direction,
-            "target": target,
-            "completed": (
-                len(highs) >= 3 and len(lows) >= 3
-            )
-        })
-
-    # حذف کاندیداهای تکراری با پیوت پایانی یکسان
-    unique = {}
-    for hook in hooks:
-        key = (
-            hook["type"],
-            hook["terminal"]["i"],
-            hook["direction"]
-        )
-        unique[key] = hook
-
-    return list(unique.values())
-
-
-def find_positive_hooks(pivots):
-
-    return detect_hook_candidates(
-        pivots,
-        "POSITIVE"
-    )
-
-
-def find_negative_hooks(pivots):
-
-    return detect_hook_candidates(
-        pivots,
-        "NEGATIVE"
-    )
-
-
-def find_all_hooks(pivots):
-
-    return (
-        find_positive_hooks(pivots)
-        + find_negative_hooks(pivots)
-    )
-
-
-def find_hook_signals(hooks):
-
-    signals = []
-
-    for hook in hooks:
-
-        p = hook["terminal"]
-
-        signals.append({
-            "hook_type": hook["type"],
-            "direction": hook["direction"],
-            "pivot": p,
-            "price": p["price"],
-            "time": p["time"],
-            "node": p["node"],
-            "target": hook["target"]
-        })
-
-    signals.sort(
-        key=lambda s: s["pivot"]["i"]
-    )
-
-    return signals
-
-
-# ============================================================
-# PARTIAL HOOK PROGRESS
-# ============================================================
-
-def find_partial_hook(pivots):
-
-    patterns = [
-        ("L", "H"),
-        ("L", "H", "L"),
-        ("L", "H", "L", "H"),
-        ("L", "H", "L", "H", "L"),
-        ("L", "H", "L", "H", "L", "H"),
-        ("L", "H", "L", "H", "L", "H", "L")
-    ]
-
-    best = None
-
-    for start in range(len(pivots)):
-
-        seq = pivots[start:]
-
-        if not seq:
-            continue
-
-        kinds = tuple(
-            p["kind"] for p in seq
-        )
-
-        for pattern in patterns:
-
-            if len(kinds) < len(pattern):
+        for b_idx in pivot_highs:
+            if b_idx <= a_idx:
+                continue
+            b_price = float(data.loc[b_idx, "high"])
+            bull_range = b_price - a_price
+            if bull_range <= 0 or bull_range / float(atr_a) < MIN_BULL_LEG_ATR:
                 continue
 
-            if kinds[:len(pattern)] != pattern:
+            for c_idx in pivot_lows:
+                if c_idx <= b_idx:
+                    continue
+                c_price = float(data.loc[c_idx, "low"])
+                correction_range = b_price - c_price
+                if correction_range <= 0:
+                    continue
+
+                retracement = correction_range / bull_range
+
+                # A full break below A invalidates this bullish impulse/correction setup.
+                if not (M15_RETRACE_TRIGGER <= retracement < 1.0):
+                    continue
+
+                atr_b = data.loc[b_idx, "atr"]
+                if pd.isna(atr_b) or atr_b <= 0:
+                    continue
+                if correction_range / float(atr_b) < MIN_BEAR_CORRECTION_ATR:
+                    continue
+
+                # Use latest confirmed correction pivot; require the setup to be recent.
+                age = len(data) - 1 - c_idx
+                if age > 80:
+                    continue
+
+                tp = c_price + M15_TP_RETRACE * (b_price - c_price)
+                candidates.append({
+                    "a_idx": a_idx, "b_idx": b_idx, "c_idx": c_idx,
+                    "a": a_price, "b": b_price, "c": c_price,
+                    "correction_pct": retracement * 100.0,
+                    "tp": tp,
+                    "a_time": data.loc[a_idx, "time"],
+                    "b_time": data.loc[b_idx, "time"],
+                    "c_time": data.loc[c_idx, "time"],
+                    "key": f"{data.loc[a_idx, 'time'].isoformat()}|{data.loc[b_idx, 'time'].isoformat()}|{data.loc[c_idx, 'time'].isoformat()}"
+                })
+
+    if not candidates:
+        return None
+
+    # Most recent correction pivot wins.
+    return max(candidates, key=lambda x: x["c_idx"])
+
+
+# ============================================================
+# M1: TWO CONSECUTIVE BULLISH HOOKS
+# ============================================================
+
+def hook_is_valid(df, start_idx, high_idx, pullback_idx):
+    """
+    Hook definition:
+      start swing low -> swing high -> pullback swing low.
+    Wick may cross start, but no CLOSED candle may close below start.
+    """
+    if not (start_idx < high_idx < pullback_idx):
+        return False
+
+    start_price = float(df.loc[start_idx, "low"])
+    high_price = float(df.loc[high_idx, "high"])
+    pullback_price = float(df.loc[pullback_idx, "low"])
+
+    if high_price <= start_price:
+        return False
+
+    closes = df.loc[start_idx:pullback_idx, "close"]
+    if (closes < start_price).any():
+        return False
+
+    # A pullback must exist; avoid accepting a straight-line rise.
+    if pullback_price >= high_price:
+        return False
+
+    return True
+
+
+def detect_double_hook(m1, setup):
+    """
+    Finds two chained hooks:
+      Hook 1: S1 -> H1 -> P1
+      Hook 2: S2=P1 -> H2 -> P2
+    Then waits for a RECENT closed M1 candle above max(H1,H2).
+
+    S2 is the second hook's origin and is used as SL.
+    """
+    df = m1.reset_index(drop=True).copy()
+    pivot_highs, pivot_lows = find_pivots(df)
+
+    correction_time = pd.Timestamp(setup["c_time"])
+    eligible_lows = [i for i in pivot_lows if df.loc[i, "time"] >= correction_time]
+    eligible_highs = [i for i in pivot_highs if df.loc[i, "time"] >= correction_time]
+
+    # Chronological deterministic scan. Stop at the first valid chained pair
+    # for each S1, avoiding combinatorial nested searches.
+    candidates = []
+
+    for s1 in eligible_lows:
+        first_hook = None
+
+        for h1 in (x for x in eligible_highs if x > s1):
+            for p1 in (x for x in eligible_lows if x > h1):
+                if hook_is_valid(df, s1, h1, p1):
+                    first_hook = (h1, p1)
+                    break
+            if first_hook:
+                break
+
+        if not first_hook:
+            continue
+
+        h1, p1 = first_hook
+        s2 = p1
+        second_hook = None
+
+        for h2 in (x for x in eligible_highs if x > s2 and x != h1):
+            for p2 in (x for x in eligible_lows if x > h2):
+                if hook_is_valid(df, s2, h2, p2):
+                    second_hook = (h2, p2)
+                    break
+            if second_hook:
+                break
+
+        if not second_hook:
+            continue
+
+        h2, p2 = second_hook
+        breakout_level = max(
+            float(df.loc[h1, "high"]),
+            float(df.loc[h2, "high"])
+        )
+
+        candidates.append({
+            "s1_idx": s1, "h1_idx": h1, "p1_idx": p1,
+            "s2_idx": s2, "h2_idx": h2, "p2_idx": p2,
+            "s1": float(df.loc[s1, "low"]),
+            "h1": float(df.loc[h1, "high"]),
+            "s2": float(df.loc[s2, "low"]),
+            "h2": float(df.loc[h2, "high"]),
+            "p2": float(df.loc[p2, "low"]),
+            "breakout_level": breakout_level,
+            "hook1_time": df.loc[h1, "time"],
+            "hook2_time": df.loc[h2, "time"],
+            "p2_time": df.loc[p2, "time"],
+        })
+
+    if not candidates:
+        return None
+
+    # Most recently completed double-hook structure.
+    hook = max(candidates, key=lambda x: x["p2_idx"])
+    now = pd.Timestamp.now(tz="UTC")
+    cutoff = now - pd.Timedelta(minutes=SIGNAL_LOOKBACK_MINUTES)
+
+    # Breakout must be on a recent CLOSED candle. Historical breakouts must
+    # not be replayed as fresh signals on a later GitHub Actions run.
+    for i in range(hook["p2_idx"] + 1, len(df)):
+        candle = df.loc[i]
+        candle_time = pd.Timestamp(candle["time"])
+        if candle_time < cutoff:
+            continue
+        if float(candle["close"]) > hook["breakout_level"]:
+            entry = float(candle["close"])
+            sl = hook["s2"]
+            tp = float(setup["tp"])
+
+            if not (sl < entry < tp):
                 continue
 
-            pts = seq[:len(pattern)]
-            prices = [p["price"] for p in pts]
+            risk = entry - sl
+            reward = tp - entry
+            rr = reward / risk if risk > 0 else 0.0
+            if rr < MIN_RR:
+                continue
 
-            valid = True
+            return {
+                **hook,
+                "entry": entry,
+                "sl": sl,
+                "tp": tp,
+                "rr": rr,
+                "signal_time": candle["time"],
+                "signal_idx": i,
+                "setup_key": setup["key"],
+                "status": "BUY"
+            }
 
-            if len(pts) >= 4:
-                valid = valid and prices[1] < prices[3]
-
-            if len(pts) >= 5:
-                valid = valid and prices[2] > prices[4]
-
-            if len(pts) >= 6:
-                valid = valid and prices[3] < prices[5]
-
-            if len(pts) >= 7:
-                valid = valid and prices[4] > prices[6]
-
-            if valid:
-                if best is None or len(pts) > len(best):
-                    best = pts
-
-    return best
-
-
-# ============================================================
-# POSITIVE CYCLE STAGES
-# ============================================================
-
-def detect_cycle(pivots, hooks, last_price):
-
-    result = {
-        "hook1": None,
-        "hook2": None,
-        "rally1": None,
-        "correction": None,
-        "rally2": None,
-        "flag": None,
-        "retracement": None,
-        "next_hook": None,
-        "stage": "WAITING FOR POSITIVE HOOK 1",
-        "notes": []
+    return {
+        **hook,
+        "status": "WAIT_BREAKOUT",
+        "breakout_level": hook["breakout_level"],
+        "sl": hook["s2"],
+        "tp": float(setup["tp"])
     }
 
-    positive_hooks = [
-        h for h in hooks
-        if h["type"] == "POSITIVE"
-    ]
 
-    completed_hooks = [
-        h for h in positive_hooks
-        if h["completed"] and h["target"] is not None
-    ]
+# ============================================================
+# PAPER TRADE MANAGEMENT
+# ============================================================
 
-    if positive_hooks:
-        result["hook1"] = positive_hooks[0]
-
-    if len(completed_hooks) >= 2:
-        result["hook1"] = completed_hooks[-2]
-        result["hook2"] = completed_hooks[-1]
-
-    elif len(completed_hooks) == 1:
-        result["hook1"] = completed_hooks[0]
-
-    if not result["hook1"]:
-
-        partial = find_partial_hook(pivots)
-
-        if partial:
-            result["stage"] = (
-                f"POSITIVE HOOK 1 FORMING "
-                f"({len(partial)}/7 NODES)"
-            )
-
-        return result
-
-    if not result["hook2"]:
-        result["stage"] = (
-            "HOOK 1 COMPLETED | WAITING FOR HOOK 2"
-        )
-        return result
-
-    h2 = result["hook2"]
-    hook2_end_i = h2["terminal"]["i"]
-
-    later = [
-        p for p in pivots
-        if p["i"] > hook2_end_i
-    ]
-
-    highs = [p for p in later if p["kind"] == "H"]
-    lows = [p for p in later if p["kind"] == "L"]
-
-    if not highs:
-        result["stage"] = (
-            "TWO HOOKS COMPLETED | WAITING FOR RALLY 1"
-        )
-        return result
-
-    rally_start = h2["terminal"]
-    rally_end = highs[0]
-
-    if rally_end["price"] > rally_start["price"]:
-
-        result["rally1"] = (
-            rally_start, rally_end
-        )
-
-        result["stage"] = "RALLY 1 CANDIDATE"
-
-    correction_lows = [
-        p for p in lows
-        if p["i"] > rally_end["i"]
-    ]
-
-    if not correction_lows:
-        return result
-
-    correction_low = correction_lows[-1]
-
-    result["correction"] = (
-        rally_end, correction_low
+def close_trade(con, trade_id, exit_time, exit_price, result):
+    row = con.execute(
+        "SELECT entry, quantity FROM trades WHERE id=?", (trade_id,)
+    ).fetchone()
+    if not row:
+        return
+    entry, quantity = float(row[0]), float(row[1])
+    pnl = (exit_price - entry) * quantity
+    pnl_pct = ((exit_price - entry) / entry) * 100.0 if entry else 0.0
+    con.execute(
+        """UPDATE trades
+           SET status='CLOSED', exit_time=?, exit_price=?, pnl=?, pnl_pct=?, result=?
+           WHERE id=?""",
+        (str(exit_time), exit_price, pnl, pnl_pct, result, trade_id)
     )
+    con.commit()
 
-    result["stage"] = "RALLY 1 | CORRECTION FORMING"
 
-    rally2_highs = [
-        p for p in highs
-        if p["i"] > correction_low["i"]
-    ]
+def manage_open_trade(con, symbol, m1):
+    trade = get_open_trade(con, symbol)
+    if not trade:
+        return None
 
-    if not rally2_highs:
-        return result
+    trade_id, setup_key, signal_time, entry, sl, tp, quantity = trade
+    entry = float(entry)
+    sl = float(sl)
+    tp = float(tp)
+    quantity = float(quantity)
 
-    rally2_end = rally2_highs[-1]
+    after = m1[m1["time"] > pd.Timestamp(signal_time)]
+    exit_info = None
 
-    if rally2_end["price"] > correction_low["price"]:
+    for _, candle in after.iterrows():
+        hit_sl = float(candle["low"]) <= sl
+        hit_tp = float(candle["high"]) >= tp
 
-        result["rally2"] = (
-            correction_low, rally2_end
+        # Conservative rule: if both levels are touched in one candle, count SL first.
+        if hit_sl:
+            close_trade(con, trade_id, candle["time"], sl, "LOSS")
+            exit_info = ("LOSS", sl)
+            break
+        if hit_tp:
+            close_trade(con, trade_id, candle["time"], tp, "WIN")
+            exit_info = ("WIN", tp)
+            break
+
+    if exit_info:
+        return {"closed": True, "result": exit_info[0], "exit": exit_info[1]}
+
+    last_price = float(m1.iloc[-1]["close"])
+    floating_pnl = (last_price - entry) * quantity
+    floating_pct = ((last_price - entry) / entry) * 100.0
+    return {
+        "closed": False,
+        "entry": entry, "sl": sl, "tp": tp,
+        "last": last_price,
+        "floating_pnl": floating_pnl,
+        "floating_pct": floating_pct,
+        "rr": (tp-entry)/(entry-sl) if entry > sl else 0.0
+    }
+
+
+def open_paper_trade(con, symbol, signal):
+    con.execute(
+        """INSERT INTO trades
+           (symbol, setup_key, signal_time, entry, stop_loss, take_profit,
+            quantity, status)
+           VALUES(?,?,?,?,?,?,?,'OPEN')""",
+        (
+            symbol, signal["setup_key"], signal["signal_time"].isoformat(),
+            signal["entry"], signal["sl"], signal["tp"], PAPER_QUANTITY
         )
+    )
+    con.commit()
 
-        result["stage"] = "RALLY 2 CANDIDATE"
 
-    flag_lows = [
-        p for p in lows
-        if p["i"] > rally2_end["i"]
-    ]
-
-    if flag_lows:
-
-        flag_low = flag_lows[-1]
-
-        result["flag"] = (
-            rally2_end, flag_low
-        )
-
-        result["stage"] = "FLAG CANDIDATE | CYCLE F PHASE"
-
-    if result["rally1"]:
-
-        start_rally1 = result["rally1"][0]
-        end_rally1 = result["rally1"][1]
-
-        target = retracement_price(
-            start_rally1["price"],
-            end_rally1["price"]
-        )
-
-        result["retracement"] = target
-
-        if last_price <= target * (
-            1 + RETRACE_TOLERANCE
-        ):
-            result["stage"] = "86.4% RETRACEMENT AREA"
-
-    return result
+def performance_stats(con, symbol):
+    rows = con.execute(
+        """SELECT result, pnl, pnl_pct FROM trades
+           WHERE symbol=? AND status='CLOSED'""",
+        (symbol,)
+    ).fetchall()
+    wins = sum(1 for r in rows if r[0] == "WIN")
+    losses = sum(1 for r in rows if r[0] == "LOSS")
+    total = wins + losses
+    net_pnl = sum(float(r[1] or 0) for r in rows)
+    win_rate = (wins / total * 100.0) if total else 0.0
+    return {
+        "trades": total, "wins": wins, "losses": losses,
+        "win_rate": win_rate, "net_pnl": net_pnl
+    }
 
 
 # ============================================================
-# CHART HELPERS
+# CHART
 # ============================================================
 
-def draw_text(
-    ax, x, y, text,
-    color="white",
-    offset=(0, 12),
-    fontsize=8,
-    box_color="#111827"
-):
+def make_chart(symbol, m1, setup=None, hook=None, trade=None):
+    df = m1.tail(CHART_CANDLES).reset_index(drop=True)
+    if df.empty:
+        return None
 
-    ax.annotate(
-        text,
-        (x, y),
-        xytext=offset,
-        textcoords="offset points",
-        ha="center",
-        va="center",
-        color=color,
-        fontsize=fontsize,
-        fontweight="bold",
-        bbox=dict(
-            boxstyle="round,pad=0.25",
-            facecolor=box_color,
-            edgecolor=color,
-            alpha=0.94
-        ),
-        zorder=15
-    )
+    fig, ax = plt.subplots(figsize=(16, 8))
+    width = 0.62
 
-
-def create_chart(
-    name,
-    symbol,
-    timeframe,
-    df,
-    pivots,
-    hooks,
-    signals,
-    cycle,
-    filename
-):
-
-    view = df.tail(
-        PLOT_CANDLES
-    ).copy().reset_index(drop=True)
-
-    offset = len(df) - len(view)
-
-    fig = plt.figure(
-        figsize=(22, 13),
-        facecolor="#101722"
-    )
-
-    gs = fig.add_gridspec(
-        5, 1,
-        height_ratios=[8, 1.5, 0.15, 0.15, 0.15],
-        hspace=0.05
-    )
-
-    ax = fig.add_subplot(gs[0])
-    vol_ax = fig.add_subplot(
-        gs[1], sharex=ax
-    )
-
-    for a in [ax, vol_ax]:
-
-        a.set_facecolor("#101722")
-
-        a.grid(
-            True,
-            color="#475569",
-            alpha=0.30,
-            linewidth=0.7
-        )
-
-        a.tick_params(
-            colors="#cbd5e1",
-            labelsize=9
-        )
-
-    x = mdates.date2num(
-        view["time"]
-        .dt.tz_convert(None)
-        .dt.to_pydatetime()
-    )
-
-    if len(x) < 2:
-        raise RuntimeError(
-            "Not enough candles to plot."
-        )
-
-    candle_width = (
-        (x[1] - x[0]) * 0.72
-    )
-
-    # Candlesticks
-    for i, row in view.iterrows():
-
-        o = float(row["open"])
-        h = float(row["high"])
-        l = float(row["low"])
-        c = float(row["close"])
-
-        color = (
-            "#00d6a0"
-            if c >= o
-            else "#ff5364"
-        )
-
-        ax.vlines(
-            x[i], l, h,
-            color=color,
-            linewidth=1.1,
-            zorder=2
-        )
-
-        body_height = max(
-            abs(c-o),
-            (h-l) * 0.015,
-            1e-8
-        )
-
+    for i, row in df.iterrows():
+        o, h, l, c = map(float, [row["open"], row["high"], row["low"], row["close"]])
+        up = c >= o
+        body_bottom = min(o, c)
+        body_height = max(abs(c-o), max(h-l, 1e-8) * 0.002)
+        ax.vlines(i, l, h, linewidth=1)
         rect = Rectangle(
-            (x[i] - candle_width/2, min(o, c)),
-            candle_width,
-            body_height,
-            facecolor=color,
-            edgecolor=color,
-            linewidth=0.7,
-            zorder=3
+            (i-width/2, body_bottom), width, body_height,
+            fill=False, linewidth=1.2
         )
-
         ax.add_patch(rect)
 
-        vol_ax.bar(
-            x[i],
-            float(row["volume"]),
-            width=candle_width,
-            color=color,
-            alpha=0.75
-        )
+    if setup:
+        ax.axhline(setup["tp"], linestyle="--", linewidth=1.5, label="TP (86.4% M15 bearish-leg retrace)")
+        ax.axhline(setup["a"], linestyle=":", linewidth=1, label="M15 A")
+        ax.axhline(setup["b"], linestyle=":", linewidth=1, label="M15 B")
+        ax.axhline(setup["c"], linestyle=":", linewidth=1, label="M15 C")
 
-    # Special node detection
-    special_nodes = set()
-
-    for j in range(len(pivots) - 3):
-
-        seq = pivots[j:j+4]
-
-        kinds = "".join(
-            p["kind"] for p in seq
-        )
-
-        if kinds != "HLHL":
-            continue
-
-        h1 = seq[0]["price"]
-        l1 = seq[1]["price"]
-        h2 = seq[2]["price"]
-        l2 = seq[3]["price"]
-
-        if h2 > h1 and l2 < l1:
-
-            for p in seq:
-                special_nodes.add(p["node"])
-
-    visible = [
-        p for p in pivots
-        if p["i"] >= offset
-    ]
-
-    # Draw nodes
-    for p in visible:
-
-        xi = x[p["i"] - offset]
-
-        node_fontsize = (
-            24 if p["node"] in special_nodes else 8
-        )
-
-        if p["kind"] == "H":
-
-            ax.scatter(
-                xi,
-                p["price"],
-                marker="v",
-                s=70,
-                color="#ffca28",
-                edgecolors="#111827",
-                zorder=8
-            )
-
-            draw_text(
-                ax,
-                xi,
-                p["price"],
-                f"N{p['node']} H",
-                color="#ffdf80",
-                offset=(0, 19),
-                fontsize=node_fontsize,
-                box_color="#493b13"
-            )
-
-        else:
-
-            ax.scatter(
-                xi,
-                p["price"],
-                marker="^",
-                s=70,
-                color="#42a5f5",
-                edgecolors="#111827",
-                zorder=8
-            )
-
-            draw_text(
-                ax,
-                xi,
-                p["price"],
-                f"N{p['node']} L",
-                color="#9bd1ff",
-                offset=(0, -20),
-                fontsize=node_fontsize,
-                box_color="#123654"
-            )
-
-    # Draw positive and negative hooks
-    hook_colors = {
-        "POSITIVE": "#00e5a8",
-        "NEGATIVE": "#d58cff"
-    }
-
-    for hook in hooks[-6:]:
-
-        pts = [
-            p for p in hook["points"]
-            if p["i"] >= offset
+    if hook:
+        offset = len(m1) - len(df)
+        points = [
+            ("S1", hook.get("s1"), hook.get("s1_idx")),
+            ("H1", hook.get("h1"), hook.get("h1_idx")),
+            ("S2", hook.get("s2"), hook.get("s2_idx")),
+            ("H2", hook.get("h2"), hook.get("h2_idx")),
+            ("P2", hook.get("p2"), hook.get("p2_idx")),
         ]
+        for label, price, idx in points:
+            if price is not None and idx is not None:
+                x = idx - offset
+                if 0 <= x < len(df):
+                    ax.scatter([x], [price], s=45)
+                    ax.annotate(label, (x, price), xytext=(4, 8),
+                                textcoords="offset points", fontsize=9)
 
-        if len(pts) < 2:
-            continue
+        level = hook.get("breakout_level")
+        if level is not None:
+            ax.axhline(level, linestyle="-.", linewidth=1.2, label="Breakout")
 
-        xx = [
-            x[p["i"] - offset]
-            for p in pts
-        ]
+    if trade:
+        for price, label in [
+            (trade.get("entry"), "ENTRY"),
+            (trade.get("sl"), "SL"),
+            (trade.get("tp"), "TP")
+        ]:
+            if price is not None:
+                ax.axhline(price, linestyle="--", linewidth=1.5, label=f"{label}: {price:.4f}")
 
-        yy = [
-            p["price"]
-            for p in pts
-        ]
+    tick_step = max(1, len(df)//10)
+    ticks = list(range(0, len(df), tick_step))
+    labels = [df.loc[i, "time"].strftime("%m-%d %H:%M") for i in ticks]
+    ax.set_xticks(ticks)
+    ax.set_xticklabels(labels, rotation=35, ha="right")
+    ax.set_title(f"NDS Double Hook MTF | {symbol} | M1")
+    ax.set_ylabel("Price")
+    ax.grid(True, alpha=0.2)
+    ax.legend(loc="best", fontsize=8)
+    fig.tight_layout()
 
-        color = hook_colors[hook["type"]]
-
-        ax.plot(
-            xx,
-            yy,
-            color=color,
-            linewidth=2.5,
-            marker="o",
-            markersize=5,
-            zorder=9
-        )
-
-        ax.text(
-            xx[0],
-            yy[0],
-            f" {hook['type']} START",
-            color=color,
-            fontsize=8,
-            fontweight="bold"
-        )
-
-        # 86.4% display only
-        if hook["target"] is not None:
-
-            ax.axhline(
-                hook["target"],
-                color=color,
-                linestyle=":",
-                linewidth=1.3,
-                alpha=0.7
-            )
-
-    # BUY / SELL signal labels
-    for signal in signals:
-
-        p = signal["pivot"]
-
-        if p["i"] < offset:
-            continue
-
-        xi = x[p["i"] - offset]
-
-        if signal["direction"] == "BUY":
-
-            draw_text(
-                ax,
-                xi,
-                p["price"],
-                "BUY",
-                color="#00ff7f",
-                offset=(0, -48),
-                fontsize=12,
-                box_color="#064b32"
-            )
-
-        else:
-
-            draw_text(
-                ax,
-                xi,
-                p["price"],
-                "SELL",
-                color="#ff5252",
-                offset=(0, 48),
-                fontsize=12,
-                box_color="#641c25"
-            )
-
-    # Cycle component drawing
-    def draw_leg(leg, label, color, linestyle="-"):
-
-        if not leg:
-            return
-
-        a, b = leg
-
-        if a["i"] < offset and b["i"] < offset:
-            return
-
-        xa = (
-            x[a["i"] - offset]
-            if a["i"] >= offset
-            else x[0]
-        )
-
-        xb = (
-            x[b["i"] - offset]
-            if b["i"] >= offset
-            else x[-1]
-        )
-
-        ax.plot(
-            [xa, xb],
-            [a["price"], b["price"]],
-            color=color,
-            linewidth=3,
-            linestyle=linestyle,
-            zorder=7
-        )
-
-        draw_text(
-            ax,
-            (xa + xb) / 2,
-            (a["price"] + b["price"]) / 2,
-            label,
-            color=color,
-            offset=(0, 20),
-            fontsize=9,
-            box_color="#17202d"
-        )
-
-    draw_leg(
-        cycle["rally1"],
-        "RALLY 1",
-        "#00e676"
-    )
-
-    draw_leg(
-        cycle["correction"],
-        "CORRECTION",
-        "#ffca28",
-        "--"
-    )
-
-    draw_leg(
-        cycle["rally2"],
-        "RALLY 2",
-        "#40c4ff"
-    )
-
-    draw_leg(
-        cycle["flag"],
-        "FLAG / F",
-        "#e879f9",
-        "--"
-    )
-
-    # Rally 1 retracement
-    if cycle["retracement"] is not None:
-
-        target = cycle["retracement"]
-
-        ax.axhline(
-            target,
-            color="#ff7043",
-            linewidth=2,
-            linestyle="--",
-            alpha=0.95
-        )
-
-        ax.text(
-            0.99,
-            target,
-            f"  86.4% RALLY 1 = {target:,.4f}",
-            transform=ax.get_yaxis_transform(),
-            ha="right",
-            va="bottom",
-            color="#ffab91",
-            fontsize=9,
-            fontweight="bold",
-            bbox=dict(
-                facecolor="#4a2118",
-                edgecolor="#ff7043",
-                alpha=0.9
-            )
-        )
-
-    last_price = float(
-        df.iloc[-1]["close"]
-    )
-
-    ax.axhline(
-        last_price,
-        color="white",
-        linestyle=":",
-        linewidth=1,
-        alpha=0.55
-    )
-
-    ax.set_title(
-        f"{name} | {symbol} | NDS HOOK CYCLE | {timeframe}\n"
-        f"{cycle['stage']} | LAST PRICE: {last_price:,.4f}",
-        color="white",
-        fontsize=15,
-        fontweight="bold",
-        pad=18
-    )
-
-    ax.set_ylabel(
-        "PRICE",
-        color="#cbd5e1",
-        fontsize=10
-    )
-
-    vol_ax.set_ylabel(
-        "VOLUME",
-        color="#cbd5e1",
-        fontsize=9
-    )
-
-    vol_ax.set_xlabel(
-        "TIME UTC",
-        color="#cbd5e1",
-        fontsize=9
-    )
-
-    ax.xaxis_date()
-
-    ax.xaxis.set_major_formatter(
-        mdates.DateFormatter("%H:%M")
-    )
-
-    plt.setp(
-        ax.get_xticklabels(),
-        visible=False
-    )
-
-    for a in [ax, vol_ax]:
-        for spine in a.spines.values():
-            spine.set_color("#475569")
-
-    recent_signals = [
-        s for s in signals
-        if s["pivot"]["i"] >= offset
-    ]
-
-    signal_lines = []
-
-    for s in recent_signals[-5:]:
-
-        signal_lines.append(
-            f"{s['direction']} | {s['hook_type']} | "
-            f"N{s['node']} | {s['price']:,.4f}"
-        )
-
-    info = [
-        "NDS HOOK CYCLE PROGRESS",
-        f"Positive Hooks: {sum(h['type'] == 'POSITIVE' for h in hooks)}",
-        f"Negative Hooks: {sum(h['type'] == 'NEGATIVE' for h in hooks)}",
-        f"BUY/SELL signals: {len(signals)}",
-        f"Hook 1: {'YES' if cycle['hook1'] else 'WAITING'}",
-        f"Hook 2: {'YES' if cycle['hook2'] else 'WAITING'}",
-        f"Rally 1: {'CANDIDATE' if cycle['rally1'] else 'WAITING'}",
-        f"Correction: {'CANDIDATE' if cycle['correction'] else 'WAITING'}",
-        f"Rally 2: {'CANDIDATE' if cycle['rally2'] else 'WAITING'}",
-        f"Flag F: {'CANDIDATE' if cycle['flag'] else 'WAITING'}",
-        (
-            f"86.4%: {cycle['retracement']:,.4f}"
-            if cycle["retracement"] is not None
-            else "86.4%: NOT CALCULATED"
-        )
-    ]
-
-    if signal_lines:
-        info += ["", "RECENT SIGNALS:"] + signal_lines
-
-    ax.text(
-        0.012,
-        0.985,
-        "\n".join(info),
-        transform=ax.transAxes,
-        va="top",
-        ha="left",
-        color="white",
-        fontsize=9,
-        linespacing=1.5,
-        bbox=dict(
-            boxstyle="round,pad=0.55",
-            facecolor="#172536",
-            edgecolor="#64748b",
-            alpha=0.94
-        ),
-        zorder=20
-    )
-
-    fig.subplots_adjust(
-        left=0.07,
-        right=0.98,
-        top=0.91,
-        bottom=0.08
-    )
-
-    fig.savefig(
-        filename,
-        dpi=180,
-        facecolor=fig.get_facecolor()
-    )
-
+    path = CHART_DIR / f"nds_{symbol.lower()}_m1.png"
+    fig.savefig(path, dpi=140)
     plt.close(fig)
+    return path
 
 
 # ============================================================
 # TELEGRAM
 # ============================================================
 
-def telegram_credentials():
-
-    token = (
-        os.getenv("TELEGRAM_BOT_TOKEN")
-        or os.getenv("TELEGRAM_TOKEN")
-    )
-
-    chat_id = (
-        os.getenv("TELEGRAM_CHAT_ID")
-        or os.getenv("TELEGRAM_CHAT")
-    )
-
-    return token, chat_id
-
-
-def telegram_photo(filename, caption=""):
-
-    token, chat_id = telegram_credentials()
-
-    if not token or not chat_id:
-        log.warning("Telegram secrets missing.")
+def telegram_send_message(text):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        log.warning("Telegram secrets are not configured; message printed only.")
+        print(text)
         return
-
-    url = (
-        f"https://api.telegram.org/"
-        f"bot{token}/sendPhoto"
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    response = requests.post(
+        url,
+        data={"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML"},
+        timeout=REQUEST_TIMEOUT
     )
+    response.raise_for_status()
 
-    with open(filename, "rb") as photo:
 
-        r = requests.post(
+def telegram_send_photo(path, caption):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID or not path:
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
+    with open(path, "rb") as photo:
+        response = requests.post(
             url,
-            data={
-                "chat_id": chat_id,
-                "caption": caption
-            },
+            data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption[:1000]},
             files={"photo": photo},
-            timeout=45
+            timeout=REQUEST_TIMEOUT
         )
-
-    r.raise_for_status()
-
-    result = r.json()
-
-    if not result.get("ok"):
-        raise RuntimeError(str(result))
+    response.raise_for_status()
 
 
-def telegram_message(message):
-
-    token, chat_id = telegram_credentials()
-
-    if not token or not chat_id:
-        return
-
-    r = SESSION.post(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        data={
-            "chat_id": chat_id,
-            "text": message[:4000]
-        },
-        timeout=30
-    )
-
-    r.raise_for_status()
+def fmt_price(value):
+    return f"{float(value):,.4f}"
 
 
 # ============================================================
-# REPORT
+# MAIN ANALYSIS
 # ============================================================
 
-def make_report(
-    name,
-    symbol,
-    timeframe,
-    df,
-    pivots,
-    hooks,
-    signals,
-    cycle,
-    new_signals
-):
+def analyze_symbol(con, name, market):
+    m1, m15 = fetch_market_data(market)
+    last_price = float(m1.iloc[-1]["close"])
 
-    last = float(df.iloc[-1]["close"])
+    setup = detect_m15_setup(m15)
+    open_trade = get_open_trade(con, name)
+    trade_status = None
+    hook = None
+    signal_text = ""
 
-    last_time = df.iloc[-1]["time"].strftime(
-        "%Y-%m-%d %H:%M UTC"
-    )
-
-    lines = [
-        f"NDS HOOK CYCLE | {name} | {symbol}",
-        f"Timeframe: {timeframe}",
-        f"Version: {VERSION}",
-        f"Price: {last:,.4f}",
-        f"Last closed candle: {last_time}",
-        "",
-        f"STAGE: {cycle['stage']}",
-        "",
-        "NODE MAP:"
-    ]
-
-    for p in pivots[-18:]:
-
-        lines.append(
-            f"N{p['node']} | {p['kind']} | "
-            f"{p['price']:,.4f} | "
-            f"{p['time'].strftime('%H:%M UTC')}"
-        )
-
-    lines += [
-        "",
-        "HOOK STRUCTURES:"
-    ]
-
-    if hooks:
-
-        for i, hook in enumerate(hooks[-8:], start=1):
-
-            lines.append(
-                f"{i}. {hook['type']} HOOK | "
-                f"{hook['direction']} | "
-                f"Terminal: N{hook['terminal']['node']} "
-                f"{hook['terminal']['kind']}"
+    if open_trade:
+        trade_status = manage_open_trade(con, name, m1)
+        if trade_status and trade_status["closed"]:
+            signal_text = f"TRADE CLOSED: {trade_status['result']} @ {fmt_price(trade_status['exit'])}"
+        elif trade_status:
+            signal_text = (
+                f"OPEN BUY | Entry {fmt_price(trade_status['entry'])} | "
+                f"SL {fmt_price(trade_status['sl'])} | TP {fmt_price(trade_status['tp'])} | "
+                f"Floating {trade_status['floating_pct']:+.2f}%"
             )
 
-            lines.append(
-                f"Start: {hook['start']['price']:,.4f}"
-            )
+    if setup:
+        hook = detect_double_hook(m1, setup)
 
-            lines.append(
-                f"Terminal price: {hook['terminal']['price']:,.4f}"
-            )
-
-            lines.append(
-                "86.4% target: "
-                + (
-                    f"{hook['target']:,.4f}"
-                    if hook["target"] is not None
-                    else "Not available yet"
+        if hook and hook["status"] == "BUY" and not get_open_trade(con, name):
+            last_key = get_last_signal_key(con, name)
+            signal_key = f"{setup['key']}|{hook['signal_time'].isoformat()}"
+            if signal_key != last_key:
+                open_paper_trade(con, name, hook)
+                set_last_signal_key(con, name, signal_key)
+                signal_text = (
+                    f"🟢 <b>BUY SIGNAL</b>\n"
+                    f"Entry: {fmt_price(hook['entry'])}\n"
+                    f"SL: {fmt_price(hook['sl'])}\n"
+                    f"TP: {fmt_price(hook['tp'])}\n"
+                    f"RR: {hook['rr']:.2f}\n"
+                    f"Signal time: {hook['signal_time']}"
                 )
-            )
+                trade_status = {
+                    "closed": False,
+                    "entry": hook["entry"], "sl": hook["sl"], "tp": hook["tp"],
+                    "last": last_price,
+                    "floating_pnl": 0.0, "floating_pct": 0.0,
+                    "rr": hook["rr"]
+                }
 
-    else:
-        lines.append("No valid hook structure found.")
+    stats = performance_stats(con, name)
+    current_open = get_open_trade(con, name)
 
-    lines += [
-        "",
-        "SIGNAL RULES:",
-        "H3 = SELL",
-        "L3 = BUY",
-        "86.4% is not a signal condition.",
-        "",
-        "NEW SIGNALS:"
-    ]
-
-    if new_signals:
-
-        for s in new_signals:
-
-            lines.append(
-                f"{s['direction']} | {s['hook_type']} HOOK | "
-                f"N{s['node']} | {s['price']:,.4f} | "
-                f"{s['time'].strftime('%Y-%m-%d %H:%M UTC')}"
-            )
-
-    else:
-        lines.append("No new signals in this run.")
-
-    lines += [
-        "",
-        "ALL DETECTED SIGNALS:"
-    ]
-
-    if signals:
-
-        for s in signals[-10:]:
-
-            lines.append(
-                f"{s['direction']} | {s['hook_type']} | "
-                f"N{s['node']} | {s['price']:,.4f}"
-            )
-
-    else:
-        lines.append("No signals detected.")
-
-    lines += [
-        "",
-        "CYCLE COMPONENTS:",
-        f"Hook 1: {'YES' if cycle['hook1'] else 'WAITING'}",
-        f"Hook 2: {'YES' if cycle['hook2'] else 'WAITING'}",
-        f"Rally 1: {'CANDIDATE' if cycle['rally1'] else 'WAITING'}",
-        f"Correction: {'CANDIDATE' if cycle['correction'] else 'WAITING'}",
-        f"Rally 2: {'CANDIDATE' if cycle['rally2'] else 'WAITING'}",
-        f"Flag F: {'CANDIDATE' if cycle['flag'] else 'WAITING'}",
-        "",
-        "86.4% correction from Rally 1:",
-        (
-            f"{cycle['retracement']:,.4f}"
-            if cycle["retracement"] is not None
-            else "Not calculated"
-        ),
-        "",
-        "IMPORTANT:",
-        "Pivot nodes are algorithmically detected.",
-        "Hook geometry is a heuristic approximation.",
-        "No live orders. Analysis only."
-    ]
-
-    return "\n".join(lines)
-
-
-# ============================================================
-# SIGNAL PROCESSING
-# ============================================================
-
-def process_new_signals(
-    market,
-    timeframe,
-    signals,
-    state
-):
-
-    new_signals = []
-
-    for signal in signals:
-
-        key = signal_key(
-            market,
-            timeframe,
-            signal
+    if setup:
+        m15_text = (
+            f"M15 setup: <b>VALID</b>\n"
+            f"A: {fmt_price(setup['a'])} | B: {fmt_price(setup['b'])} | C: {fmt_price(setup['c'])}\n"
+            f"Correction: {setup['correction_pct']:.2f}%\n"
+            f"TP (86.4% upward retrace of bearish leg): {fmt_price(setup['tp'])}"
         )
+    else:
+        m15_text = "M15 setup: <b>NOT FOUND</b>"
 
-        if key in state:
-            continue
+    if hook:
+        if hook["status"] == "BUY":
+            m1_text = (
+                f"M1: <b>BREAKOUT CONFIRMED</b>\n"
+                f"H1: {fmt_price(hook['h1'])} | H2: {fmt_price(hook['h2'])}\n"
+                f"S2 / SL: {fmt_price(hook['s2'])}"
+            )
+        else:
+            m1_text = (
+                f"M1: <b>WAITING FOR BREAKOUT</b>\n"
+                f"H1: {fmt_price(hook['h1'])} | H2: {fmt_price(hook['h2'])}\n"
+                f"Breakout above: {fmt_price(hook['breakout_level'])}\n"
+                f"S2 / SL: {fmt_price(hook['s2'])}"
+            )
+    else:
+        m1_text = "M1: Waiting for two valid bullish hooks."
 
-        state[key] = {
-            "direction": signal["direction"],
-            "hook_type": signal["hook_type"],
-            "price": signal["price"],
-            "time": str(signal["time"]),
-            "node": signal["node"]
+    if current_open:
+        _, _, _, entry, sl, tp, qty = current_open
+        floating_pct = ((last_price - float(entry)) / float(entry)) * 100.0
+        floating_pnl = (last_price - float(entry)) * float(qty)
+        open_text = (
+            f"Open paper trade: <b>BUY</b>\n"
+            f"Entry: {fmt_price(entry)} | SL: {fmt_price(sl)} | TP: {fmt_price(tp)}\n"
+            f"Last: {fmt_price(last_price)}\n"
+            f"Floating PnL: {floating_pnl:+.4f} ({floating_pct:+.2f}%)"
+        )
+    else:
+        open_text = "Open paper trade: none"
+
+    report = (
+        f"📊 <b>NDS DOUBLE HOOK MTF | {name}</b>\n"
+        f"Market: {market['symbol']}\n"
+        f"Last price: {fmt_price(last_price)}\n\n"
+        f"{m15_text}\n\n"
+        f"{m1_text}\n\n"
+        f"{open_text}\n\n"
+        f"<b>Performance (closed trades)</b>\n"
+        f"Trades: {stats['trades']} | Wins: {stats['wins']} | Losses: {stats['losses']}\n"
+        f"Win rate: {stats['win_rate']:.2f}%\n"
+        f"Net PnL (quote units, qty={PAPER_QUANTITY}): {stats['net_pnl']:+.4f}\n"
+        f"\n<i>Paper trading only. No live orders.</i>"
+    )
+
+    chart_trade = None
+    if current_open:
+        chart_trade = {
+            "entry": float(current_open[3]),
+            "sl": float(current_open[4]),
+            "tp": float(current_open[5])
         }
+    elif hook and hook.get("status") == "BUY":
+        chart_trade = {"entry": hook["entry"], "sl": hook["sl"], "tp": hook["tp"]}
 
-        new_signals.append(signal)
+    chart = make_chart(name, m1, setup, hook, chart_trade)
+    return report, chart, signal_text
 
-    if new_signals:
-        save_signal_state(state)
-
-    return new_signals
-
-
-def send_new_signal_alerts(
-    market,
-    symbol,
-    timeframe,
-    new_signals
-):
-
-    for s in new_signals:
-
-        emoji = (
-            "🟢" if s["direction"] == "BUY"
-            else "🔴"
-        )
-
-        message = (
-            f"{emoji} NDS {s['direction']} SIGNAL\n"
-            f"Market: {market} | {symbol}\n"
-            f"Timeframe: {timeframe}\n"
-            f"Hook: {s['hook_type']}\n"
-            f"Node: N{s['node']} ({s['pivot']['kind']})\n"
-            f"Price: {s['price']:,.4f}\n"
-            f"Time: {s['time']}\n\n"
-            f"86.4% is not used as a signal condition.\n"
-            f"Analysis only. No orders."
-        )
-
-        telegram_message(message)
-
-
-# ============================================================
-# PROCESS MARKET
-# ============================================================
-
-def process_market(
-    name,
-    config,
-    timeframe_name,
-    timeframe_config,
-    state
-):
-
-    symbol = config["symbol"]
-    timeframe_minutes = timeframe_config["minutes"]
-
-    log.info(
-        "Downloading %s | %s",
-        symbol,
-        timeframe_name
-    )
-
-    if config["source"] == "SPOT":
-
-        df = fetch_btc(
-            timeframe_config["spot_interval"]
-        )
-
-    else:
-
-        df = fetch_gold(
-            timeframe_minutes,
-            timeframe_config["futures_resolution"]
-        )
-
-    if len(df) < 80:
-        raise RuntimeError(
-            f"Insufficient candles: {len(df)}"
-        )
-
-    pivots = find_pivots(df)
-
-    positive_hooks = find_positive_hooks(pivots)
-    negative_hooks = find_negative_hooks(pivots)
-
-    hooks = positive_hooks + negative_hooks
-
-    hooks.sort(
-        key=lambda h: h["terminal"]["i"]
-    )
-
-    signals = find_hook_signals(hooks)
-
-    new_signals = process_new_signals(
-        name,
-        timeframe_name,
-        signals,
-        state
-    )
-
-    # چرخه مثبت قبلی همچنان مستقل باقی می‌ماند.
-    cycle = detect_cycle(
-        pivots,
-        positive_hooks,
-        float(df.iloc[-1]["close"])
-    )
-
-    filename = OUTPUT_DIR / (
-        f"{name.lower()}_{timeframe_name.lower()}_nds_hook_cycle.png"
-    )
-
-    create_chart(
-        name,
-        symbol,
-        timeframe_name,
-        df,
-        pivots,
-        hooks,
-        signals,
-        cycle,
-        filename
-    )
-
-    # ارسال تصویر بدون گزارش و کپشن
-    telegram_photo(
-        str(filename),
-        ""
-    )
-
-    # پیام سیگنال‌های جدید همچنان جداگانه ارسال می‌شود.
-    send_new_signal_alerts(
-        name,
-        symbol,
-        timeframe_name,
-        new_signals
-    )
-
-    log.info(
-        "%s | %s completed | %s | Signals: %s | New: %s",
-        name,
-        timeframe_name,
-        cycle["stage"],
-        len(signals),
-        len(new_signals)
-    )
-
-
-# ============================================================
-# MAIN
-# ============================================================
 
 def main():
+    con = db_connect()
+    reports = []
 
-    errors = []
+    for name, market in MARKETS.items():
+        try:
+            report, chart, signal_text = analyze_symbol(con, name, market)
+            reports.append((report, chart, signal_text))
+            log.info("Analysis completed for %s", name)
+        except Exception as exc:
+            log.exception("Analysis failed for %s", name)
+            reports.append((
+                f"⚠️ <b>NDS ERROR | {name}</b>\n{str(exc)[:800]}",
+                None,
+                ""
+            ))
 
-    state = load_signal_state()
+    for report, chart, signal_text in reports:
+        # Every workflow run sends the status report.
+        telegram_send_message(report)
+        if chart:
+            telegram_send_photo(chart, "NDS M1 chart | Paper trading")
+        if signal_text:
+            log.info("%s", signal_text)
 
-    for name, config in MARKETS.items():
-
-        for timeframe_name, timeframe_config in TIMEFRAMES.items():
-
-            try:
-
-                process_market(
-                    name,
-                    config,
-                    timeframe_name,
-                    timeframe_config,
-                    state
-                )
-
-            except Exception as exc:
-
-                log.exception(
-                    "Processing error: %s | %s",
-                    name,
-                    timeframe_name
-                )
-
-                errors.append(
-                    f"{name} {timeframe_name}: {str(exc)}"
-                )
-
-    if errors:
-
-        message = (
-            "NDS MONITOR ERRORS\n\n"
-            + "\n".join(errors)
-        )
-
-        telegram_message(message)
-
-        raise RuntimeError(message)
+    con.close()
 
 
 if __name__ == "__main__":
