@@ -58,7 +58,7 @@ M15_TP_RETRACE = 0.864
 
 M1_HISTORY = 700
 M15_HISTORY = 700
-CHART_CANDLES = 180
+CHART_CANDLES = 120
 PAPER_QUANTITY = 1.0
 
 # No minimum RR filter is imposed by default. Set to 1.0, 1.5, etc. if desired.
@@ -596,33 +596,51 @@ def performance_stats(con, symbol):
 # ============================================================
 
 def make_chart(symbol, m1, setup=None, hook=None, trade=None):
+    """Render a zoomed, high-resolution M1 candlestick chart."""
     df = m1.tail(CHART_CANDLES).reset_index(drop=True)
     if df.empty:
         return None
 
-    fig, ax = plt.subplots(figsize=(16, 8))
-    width = 0.62
+    # Larger canvas and high DPI make the Telegram image readable on phones.
+    fig, ax = plt.subplots(figsize=(20, 11), dpi=180)
+    fig.patch.set_facecolor("white")
+    ax.set_facecolor("#fbfcfe")
+
+    width = 0.72
+    up_color = "#16a34a"       # green bullish candles
+    down_color = "#dc2626"     # red bearish candles
+    wick_width = 1.35
 
     for i, row in df.iterrows():
         o, h, l, c = map(float, [row["open"], row["high"], row["low"], row["close"]])
-        up = c >= o
+        color = up_color if c >= o else down_color
         body_bottom = min(o, c)
-        body_height = max(abs(c-o), max(h-l, 1e-8) * 0.002)
-        ax.vlines(i, l, h, linewidth=1)
+        # Keep doji bodies visible without materially changing their price.
+        body_height = max(abs(c - o), max(h - l, 1e-8) * 0.035)
+        ax.vlines(i, l, h, color=color, linewidth=wick_width, zorder=2)
         rect = Rectangle(
-            (i-width/2, body_bottom), width, body_height,
-            fill=False, linewidth=1.2
+            (i - width / 2, body_bottom), width, body_height,
+            facecolor=color, edgecolor=color, linewidth=0.9, alpha=0.92,
+            zorder=3
         )
         ax.add_patch(rect)
 
+    # Structural and trade levels are drawn, but they must NOT determine the
+    # chart scale. A distant TP used to squash all candles into a thin strip.
     if setup:
-        ax.axhline(setup["tp"], linestyle="--", linewidth=1.5, label="TP (86.4% M15 bearish-leg retrace)")
-        ax.axhline(setup["a"], linestyle=":", linewidth=1, label="M15 A")
-        ax.axhline(setup["b"], linestyle=":", linewidth=1, label="M15 B")
-        ax.axhline(setup["c"], linestyle=":", linewidth=1, label="M15 C")
+        ax.axhline(setup["tp"], color="#2563eb", linestyle="--", linewidth=1.8,
+                   label=f"M15 TP 86.4%: {setup['tp']:.2f}", zorder=1)
+        ax.axhline(setup["a"], color="#64748b", linestyle=":", linewidth=1.2,
+                   label=f"M15 A: {setup['a']:.2f}", zorder=1)
+        ax.axhline(setup["b"], color="#0f766e", linestyle=":", linewidth=1.2,
+                   label=f"M15 B: {setup['b']:.2f}", zorder=1)
+        ax.axhline(setup["c"], color="#a16207", linestyle=":", linewidth=1.2,
+                   label=f"M15 C: {setup['c']:.2f}", zorder=1)
 
     if hook:
         offset = len(m1) - len(df)
+        point_colors = {"S1": "#0284c7", "H1": "#f59e0b", "S2": "#16a34a",
+                        "H2": "#dc2626", "P2": "#9333ea"}
         points = [
             ("S1", hook.get("s1"), hook.get("s1_idx")),
             ("H1", hook.get("h1"), hook.get("h1_idx")),
@@ -634,36 +652,60 @@ def make_chart(symbol, m1, setup=None, hook=None, trade=None):
             if price is not None and idx is not None:
                 x = idx - offset
                 if 0 <= x < len(df):
-                    ax.scatter([x], [price], s=45)
-                    ax.annotate(label, (x, price), xytext=(4, 8),
-                                textcoords="offset points", fontsize=9)
+                    color = point_colors[label]
+                    ax.scatter([x], [price], s=95, color=color, edgecolors="white",
+                               linewidths=1.2, zorder=6)
+                    ax.annotate(label, (x, price), xytext=(0, 11),
+                                textcoords="offset points", ha="center",
+                                fontsize=11, fontweight="bold", color=color,
+                                bbox={"boxstyle": "round,pad=0.2", "fc": "white",
+                                      "ec": color, "alpha": 0.9}, zorder=7)
 
         level = hook.get("breakout_level")
         if level is not None:
-            ax.axhline(level, linestyle="-.", linewidth=1.2, label="Breakout")
+            ax.axhline(level, color="#0891b2", linestyle="-.", linewidth=1.7,
+                       label=f"Breakout: {level:.2f}", zorder=1)
 
     if trade:
-        for price, label in [
-            (trade.get("entry"), "ENTRY"),
-            (trade.get("sl"), "SL"),
-            (trade.get("tp"), "TP")
-        ]:
+        trade_levels = [
+            (trade.get("entry"), "ENTRY", "#0f766e"),
+            (trade.get("sl"), "SL", "#dc2626"),
+            (trade.get("tp"), "TP", "#2563eb"),
+        ]
+        for price, label, color in trade_levels:
             if price is not None:
-                ax.axhline(price, linestyle="--", linewidth=1.5, label=f"{label}: {price:.4f}")
+                ax.axhline(price, color=color, linestyle="--", linewidth=2.0,
+                           label=f"{label}: {price:.2f}", zorder=1)
 
-    tick_step = max(1, len(df)//10)
+    # Zoom strictly to recent candles and nearby hook points, not remote TP/SL.
+    visible_prices = [df["low"].min(), df["high"].max()]
+    if hook:
+        for key in ("s1", "h1", "s2", "h2", "p2"):
+            value = hook.get(key)
+            if value is not None and np.isfinite(float(value)):
+                visible_prices.append(float(value))
+    y_min, y_max = min(visible_prices), max(visible_prices)
+    span = max(y_max - y_min, abs(y_max) * 0.001)
+    padding = span * 0.10
+    ax.set_ylim(y_min - padding, y_max + padding)
+    ax.set_xlim(-1, len(df))
+
+    tick_step = max(1, len(df) // 8)
     ticks = list(range(0, len(df), tick_step))
-    labels = [df.loc[i, "time"].strftime("%m-%d %H:%M") for i in ticks]
+    labels = [df.loc[i, "time"].strftime("%H:%M") for i in ticks]
     ax.set_xticks(ticks)
-    ax.set_xticklabels(labels, rotation=35, ha="right")
-    ax.set_title(f"NDS Double Hook MTF | {symbol} | M1")
-    ax.set_ylabel("Price")
-    ax.grid(True, alpha=0.2)
-    ax.legend(loc="best", fontsize=8)
-    fig.tight_layout()
+    ax.set_xticklabels(labels, rotation=0, ha="center", fontsize=10)
+    ax.tick_params(axis="y", labelsize=10)
+    ax.set_title(f"NDS Double Hook MTF | {symbol} | M1", fontsize=17,
+                 fontweight="bold", pad=14)
+    ax.set_ylabel("Price", fontsize=12, fontweight="bold")
+    ax.set_xlabel("UTC Time", fontsize=11)
+    ax.grid(True, color="#94a3b8", alpha=0.22, linewidth=0.8)
+    ax.legend(loc="upper left", fontsize=9, framealpha=0.95, ncol=2)
+    fig.tight_layout(pad=1.6)
 
     path = CHART_DIR / f"nds_{symbol.lower()}_m1.png"
-    fig.savefig(path, dpi=140)
+    fig.savefig(path, dpi=180, bbox_inches="tight", facecolor="white")
     plt.close(fig)
     return path
 
