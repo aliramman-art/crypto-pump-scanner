@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
@@ -34,8 +33,8 @@ M1 HOOKS:
 
 Charts:
     M15: Only impulse + correction.
-    M1: Normal Japanese candles, tightly packed,
-        zoomed around the double hook.
+    M1: Exactly 50 normal Japanese candles,
+        tightly packed and zoomed around the double hook.
 
 Paper trading only.
 No live orders.
@@ -101,8 +100,8 @@ M15_TP_RETRACE = 0.864
 M1_HISTORY = 700
 M15_HISTORY = 700
 
-# M1 chart
-M1_CHART_CANDLES = 90
+# M1 chart: EXACTLY 50 candles
+M1_CHART_CANDLES = 50
 M1_CHART_LEFT_PADDING = 8
 M1_CHART_RIGHT_PADDING = 10
 
@@ -578,8 +577,6 @@ def get_ha_legs(m15):
 
     runs = _build_direction_runs(data)
 
-    # Repeatedly merge weak runs into neighboring runs.
-    # This prevents short color changes from creating legs.
     changed = True
 
     while changed and len(runs) > 1:
@@ -635,7 +632,6 @@ def get_ha_legs(m15):
 
         runs[low:high + 1] = [merged]
 
-        # Merge neighboring runs with identical direction.
         compact = []
 
         for run in runs:
@@ -653,7 +649,6 @@ def get_ha_legs(m15):
         runs = compact
         changed = True
 
-    # Final leg list and smoothed direction array.
     directions = np.zeros(len(data), dtype=int)
 
     legs = []
@@ -763,12 +758,10 @@ def detect_m15_setup(m15):
         if correction_movement_atr < MIN_HA_LEG_ATR:
             return None
 
-        # Trigger: 86.4% retracement of the original impulse.
         trigger_price = (
             b - M15_RETRACE_TRIGGER * impulse_range
         )
 
-        # TP: 86.4% upward retracement of correction.
         tp = (
             c + M15_TP_RETRACE * (b - c)
         )
@@ -852,12 +845,10 @@ def detect_m15_setup(m15):
         if correction_movement_atr < MIN_HA_LEG_ATR:
             return None
 
-        # Trigger: 86.4% retracement of the original impulse.
         trigger_price = (
             b + M15_RETRACE_TRIGGER * impulse_range
         )
 
-        # TP: 86.4% downward retracement of correction.
         tp = (
             c - M15_TP_RETRACE * (c - b)
         )
@@ -1624,7 +1615,6 @@ def draw_candles(ax, df, colors=None, width=0.96):
                 else "#dc2626"
             )
 
-        # Wick
         ax.vlines(
             i,
             l,
@@ -1634,11 +1624,9 @@ def draw_candles(ax, df, colors=None, width=0.96):
             zorder=2
         )
 
-        # Body
         body_bottom = min(o, c)
         body_height = abs(c - o)
 
-        # Keep doji bodies visible without distorting price range.
         minimum_body = max(
             (h - l) * 0.018,
             abs(o) * 0.000002,
@@ -1749,7 +1737,6 @@ def make_m15_chart(symbol, m15, setup=None):
     if full_df.empty or len(legs) < 2:
         return None
 
-    # Use the active setup's two legs if available.
     if setup:
 
         start_idx = setup["impulse_start_idx"]
@@ -1796,7 +1783,6 @@ def make_m15_chart(symbol, m15, setup=None):
         local_b = setup["b_idx"] - start_idx
         local_c = setup["c_idx"] - start_idx
 
-        # A, B and C markers.
         markers = [
             ("A", local_a, setup["a"], "#64748b"),
             ("B", local_b, setup["b"], "#0f766e"),
@@ -1835,7 +1821,6 @@ def make_m15_chart(symbol, m15, setup=None):
                     zorder=8
                 )
 
-        # Boundary between impulse and correction.
         boundary = (
             setup["impulse_end_idx"]
             - start_idx
@@ -1851,7 +1836,6 @@ def make_m15_chart(symbol, m15, setup=None):
             label="Impulse / Correction"
         )
 
-        # A-B-C structure line.
         ax.plot(
             [local_a, local_b, local_c],
             [setup["a"], setup["b"], setup["c"]],
@@ -1862,7 +1846,6 @@ def make_m15_chart(symbol, m15, setup=None):
             zorder=5
         )
 
-        # 86.4% impulse retracement trigger.
         ax.axhline(
             setup["trigger_price"],
             color="#ea580c",
@@ -1874,7 +1857,6 @@ def make_m15_chart(symbol, m15, setup=None):
             )
         )
 
-        # Correction TP is a separate level.
         ax.axhline(
             setup["tp"],
             color="#2563eb",
@@ -1917,7 +1899,6 @@ def make_m15_chart(symbol, m15, setup=None):
 
         title = f"NDS M15 | {symbol} | LAST TWO VALID LEGS"
 
-    # Focus only on the visible two-leg range.
     y_min = float(df["low"].min())
     y_max = float(df["high"].max())
 
@@ -1933,7 +1914,6 @@ def make_m15_chart(symbol, m15, setup=None):
             setup["tp"]
         ]
 
-    # Include only nearby levels to avoid destroying zoom.
     base_span = max(
         y_max - y_min,
         abs(y_max) * 0.001
@@ -1989,7 +1969,7 @@ def make_m15_chart(symbol, m15, setup=None):
 
 # ============================================================
 # M1 CHART
-# NORMAL CANDLES + DOUBLE HOOK ZOOM
+# EXACTLY 50 NORMAL CANDLES + DOUBLE HOOK ZOOM
 # ============================================================
 
 def make_m1_chart(
@@ -2005,8 +1985,11 @@ def make_m1_chart(
     if full.empty:
         return None
 
+    total = len(full)
+    candle_count = min(M1_CHART_CANDLES, total)
+
     # --------------------------------------------------------
-    # Select visible range around the double hook.
+    # Select exactly 50 candles.
     # --------------------------------------------------------
 
     if hook:
@@ -2020,32 +2003,49 @@ def make_m1_chart(
             )
         )
 
+        # Preferred window starts a little before Hook 1.
         left = max(
             0,
             hook_start - M1_CHART_LEFT_PADDING
         )
 
         right = min(
-            len(full),
-            hook_end + M1_CHART_RIGHT_PADDING + 1
+            total,
+            left + candle_count
         )
 
-        # Keep a useful chart width.
-        if right - left < 45:
+        # If the hook's end is outside the selected window,
+        # move the window forward so the hook end is visible.
+        if hook_end >= right:
 
             right = min(
-                len(full),
-                left + 65
+                total,
+                hook_end + M1_CHART_RIGHT_PADDING + 1
             )
+
+            left = max(
+                0,
+                right - candle_count
+            )
+
+        # If the hook is very close to the latest candle,
+        # use the last 50 candles while keeping the hook visible.
+        if right - left < candle_count:
+
+            if right == total:
+                left = max(0, total - candle_count)
+            else:
+                right = min(total, left + candle_count)
 
     else:
 
-        right = len(full)
+        # No detected hook: show the latest 50 candles.
+        right = total
+        left = max(0, right - candle_count)
 
-        left = max(
-            0,
-            right - M1_CHART_CANDLES
-        )
+    # Final protection: chart window cannot exceed 50 candles.
+    right = min(total, right)
+    left = max(0, right - candle_count)
 
     df = full.iloc[
         left:right
@@ -2064,13 +2064,12 @@ def make_m1_chart(
     fig.patch.set_facecolor("white")
     ax.set_facecolor("#fbfcfe")
 
-    # IMPORTANT:
     # M1 uses normal Japanese candles from actual OHLC.
     draw_candles(
         ax,
         df,
         colors=None,
-        width=0.96
+        width=0.98
     )
 
     # --------------------------------------------------------
@@ -2121,7 +2120,6 @@ def make_m1_chart(
                 zorder=8
             )
 
-            # Alternate annotation position to prevent overlap.
             vertical_offset = (
                 19 if number % 2 == 0
                 else -25
@@ -2226,7 +2224,6 @@ def make_m1_chart(
     visible_low = float(df["low"].min())
     visible_high = float(df["high"].max())
 
-    # Include hook prices in chart limits.
     if hook:
 
         hook_price_keys = (
@@ -2275,7 +2272,7 @@ def make_m1_chart(
 
     title = (
         f"NDS DOUBLE HOOK | {symbol} | M1 | "
-        f"{title_side} | NORMAL CANDLES"
+        f"{title_side} | 50 CANDLES | NORMAL CANDLES"
     )
 
     finish_chart(
@@ -2777,7 +2774,6 @@ def main():
                 )
             )
 
-    # SEND REPORTS AND FOUR CHARTS
     for (
         name,
         report,
@@ -2799,7 +2795,7 @@ def main():
 
             telegram_send_photo(
                 m1_chart,
-                f"NDS {name} | M1 Double Hook - Normal Candles"
+                f"NDS {name} | M1 Double Hook - 50 Normal Candles"
             )
 
         if signal_text:
