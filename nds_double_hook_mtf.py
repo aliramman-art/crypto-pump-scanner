@@ -8,8 +8,10 @@ NDS DOUBLE HOOK MTF
 
 M15:
     Heikin Ashi determines impulse and correction legs.
+    Minimum 4 consecutive HA candles per leg.
+    Minimum leg range = 2 * ATR.
     Actual OHLC prices are used for all trading levels.
-    Chart displays ONLY the main leg and correction leg.
+    Chart displays only impulse + correction.
 
 BUY:
     Bullish M15 impulse
@@ -32,7 +34,8 @@ M1 HOOKS:
 
 Charts:
     M15: Only impulse + correction.
-    M1: 90 tightly packed candles, enlarged view.
+    M1: Normal Japanese candles, tightly packed,
+        zoomed around the double hook.
 
 Paper trading only.
 No live orders.
@@ -88,8 +91,9 @@ TELEGRAM_CHAT_ID = (
 
 ATR_PERIOD = 14
 
-MIN_BULL_LEG_ATR = 2.0
-MIN_BEAR_CORRECTION_ATR = 0.8
+# M15 leg validation
+MIN_HA_LEG_CANDLES = 4
+MIN_HA_LEG_ATR = 2.0
 
 M15_RETRACE_TRIGGER = 0.864
 M15_TP_RETRACE = 0.864
@@ -97,8 +101,10 @@ M15_TP_RETRACE = 0.864
 M1_HISTORY = 700
 M15_HISTORY = 700
 
-# Chart display settings
+# M1 chart
 M1_CHART_CANDLES = 90
+M1_CHART_LEFT_PADDING = 8
+M1_CHART_RIGHT_PADDING = 10
 
 PAPER_QUANTITY = 1.0
 
@@ -108,7 +114,7 @@ SIGNAL_LOOKBACK_MINUTES = 10
 
 REQUEST_TIMEOUT = 25
 
-USER_AGENT = "NDS-Double-Hook-MTF/2.0"
+USER_AGENT = "NDS-Double-Hook-MTF/3.0"
 
 
 # ============================================================
@@ -441,7 +447,9 @@ def add_atr(df, period=ATR_PERIOD):
 
 def add_heikin_ashi(df):
 
-    out = df.copy()
+    out = add_atr(
+        df.reset_index(drop=True)
+    )
 
     out["ha_close"] = (
         out["open"]
@@ -476,7 +484,7 @@ def add_heikin_ashi(df):
         ["low", "ha_open", "ha_close"]
     ].min(axis=1)
 
-    out["ha_direction"] = np.where(
+    out["ha_direction_raw"] = np.where(
         out["ha_close"] >= out["ha_open"],
         1,
         -1
@@ -485,42 +493,186 @@ def add_heikin_ashi(df):
     return out
 
 
-def get_ha_legs(m15):
+def _build_direction_runs(data):
 
-    data = add_heikin_ashi(
-        m15.reset_index(drop=True)
-    )
+    directions = data["ha_direction_raw"].astype(int).tolist()
 
-    if len(data) < 3:
-        return data, []
+    runs = []
 
-    legs = []
+    if not directions:
+        return runs
 
     start = 0
-    direction = int(data.loc[0, "ha_direction"])
+    direction = directions[0]
 
-    for i in range(1, len(data)):
+    for i in range(1, len(directions)):
 
-        current_direction = int(
-            data.loc[i, "ha_direction"]
-        )
+        if directions[i] != direction:
 
-        if current_direction != direction:
-
-            legs.append({
+            runs.append({
                 "start_idx": start,
                 "end_idx": i - 1,
                 "direction": direction
             })
 
             start = i
-            direction = current_direction
+            direction = directions[i]
 
-    legs.append({
+    runs.append({
         "start_idx": start,
-        "end_idx": len(data) - 1,
+        "end_idx": len(directions) - 1,
         "direction": direction
     })
+
+    return runs
+
+
+def _run_is_valid(data, run):
+
+    start = run["start_idx"]
+    end = run["end_idx"]
+
+    candle_count = end - start + 1
+
+    if candle_count < MIN_HA_LEG_CANDLES:
+        return False
+
+    segment = data.loc[start:end]
+
+    atr_values = segment["atr"].dropna()
+
+    if atr_values.empty:
+        return False
+
+    average_atr = float(atr_values.mean())
+
+    if average_atr <= 0:
+        return False
+
+    movement = (
+        float(segment["high"].max())
+        - float(segment["low"].min())
+    )
+
+    return movement >= MIN_HA_LEG_ATR * average_atr
+
+
+def get_ha_legs(m15):
+
+    """
+    Leg confirmation:
+
+    1. At least 4 consecutive HA candles.
+    2. Actual candle range >= 2 ATR.
+    3. Short or weak runs are merged into an adjacent run.
+    4. A single opposite candle cannot create a new leg.
+    """
+
+    data = add_heikin_ashi(
+        m15.reset_index(drop=True)
+    )
+
+    if len(data) < MIN_HA_LEG_CANDLES * 2:
+        data["ha_direction"] = data["ha_direction_raw"]
+        return data, []
+
+    runs = _build_direction_runs(data)
+
+    # Repeatedly merge weak runs into neighboring runs.
+    # This prevents short color changes from creating legs.
+    changed = True
+
+    while changed and len(runs) > 1:
+
+        changed = False
+
+        weak_index = None
+
+        for i, run in enumerate(runs):
+
+            if not _run_is_valid(data, run):
+
+                weak_index = i
+                break
+
+        if weak_index is None:
+            break
+
+        i = weak_index
+
+        if i == 0:
+            target = 1
+
+        elif i == len(runs) - 1:
+            target = i - 1
+
+        else:
+
+            left_length = (
+                runs[i - 1]["end_idx"]
+                - runs[i - 1]["start_idx"] + 1
+            )
+
+            right_length = (
+                runs[i + 1]["end_idx"]
+                - runs[i + 1]["start_idx"] + 1
+            )
+
+            target = (
+                i - 1
+                if left_length >= right_length
+                else i + 1
+            )
+
+        low = min(i, target)
+        high = max(i, target)
+
+        merged = {
+            "start_idx": runs[low]["start_idx"],
+            "end_idx": runs[high]["end_idx"],
+            "direction": runs[target]["direction"]
+        }
+
+        runs[low:high + 1] = [merged]
+
+        # Merge neighboring runs with identical direction.
+        compact = []
+
+        for run in runs:
+
+            if (
+                compact
+                and compact[-1]["direction"] == run["direction"]
+            ):
+
+                compact[-1]["end_idx"] = run["end_idx"]
+
+            else:
+                compact.append(run.copy())
+
+        runs = compact
+        changed = True
+
+    # Final leg list and smoothed direction array.
+    directions = np.zeros(len(data), dtype=int)
+
+    legs = []
+
+    for run in runs:
+
+        start = run["start_idx"]
+        end = run["end_idx"]
+        direction = run["direction"]
+
+        directions[start:end + 1] = direction
+
+        legs.append({
+            "start_idx": start,
+            "end_idx": end,
+            "direction": direction
+        })
+
+    data["ha_direction"] = directions
 
     return data, legs
 
@@ -550,68 +702,86 @@ def detect_m15_setup(m15):
         correction["start_idx"]:correction["end_idx"]
     ]
 
-    impulse_atr = data.loc[
-        impulse["start_idx"], "atr"
-    ] if "atr" in data.columns else np.nan
-
-    if pd.isna(impulse_atr):
-
-        data = add_atr(data)
-
-        impulse_atr = data.loc[
-            impulse["start_idx"], "atr"
-        ]
-
-    if pd.isna(impulse_atr) or float(impulse_atr) <= 0:
+    if impulse_data.empty or correction_data.empty:
         return None
 
+    impulse_atr_values = impulse_data["atr"].dropna()
+
+    if impulse_atr_values.empty:
+        return None
+
+    impulse_atr = float(impulse_atr_values.mean())
+
+    if impulse_atr <= 0:
+        return None
+
+    correction_atr_values = correction_data["atr"].dropna()
+
+    if correction_atr_values.empty:
+        return None
+
+    correction_atr = float(correction_atr_values.mean())
+
+    if correction_atr <= 0:
+        return None
+
+    # --------------------------------------------------------
     # BUY SETUP
+    # --------------------------------------------------------
+
     if (
         impulse["direction"] == 1
         and correction["direction"] == -1
     ):
 
-        a = float(impulse_data["low"].min())
-        b = float(impulse_data["high"].max())
-        c = float(correction_data["low"].min())
+        a_idx = int(impulse_data["low"].idxmin())
+        b_idx = int(impulse_data["high"].idxmax())
+        c_idx = int(correction_data["low"].idxmin())
 
-        bull_range = b - a
+        a = float(data.loc[a_idx, "low"])
+        b = float(data.loc[b_idx, "high"])
+        c = float(data.loc[c_idx, "low"])
+
+        impulse_range = b - a
         correction_range = b - c
 
-        if bull_range <= 0:
+        if impulse_range <= 0:
             return None
 
-        if bull_range / float(impulse_atr) < MIN_BULL_LEG_ATR:
+        if impulse_range / impulse_atr < MIN_HA_LEG_ATR:
             return None
 
-        retracement = correction_range / bull_range
-
-        if not (
-            M15_RETRACE_TRIGGER <= retracement < 1.0
-        ):
+        if correction_range <= 0:
             return None
 
-        correction_atr = data.loc[
-            correction["start_idx"], "atr"
-        ]
+        retracement = correction_range / impulse_range
 
-        if pd.isna(correction_atr) or float(correction_atr) <= 0:
+        correction_movement_atr = (
+            correction_range / correction_atr
+        )
+
+        if correction_movement_atr < MIN_HA_LEG_ATR:
             return None
 
-        if (
-            correction_range / float(correction_atr)
-            < MIN_BEAR_CORRECTION_ATR
-        ):
-            return None
+        # Trigger: 86.4% retracement of the original impulse.
+        trigger_price = (
+            b - M15_RETRACE_TRIGGER * impulse_range
+        )
 
-        tp = c + M15_TP_RETRACE * (b - c)
-
-        c_idx = correction["end_idx"]
+        # TP: 86.4% upward retracement of correction.
+        tp = (
+            c + M15_TP_RETRACE * (b - c)
+        )
 
         age = len(data) - 1 - c_idx
 
-        if age > 80:
-            return None
+        ready = (
+            retracement >= M15_RETRACE_TRIGGER
+            and retracement < 1.0
+            and age <= 80
+        )
+
+        invalid = retracement >= 1.0
 
         return {
             "side": "BUY",
@@ -619,70 +789,88 @@ def detect_m15_setup(m15):
             "b": b,
             "c": c,
             "tp": tp,
+            "trigger_price": trigger_price,
             "correction_pct": retracement * 100.0,
-            "a_idx": impulse["start_idx"],
-            "b_idx": impulse["end_idx"],
+            "a_idx": a_idx,
+            "b_idx": b_idx,
             "c_idx": c_idx,
-            "a_time": data.loc[impulse["start_idx"], "time"],
-            "b_time": data.loc[impulse["end_idx"], "time"],
+            "impulse_start_idx": impulse["start_idx"],
+            "impulse_end_idx": impulse["end_idx"],
+            "correction_start_idx": correction["start_idx"],
+            "correction_end_idx": correction["end_idx"],
+            "a_time": data.loc[a_idx, "time"],
+            "b_time": data.loc[b_idx, "time"],
             "c_time": data.loc[c_idx, "time"],
+            "age": age,
+            "ready": ready,
+            "invalid": invalid,
             "key": (
                 f"BUY|"
                 f"{data.loc[impulse['start_idx'], 'time'].isoformat()}|"
                 f"{data.loc[impulse['end_idx'], 'time'].isoformat()}|"
-                f"{data.loc[c_idx, 'time'].isoformat()}"
+                f"{data.loc[correction['end_idx'], 'time'].isoformat()}"
             ),
             "data": data,
             "legs": legs
         }
 
+    # --------------------------------------------------------
     # SELL SETUP
+    # --------------------------------------------------------
+
     if (
         impulse["direction"] == -1
         and correction["direction"] == 1
     ):
 
-        a = float(impulse_data["high"].max())
-        b = float(impulse_data["low"].min())
-        c = float(correction_data["high"].max())
+        a_idx = int(impulse_data["high"].idxmax())
+        b_idx = int(impulse_data["low"].idxmin())
+        c_idx = int(correction_data["high"].idxmax())
 
-        bear_range = a - b
+        a = float(data.loc[a_idx, "high"])
+        b = float(data.loc[b_idx, "low"])
+        c = float(data.loc[c_idx, "high"])
+
+        impulse_range = a - b
         correction_range = c - b
 
-        if bear_range <= 0:
+        if impulse_range <= 0:
             return None
 
-        if bear_range / float(impulse_atr) < MIN_BULL_LEG_ATR:
+        if impulse_range / impulse_atr < MIN_HA_LEG_ATR:
             return None
 
-        retracement = correction_range / bear_range
-
-        if not (
-            M15_RETRACE_TRIGGER <= retracement < 1.0
-        ):
+        if correction_range <= 0:
             return None
 
-        correction_atr = data.loc[
-            correction["start_idx"], "atr"
-        ]
+        retracement = correction_range / impulse_range
 
-        if pd.isna(correction_atr) or float(correction_atr) <= 0:
+        correction_movement_atr = (
+            correction_range / correction_atr
+        )
+
+        if correction_movement_atr < MIN_HA_LEG_ATR:
             return None
 
-        if (
-            correction_range / float(correction_atr)
-            < MIN_BEAR_CORRECTION_ATR
-        ):
-            return None
+        # Trigger: 86.4% retracement of the original impulse.
+        trigger_price = (
+            b + M15_RETRACE_TRIGGER * impulse_range
+        )
 
-        tp = c - M15_TP_RETRACE * (c - b)
-
-        c_idx = correction["end_idx"]
+        # TP: 86.4% downward retracement of correction.
+        tp = (
+            c - M15_TP_RETRACE * (c - b)
+        )
 
         age = len(data) - 1 - c_idx
 
-        if age > 80:
-            return None
+        ready = (
+            retracement >= M15_RETRACE_TRIGGER
+            and retracement < 1.0
+            and age <= 80
+        )
+
+        invalid = retracement >= 1.0
 
         return {
             "side": "SELL",
@@ -690,18 +878,26 @@ def detect_m15_setup(m15):
             "b": b,
             "c": c,
             "tp": tp,
+            "trigger_price": trigger_price,
             "correction_pct": retracement * 100.0,
-            "a_idx": impulse["start_idx"],
-            "b_idx": impulse["end_idx"],
+            "a_idx": a_idx,
+            "b_idx": b_idx,
             "c_idx": c_idx,
-            "a_time": data.loc[impulse["start_idx"], "time"],
-            "b_time": data.loc[impulse["end_idx"], "time"],
+            "impulse_start_idx": impulse["start_idx"],
+            "impulse_end_idx": impulse["end_idx"],
+            "correction_start_idx": correction["start_idx"],
+            "correction_end_idx": correction["end_idx"],
+            "a_time": data.loc[a_idx, "time"],
+            "b_time": data.loc[b_idx, "time"],
             "c_time": data.loc[c_idx, "time"],
+            "age": age,
+            "ready": ready,
+            "invalid": invalid,
             "key": (
                 f"SELL|"
                 f"{data.loc[impulse['start_idx'], 'time'].isoformat()}|"
                 f"{data.loc[impulse['end_idx'], 'time'].isoformat()}|"
-                f"{data.loc[c_idx, 'time'].isoformat()}"
+                f"{data.loc[correction['end_idx'], 'time'].isoformat()}"
             ),
             "data": data,
             "legs": legs
@@ -913,6 +1109,9 @@ def detect_double_hook(m1, setup):
         Hook 2: S2=P1 -> L2 -> P2
         Breakout below min(L1,L2)
     """
+
+    if not setup or not setup.get("ready"):
+        return None
 
     df = m1.reset_index(drop=True).copy()
 
@@ -1242,6 +1441,7 @@ def manage_open_trade(con, symbol, m1):
             hit_sl = high >= sl
             hit_tp = low <= tp
 
+        # Conservative assumption if both are hit in one candle.
         if hit_sl:
 
             close_trade(
@@ -1400,10 +1600,13 @@ def performance_stats(con, symbol):
 # CHART HELPERS
 # ============================================================
 
-def draw_candles(ax, df, colors=None):
+def draw_candles(ax, df, colors=None, width=0.96):
 
-    # Almost zero horizontal gap between candles.
-    width = 0.98
+    """
+    Normal Japanese candles.
+    Uses actual OHLC, not Heikin Ashi values.
+    Candles are drawn at consecutive x positions.
+    """
 
     for i, (_, row) in enumerate(df.iterrows()):
 
@@ -1421,20 +1624,30 @@ def draw_candles(ax, df, colors=None):
                 else "#dc2626"
             )
 
+        # Wick
         ax.vlines(
             i,
             l,
             h,
             color=color,
-            linewidth=1.15,
+            linewidth=1.35,
             zorder=2
         )
 
+        # Body
         body_bottom = min(o, c)
+        body_height = abs(c - o)
+
+        # Keep doji bodies visible without distorting price range.
+        minimum_body = max(
+            (h - l) * 0.018,
+            abs(o) * 0.000002,
+            1e-10
+        )
 
         body_height = max(
-            abs(c - o),
-            max(h - l, 1e-8) * 0.025
+            body_height,
+            minimum_body
         )
 
         rect = Rectangle(
@@ -1443,61 +1656,83 @@ def draw_candles(ax, df, colors=None):
             body_height,
             facecolor=color,
             edgecolor=color,
-            linewidth=0.5,
-            alpha=0.95,
+            linewidth=0.65,
+            alpha=0.98,
             zorder=3
         )
 
         ax.add_patch(rect)
 
 
-def finish_chart(ax, fig, df, title):
+def finish_chart(ax, fig, df, title, max_ticks=8):
 
-    tick_step = max(
-        1,
-        len(df) // 7
-    )
+    if len(df) == 0:
+        return
 
-    ticks = list(
-        range(0, len(df), tick_step)
+    tick_count = min(max_ticks, len(df))
+
+    ticks = np.unique(
+        np.linspace(
+            0,
+            len(df) - 1,
+            tick_count,
+            dtype=int
+        )
     )
 
     labels = [
-        df.loc[i, "time"].strftime("%m-%d %H:%M")
+        pd.Timestamp(df.loc[i, "time"]).strftime("%m-%d %H:%M")
         for i in ticks
     ]
 
     ax.set_xticks(ticks)
     ax.set_xticklabels(
         labels,
-        rotation=15,
-        ha="right",
+        rotation=0,
+        ha="center",
         fontsize=9
     )
 
     ax.set_title(
         title,
-        fontsize=17,
+        fontsize=18,
         fontweight="bold",
-        pad=14
+        pad=16
     )
 
-    ax.set_ylabel("Price", fontsize=11)
+    ax.set_ylabel(
+        "Price",
+        fontsize=11
+    )
 
     ax.grid(
         True,
         color="#94a3b8",
-        alpha=0.22
+        alpha=0.20,
+        linewidth=0.7
     )
 
-    ax.legend(
-        loc="upper left",
-        fontsize=8,
-        framealpha=0.9,
-        ncol=2
+    ax.tick_params(
+        axis="y",
+        labelsize=10
     )
 
-    fig.tight_layout(pad=1.5)
+    ax.tick_params(
+        axis="x",
+        labelsize=9
+    )
+
+    handles, labels = ax.get_legend_handles_labels()
+
+    if handles:
+        ax.legend(
+            loc="upper left",
+            fontsize=9,
+            framealpha=0.95,
+            ncol=2
+        )
+
+    fig.tight_layout(pad=1.8)
 
 
 # ============================================================
@@ -1514,14 +1749,20 @@ def make_m15_chart(symbol, m15, setup=None):
     if full_df.empty or len(legs) < 2:
         return None
 
-    # Select only the last two legs.
-    main_leg = legs[-2]
-    correction_leg = legs[-1]
+    # Use the active setup's two legs if available.
+    if setup:
 
-    start_idx = main_leg["start_idx"]
-    end_idx = correction_leg["end_idx"]
+        start_idx = setup["impulse_start_idx"]
+        end_idx = setup["correction_end_idx"]
 
-    # Keep only impulse and correction candles.
+    else:
+
+        main_leg = legs[-2]
+        correction_leg = legs[-1]
+
+        start_idx = main_leg["start_idx"]
+        end_idx = correction_leg["end_idx"]
+
     df = full_df.iloc[
         start_idx:end_idx + 1
     ].reset_index(drop=True)
@@ -1529,15 +1770,14 @@ def make_m15_chart(symbol, m15, setup=None):
     if df.empty:
         return None
 
-    # Color actual candles using HA direction.
     colors = [
         "#16a34a" if int(x) == 1 else "#dc2626"
         for x in df["ha_direction"]
     ]
 
     fig, ax = plt.subplots(
-        figsize=(19, 10),
-        dpi=180
+        figsize=(21, 12),
+        dpi=200
     )
 
     fig.patch.set_facecolor("white")
@@ -1546,48 +1786,169 @@ def make_m15_chart(symbol, m15, setup=None):
     draw_candles(
         ax,
         df,
-        colors
+        colors=colors,
+        width=0.90
     )
 
-    # Boundary between main leg and correction.
-    boundary = (
-        main_leg["end_idx"]
-        - start_idx
-        + 0.5
-    )
-
-    ax.axvline(
-        boundary,
-        color="#334155",
-        linestyle="--",
-        linewidth=1.5,
-        alpha=0.85,
-        label="Impulse / Correction"
-    )
-
-    # A, B, C and TP levels.
     if setup:
 
-        levels = [
-            ("A", setup["a"], "#64748b"),
-            ("B", setup["b"], "#0f766e"),
-            ("C", setup["c"], "#a16207"),
-            ("TP 86.4%", setup["tp"], "#2563eb")
+        local_a = setup["a_idx"] - start_idx
+        local_b = setup["b_idx"] - start_idx
+        local_c = setup["c_idx"] - start_idx
+
+        # A, B and C markers.
+        markers = [
+            ("A", local_a, setup["a"], "#64748b"),
+            ("B", local_b, setup["b"], "#0f766e"),
+            ("C", local_c, setup["c"], "#a16207")
         ]
 
-        for label, price, color in levels:
+        for label, x, price, color in markers:
 
-            ax.axhline(
-                price,
-                color=color,
-                linestyle="--",
-                linewidth=1.5,
-                label=f"{label}: {price:.4f}"
+            if 0 <= x < len(df):
+
+                ax.scatter(
+                    [x],
+                    [price],
+                    s=115,
+                    color=color,
+                    edgecolors="white",
+                    linewidths=1.5,
+                    zorder=7
+                )
+
+                ax.annotate(
+                    label,
+                    (x, price),
+                    xytext=(0, 15),
+                    textcoords="offset points",
+                    ha="center",
+                    fontsize=13,
+                    fontweight="bold",
+                    color=color,
+                    bbox={
+                        "boxstyle": "round,pad=0.3",
+                        "fc": "white",
+                        "ec": color,
+                        "alpha": 0.97
+                    },
+                    zorder=8
+                )
+
+        # Boundary between impulse and correction.
+        boundary = (
+            setup["impulse_end_idx"]
+            - start_idx
+            + 0.5
+        )
+
+        ax.axvline(
+            boundary,
+            color="#334155",
+            linestyle="--",
+            linewidth=1.7,
+            alpha=0.85,
+            label="Impulse / Correction"
+        )
+
+        # A-B-C structure line.
+        ax.plot(
+            [local_a, local_b, local_c],
+            [setup["a"], setup["b"], setup["c"]],
+            color="#475569",
+            linewidth=1.5,
+            linestyle=":",
+            alpha=0.85,
+            zorder=5
+        )
+
+        # 86.4% impulse retracement trigger.
+        ax.axhline(
+            setup["trigger_price"],
+            color="#ea580c",
+            linestyle="-.",
+            linewidth=1.8,
+            label=(
+                f"86.4% impulse level: "
+                f"{setup['trigger_price']:.4f}"
             )
+        )
 
-    # Keep price scale focused on the two legs.
+        # Correction TP is a separate level.
+        ax.axhline(
+            setup["tp"],
+            color="#2563eb",
+            linestyle="--",
+            linewidth=1.8,
+            label=f"Correction TP: {setup['tp']:.4f}"
+        )
+
+        status = (
+            "READY"
+            if setup["ready"]
+            else "INVALID"
+            if setup["invalid"]
+            else "WAITING"
+        )
+
+        title = (
+            f"NDS M15 | {symbol} | {setup['side']} | "
+            f"Correction {setup['correction_pct']:.1f}% | {status}"
+        )
+
+    else:
+
+        main_leg = legs[-2]
+
+        boundary = (
+            main_leg["end_idx"]
+            - start_idx
+            + 0.5
+        )
+
+        ax.axvline(
+            boundary,
+            color="#334155",
+            linestyle="--",
+            linewidth=1.7,
+            alpha=0.85,
+            label="Impulse / Correction"
+        )
+
+        title = f"NDS M15 | {symbol} | LAST TWO VALID LEGS"
+
+    # Focus only on the visible two-leg range.
     y_min = float(df["low"].min())
     y_max = float(df["high"].max())
+
+    visible_levels = []
+
+    if setup:
+
+        visible_levels = [
+            setup["a"],
+            setup["b"],
+            setup["c"],
+            setup["trigger_price"],
+            setup["tp"]
+        ]
+
+    # Include only nearby levels to avoid destroying zoom.
+    base_span = max(
+        y_max - y_min,
+        abs(y_max) * 0.001
+    )
+
+    for level in visible_levels:
+
+        if (
+            y_min - base_span * 0.15
+            <= level
+            <= y_max + base_span * 0.15
+        ):
+
+            y_min = min(y_min, level)
+            y_max = max(y_max, level)
 
     span = max(
         y_max - y_min,
@@ -1608,14 +1969,15 @@ def make_m15_chart(symbol, m15, setup=None):
         ax,
         fig,
         df,
-        f"NDS M15 | MAIN LEG + CORRECTION | {symbol}"
+        title,
+        max_ticks=9
     )
 
     path = CHART_DIR / f"nds_{symbol.lower()}_m15.png"
 
     fig.savefig(
         path,
-        dpi=180,
+        dpi=200,
         bbox_inches="tight",
         facecolor="white"
     )
@@ -1627,7 +1989,7 @@ def make_m15_chart(symbol, m15, setup=None):
 
 # ============================================================
 # M1 CHART
-# TIGHT CANDLES + ZOOM
+# NORMAL CANDLES + DOUBLE HOOK ZOOM
 # ============================================================
 
 def make_m1_chart(
@@ -1638,45 +2000,81 @@ def make_m1_chart(
     trade=None
 ):
 
-    # Show only the latest 90 candles.
-    df = m1.tail(
-        M1_CHART_CANDLES
-    ).reset_index(drop=True)
+    full = m1.reset_index(drop=True).copy()
+
+    if full.empty:
+        return None
+
+    # --------------------------------------------------------
+    # Select visible range around the double hook.
+    # --------------------------------------------------------
+
+    if hook:
+
+        hook_start = int(hook["s1_idx"])
+
+        hook_end = int(
+            hook.get(
+                "signal_idx",
+                hook["p2_idx"]
+            )
+        )
+
+        left = max(
+            0,
+            hook_start - M1_CHART_LEFT_PADDING
+        )
+
+        right = min(
+            len(full),
+            hook_end + M1_CHART_RIGHT_PADDING + 1
+        )
+
+        # Keep a useful chart width.
+        if right - left < 45:
+
+            right = min(
+                len(full),
+                left + 65
+            )
+
+    else:
+
+        right = len(full)
+
+        left = max(
+            0,
+            right - M1_CHART_CANDLES
+        )
+
+    df = full.iloc[
+        left:right
+    ].reset_index(drop=True)
 
     if df.empty:
         return None
 
-    offset = len(m1) - len(df)
+    offset = left
 
     fig, ax = plt.subplots(
-        figsize=(19, 11),
-        dpi=190
+        figsize=(22, 13),
+        dpi=210
     )
 
     fig.patch.set_facecolor("white")
     ax.set_facecolor("#fbfcfe")
 
+    # IMPORTANT:
+    # M1 uses normal Japanese candles from actual OHLC.
     draw_candles(
         ax,
-        df
+        df,
+        colors=None,
+        width=0.96
     )
 
     # --------------------------------------------------------
-    # M15 TP
-    # --------------------------------------------------------
-
-    if setup:
-
-        ax.axhline(
-            setup["tp"],
-            color="#2563eb",
-            linestyle="--",
-            linewidth=1.8,
-            label=f"M15 TP 86.4%: {setup['tp']:.4f}"
-        )
-
-    # --------------------------------------------------------
-    # HOOK POINTS
+    # Hook points
     # --------------------------------------------------------
 
     if hook:
@@ -1687,9 +2085,8 @@ def make_m1_chart(
 
             points = [
                 ("S1", hook.get("s1"), hook.get("s1_idx"), "#0284c7"),
-                ("H1", hook.get("h1"), hook.get("h1_idx"), "#f59e0b"),
-                ("P1", hook.get("s2"), hook.get("p1_idx"), "#64748b"),
-                ("S2", hook.get("s2"), hook.get("s2_idx"), "#16a34a"),
+                ("H1", hook.get("h1"), hook.get("h1_idx"), "#d97706"),
+                ("P1/S2", hook.get("s2"), hook.get("p1_idx"), "#64748b"),
                 ("H2", hook.get("h2"), hook.get("h2_idx"), "#dc2626"),
                 ("P2", hook.get("p2"), hook.get("p2_idx"), "#9333ea")
             ]
@@ -1698,134 +2095,202 @@ def make_m1_chart(
 
             points = [
                 ("S1", hook.get("s1"), hook.get("s1_idx"), "#0284c7"),
-                ("L1", hook.get("l1"), hook.get("l1_idx"), "#f59e0b"),
-                ("P1", hook.get("s2"), hook.get("p1_idx"), "#64748b"),
-                ("S2", hook.get("s2"), hook.get("s2_idx"), "#16a34a"),
+                ("L1", hook.get("l1"), hook.get("l1_idx"), "#d97706"),
+                ("P1/S2", hook.get("s2"), hook.get("p1_idx"), "#64748b"),
                 ("L2", hook.get("l2"), hook.get("l2_idx"), "#dc2626"),
                 ("P2", hook.get("p2"), hook.get("p2_idx"), "#9333ea")
             ]
 
-        for label, price, idx, color in points:
+        for number, (label, price, idx, color) in enumerate(points):
 
             if price is None or idx is None:
                 continue
 
             x = int(idx) - offset
 
-            if 0 <= x < len(df):
+            if not (0 <= x < len(df)):
+                continue
 
-                ax.scatter(
-                    [x],
-                    [price],
-                    s=110,
-                    color=color,
-                    edgecolors="white",
-                    linewidths=1.3,
-                    zorder=6
-                )
+            ax.scatter(
+                [x],
+                [price],
+                s=145,
+                color=color,
+                edgecolors="white",
+                linewidths=1.7,
+                zorder=8
+            )
 
-                ax.annotate(
-                    label,
-                    (x, price),
-                    xytext=(0, 13),
-                    textcoords="offset points",
-                    ha="center",
-                    fontsize=11,
-                    fontweight="bold",
-                    color=color,
-                    bbox={
-                        "boxstyle": "round,pad=0.25",
-                        "fc": "white",
-                        "ec": color,
-                        "alpha": 0.95
-                    },
-                    zorder=7
-                )
+            # Alternate annotation position to prevent overlap.
+            vertical_offset = (
+                19 if number % 2 == 0
+                else -25
+            )
+
+            ax.annotate(
+                label,
+                (x, price),
+                xytext=(0, vertical_offset),
+                textcoords="offset points",
+                ha="center",
+                va="center",
+                fontsize=12,
+                fontweight="bold",
+                color=color,
+                bbox={
+                    "boxstyle": "round,pad=0.32",
+                    "fc": "white",
+                    "ec": color,
+                    "alpha": 0.98
+                },
+                zorder=9
+            )
 
         ax.axhline(
             hook["breakout_level"],
             color="#0891b2",
             linestyle="-.",
-            linewidth=1.6,
-            label=f"Breakout: {hook['breakout_level']:.4f}"
+            linewidth=1.8,
+            label=(
+                f"Breakout: "
+                f"{hook['breakout_level']:.4f}"
+            )
         )
 
     # --------------------------------------------------------
-    # TRADE LEVELS
+    # M15 TP and trade levels
+    # Only show levels near the visible price area.
     # --------------------------------------------------------
+
+    visible_low = float(df["low"].min())
+    visible_high = float(df["high"].max())
+
+    visible_span = max(
+        visible_high - visible_low,
+        abs(visible_high) * 0.001
+    )
+
+    def add_nearby_level(price, label, color, linestyle="--"):
+
+        if price is None:
+            return
+
+        price = float(price)
+
+        if (
+            visible_low - visible_span * 0.20
+            <= price
+            <= visible_high + visible_span * 0.20
+        ):
+
+            ax.axhline(
+                price,
+                color=color,
+                linestyle=linestyle,
+                linewidth=1.7,
+                label=f"{label}: {price:.4f}"
+            )
+
+    if setup:
+
+        add_nearby_level(
+            setup["tp"],
+            "M15 TP",
+            "#2563eb"
+        )
 
     if trade:
 
-        levels = [
-            (trade.get("entry"), "ENTRY", "#0f766e"),
-            (trade.get("sl"), "SL", "#dc2626"),
-            (trade.get("tp"), "TP", "#2563eb")
-        ]
+        add_nearby_level(
+            trade.get("entry"),
+            "ENTRY",
+            "#0f766e"
+        )
 
-        for price, label, color in levels:
+        add_nearby_level(
+            trade.get("sl"),
+            "SL",
+            "#dc2626"
+        )
 
-            if price is not None:
-
-                ax.axhline(
-                    price,
-                    color=color,
-                    linestyle="--",
-                    linewidth=1.8,
-                    label=f"{label}: {price:.4f}"
-                )
+        add_nearby_level(
+            trade.get("tp"),
+            "TP",
+            "#2563eb"
+        )
 
     # --------------------------------------------------------
-    # VISIBLE PRICE RANGE
+    # Price scale
     # --------------------------------------------------------
 
-    visible_prices = [
-        float(df["low"].min()),
-        float(df["high"].max())
-    ]
+    visible_low = float(df["low"].min())
+    visible_high = float(df["high"].max())
 
+    # Include hook prices in chart limits.
     if hook:
 
-        for key in (
+        hook_price_keys = (
             "s1", "h1", "l1",
             "s2", "h2", "l2", "p2"
-        ):
+        )
+
+        for key in hook_price_keys:
 
             value = hook.get(key)
 
             if value is not None:
-                visible_prices.append(float(value))
 
-    y_min = min(visible_prices)
-    y_max = max(visible_prices)
+                visible_low = min(
+                    visible_low,
+                    float(value)
+                )
+
+                visible_high = max(
+                    visible_high,
+                    float(value)
+                )
 
     span = max(
-        y_max - y_min,
-        abs(y_max) * 0.001
+        visible_high - visible_low,
+        abs(visible_high) * 0.001
     )
 
     ax.set_ylim(
-        y_min - span * 0.10,
-        y_max + span * 0.10
+        visible_low - span * 0.12,
+        visible_high + span * 0.12
     )
 
-    # No extra horizontal space.
+    # No horizontal gaps between candles.
     ax.set_xlim(
         -0.5,
         len(df) - 0.5
+    )
+
+    title_side = (
+        hook["side"]
+        if hook
+        else setup["side"] if setup
+        else "WAITING"
+    )
+
+    title = (
+        f"NDS DOUBLE HOOK | {symbol} | M1 | "
+        f"{title_side} | NORMAL CANDLES"
     )
 
     finish_chart(
         ax,
         fig,
         df,
-        f"NDS DOUBLE HOOK | {symbol} | M1"
+        title,
+        max_ticks=10
     )
 
     path = CHART_DIR / f"nds_{symbol.lower()}_m1.png"
 
     fig.savefig(
         path,
-        dpi=190,
+        dpi=210,
         bbox_inches="tight",
         facecolor="white"
     )
@@ -1927,7 +2392,10 @@ def analyze_symbol(con, name, market):
     hook = None
     signal_text = ""
 
+    # --------------------------------------------------------
     # MANAGE EXISTING TRADE
+    # --------------------------------------------------------
+
     if open_trade:
 
         trade_status = manage_open_trade(
@@ -1957,8 +2425,11 @@ def analyze_symbol(con, name, market):
                     f"Floating {trade_status['floating_pct']:+.2f}%"
                 )
 
+    # --------------------------------------------------------
     # FIND M15 SETUP AND M1 HOOKS
-    if setup:
+    # --------------------------------------------------------
+
+    if setup and setup["ready"]:
 
         hook = detect_double_hook(
             m1,
@@ -2024,7 +2495,10 @@ def analyze_symbol(con, name, market):
                     "rr": hook["rr"]
                 }
 
+    # --------------------------------------------------------
     # PERFORMANCE
+    # --------------------------------------------------------
+
     stats = performance_stats(
         con,
         name
@@ -2035,25 +2509,45 @@ def analyze_symbol(con, name, market):
         name
     )
 
+    # --------------------------------------------------------
     # M15 REPORT
+    # --------------------------------------------------------
+
     if setup:
 
+        if setup["invalid"]:
+            setup_status = "INVALID: correction exceeded 100%"
+
+        elif setup["ready"]:
+            setup_status = "READY"
+
+        elif setup["age"] > 80:
+            setup_status = "STALE"
+
+        else:
+            setup_status = "WAITING FOR 86.4%"
+
         m15_text = (
-            f"M15 setup: <b>VALID {setup['side']}</b>\n"
+            f"M15 setup: <b>{setup_status} {setup['side']}</b>\n"
             f"A: {fmt_price(setup['a'])}\n"
             f"B: {fmt_price(setup['b'])}\n"
             f"C: {fmt_price(setup['c'])}\n"
             f"Correction: {setup['correction_pct']:.2f}%\n"
-            f"TP 86.4%: {fmt_price(setup['tp'])}"
+            f"86.4% impulse level: "
+            f"{fmt_price(setup['trigger_price'])}\n"
+            f"Correction TP: {fmt_price(setup['tp'])}"
         )
 
     else:
 
         m15_text = (
-            "M15 setup: <b>NOT FOUND</b>"
+            "M15 setup: <b>NO VALID TWO-LEG STRUCTURE</b>"
         )
 
+    # --------------------------------------------------------
     # M1 REPORT
+    # --------------------------------------------------------
+
     if hook:
 
         if hook["status"] == "BUY":
@@ -2102,13 +2596,28 @@ def analyze_symbol(con, name, market):
                     f"S2 / SL: {fmt_price(hook['s2'])}"
                 )
 
-    else:
+    elif setup and setup["ready"]:
 
         m1_text = (
             "M1: Waiting for two consecutive valid hooks."
         )
 
+    elif setup:
+
+        m1_text = (
+            "M1: Waiting until M15 correction reaches 86.4%."
+        )
+
+    else:
+
+        m1_text = (
+            "M1: Waiting for a valid M15 structure."
+        )
+
+    # --------------------------------------------------------
     # OPEN TRADE REPORT
+    # --------------------------------------------------------
+
     if current_open:
 
         (
@@ -2157,7 +2666,10 @@ def analyze_symbol(con, name, market):
             "Open paper trade: none"
         )
 
+    # --------------------------------------------------------
     # FINAL REPORT
+    # --------------------------------------------------------
+
     report = (
         f"📊 <b>NDS DOUBLE HOOK MTF | {name}</b>\n"
         f"Market: {market['symbol']}\n"
@@ -2174,7 +2686,10 @@ def analyze_symbol(con, name, market):
         f"<i>Paper trading only. No live orders.</i>"
     )
 
+    # --------------------------------------------------------
     # CHARTS
+    # --------------------------------------------------------
+
     chart_trade = None
 
     if current_open:
@@ -2284,7 +2799,7 @@ def main():
 
             telegram_send_photo(
                 m1_chart,
-                f"NDS {name} | M1 Double Hook - Zoomed"
+                f"NDS {name} | M1 Double Hook - Normal Candles"
             )
 
         if signal_text:
