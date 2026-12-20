@@ -67,7 +67,8 @@ PIVOT_RIGHT = 3
 
 M15_HISTORY = 700
 M1_HISTORY = 700
-CHART_CANDLES = 100
+M1_CHART_CANDLES = 150
+M15_CHART_CANDLES = 100
 
 # M15 impulse and correction filters
 MIN_IMPULSE_ATR = 2.0
@@ -608,91 +609,242 @@ def performance_stats(con, symbol):
 
 
 # ============================================================
-# CHART
+# CHARTS: SEPARATE M15 STRUCTURE + M1 HEIKIN ASHI ENTRY VIEW
 # ============================================================
 
-def make_chart(name, m1, setup=None, pattern=None, trade=None):
-    df = m1.tail(CHART_CANDLES).reset_index(drop=True)
+def to_heikin_ashi(df):
+    """Return a display-only Heikin Ashi copy; trading calculations stay on OHLC."""
+    out = df.copy().reset_index(drop=True)
+    ha_close = (out["open"] + out["high"] + out["low"] + out["close"]) / 4.0
+    ha_open = np.zeros(len(out), dtype=float)
+    if len(out):
+        ha_open[0] = (float(out.loc[0, "open"]) + float(out.loc[0, "close"])) / 2.0
+        for i in range(1, len(out)):
+            ha_open[i] = (ha_open[i-1] + float(ha_close.iloc[i-1])) / 2.0
+    out["ha_open"] = ha_open
+    out["ha_close"] = ha_close
+    out["ha_high"] = pd.concat(
+        [out["high"], pd.Series(ha_open), ha_close], axis=1
+    ).max(axis=1)
+    out["ha_low"] = pd.concat(
+        [out["low"], pd.Series(ha_open), ha_close], axis=1
+    ).min(axis=1)
+    return out
+
+
+def draw_candles(ax, df, open_col="open", high_col="high", low_col="low",
+                 close_col="close", width=0.72, wick_width=1.35):
+    """Draw readable candles on integer-spaced x coordinates."""
+    for i, row in df.iterrows():
+        o, h, l, c = map(float, (
+            row[open_col], row[high_col], row[low_col], row[close_col]
+        ))
+        color = "#159447" if c >= o else "#d52b35"
+        ax.vlines(i, l, h, color=color, linewidth=wick_width, zorder=2)
+        body_height = max(abs(c-o), max(h-l, 1e-9)*0.035)
+        ax.add_patch(Rectangle(
+            (i-width/2, min(o, c)), width, body_height,
+            facecolor=color, edgecolor=color, linewidth=0.85, zorder=3
+        ))
+
+
+def style_time_axis(ax, df, tick_count=12):
+    step = max(1, int(np.ceil(len(df) / tick_count)))
+    ticks = list(range(0, len(df), step))
+    if len(df) - 1 not in ticks:
+        ticks.append(len(df)-1)
+    ax.set_xticks(ticks)
+    ax.set_xticklabels(
+        [pd.Timestamp(df.loc[i, "time"]).strftime("%m-%d %H:%M") for i in ticks],
+        fontsize=9, rotation=0
+    )
+    ax.grid(True, alpha=0.22, linewidth=0.8)
+    ax.margins(x=0.015)
+
+
+def make_m15_chart(name, m15, setup=None):
+    """M15 overview with the main A-B-C structure and 86.4% target."""
+    if m15.empty:
+        return None
+
+    if setup:
+        a_idx = int(setup["a_idx"])
+        b_idx = int(setup["b_idx"])
+        c_idx = int(setup["c_idx"])
+        # Keep A/B/C visible together, with a little context on both sides.
+        left = max(0, min(a_idx, b_idx, c_idx) - 8)
+        right = min(len(m15), max(a_idx, b_idx, c_idx) + 16)
+        if right - left < M15_CHART_CANDLES:
+            left = max(0, right - M15_CHART_CANDLES)
+        df = m15.iloc[left:right].reset_index(drop=True).copy()
+    else:
+        left = max(0, len(m15) - M15_CHART_CANDLES)
+        df = m15.iloc[left:].reset_index(drop=True).copy()
+
     if df.empty:
         return None
 
-    fig, ax = plt.subplots(figsize=(18, 10), dpi=170)
+    fig, ax = plt.subplots(figsize=(19, 9.5), dpi=180)
+    fig.patch.set_facecolor("white")
     ax.set_facecolor("#fbfcfe")
-    width = 0.70
-    offset = len(m1)-len(df)
-
-    for i, row in df.iterrows():
-        o,h,l,c = map(float, (row["open"],row["high"],row["low"],row["close"]))
-        color = "#16a34a" if c >= o else "#dc2626"
-        ax.vlines(i, l, h, color=color, linewidth=1.2, zorder=2)
-        body_h = max(abs(c-o), max(h-l,1e-9)*0.025)
-        ax.add_patch(Rectangle(
-            (i-width/2, min(o,c)), width, body_h,
-            facecolor=color, edgecolor=color, linewidth=0.7, zorder=3
-        ))
+    draw_candles(ax, df, width=0.68, wick_width=1.35)
 
     if setup:
-        ax.axhline(setup["a"], color="#64748b", linestyle=":", linewidth=1.2,
-                   label=f"M15 A {setup['a']:.2f}")
-        ax.axhline(setup["b"], color="#0f766e", linestyle=":", linewidth=1.2,
-                   label=f"M15 B {setup['b']:.2f}")
-        ax.axhline(setup["c"], color="#a16207", linestyle=":", linewidth=1.2,
-                   label=f"M15 C {setup['c']:.2f}")
-        ax.axhline(setup["target"], color="#2563eb", linestyle="--", linewidth=1.8,
-                   label=f"86.4% target {setup['target']:.2f}")
-
-    if pattern:
-        labels = [
-            ("N1", pattern.get("n1"), pattern.get("n1_idx")),
-            ("N2", pattern.get("n2"), pattern.get("n2_idx")),
-            ("N3", pattern.get("n3"), pattern.get("n3_idx"))
+        points = [
+            ("A", setup["a_idx"], setup["a"], "#2563eb", "bottom"),
+            ("B", setup["b_idx"], setup["b"], "#0f766e", "top"),
+            ("C", setup["c_idx"], setup["c"], "#d97706", "bottom"),
         ]
-        for label, price, idx in labels:
-            if price is None or idx is None:
-                continue
-            x = idx-offset
+        for label, raw_idx, price, color, valign in points:
+            x = int(raw_idx) - left
             if 0 <= x < len(df):
-                ax.scatter([x],[price],s=110,zorder=6,edgecolors="white",linewidths=1.2)
-                ax.annotate(label,(x,price),xytext=(0,12),textcoords="offset points",
-                            ha="center",fontsize=12,fontweight="bold",
-                            bbox={"boxstyle":"round,pad=0.25","fc":"white","alpha":0.95})
-        level = pattern.get("trigger_level")
-        if level is not None:
-            ax.axhline(level,color="#0891b2",linestyle="-.",linewidth=1.6,
-                       label=f"Flag123 trigger {level:.2f}")
+                ax.scatter([x], [price], s=95, color=color, edgecolors="white",
+                           linewidths=1.5, zorder=7)
+                offset_y = 13 if valign == "top" else -20
+                ax.annotate(
+                    f"{label}\n{float(price):,.2f}", (x, float(price)),
+                    xytext=(0, offset_y), textcoords="offset points",
+                    ha="center", va="center", fontsize=10, fontweight="bold",
+                    bbox={"boxstyle":"round,pad=0.30", "fc":"white",
+                          "ec":color, "lw":1.2, "alpha":0.97}, zorder=8
+                )
 
-    if trade:
-        for key,label,color in [
-            ("entry","ENTRY","#0f766e"),("sl","SL","#dc2626"),("tp","TP","#2563eb")
-        ]:
-            if trade.get(key) is not None:
-                ax.axhline(trade[key],color=color,linestyle="--",linewidth=1.8,
-                           label=f"{label} {trade[key]:.2f}")
+        direction = setup.get("direction", "")
+        target = float(setup["target"])
+        ax.axhline(target, color="#2563eb", linestyle="--", linewidth=2.0,
+                   label=f"86.4% target  {target:,.2f}")
+        ax.plot(
+            [int(setup["a_idx"])-left, int(setup["b_idx"])-left,
+             int(setup["c_idx"])-left],
+            [float(setup["a"]), float(setup["b"]), float(setup["c"])],
+            color="#64748b", linewidth=1.5, linestyle=":", alpha=0.9,
+            zorder=4, label="A → B → C"
+        )
+        ax.set_title(
+            f"NDS DOUBLE HOOK MTF | {name} | M15 | {direction} MAIN STRUCTURE",
+            fontsize=16, fontweight="bold", pad=14
+        )
+        ax.legend(loc="upper left", fontsize=9, framealpha=0.95)
+        y_values = [float(df["low"].min()), float(df["high"].max()),
+                    float(setup["a"]), float(setup["b"]), float(setup["c"]), target]
+    else:
+        ax.set_title(f"NDS DOUBLE HOOK MTF | {name} | M15 | NO VALID SETUP",
+                     fontsize=16, fontweight="bold", pad=14)
+        y_values = [float(df["low"].min()), float(df["high"].max())]
 
-    # Keep chart zoomed to visible candles and structural nodes.
-    vals = [float(df["low"].min()), float(df["high"].max())]
-    if pattern:
-        vals += [float(pattern[k]) for k in ("n1","n2","n3") if pattern.get(k) is not None]
-    ymin,ymax=min(vals),max(vals)
-    pad=max((ymax-ymin)*0.10,abs(ymax)*0.0005)
-    ax.set_ylim(ymin-pad,ymax+pad)
-    ax.set_xlim(-1,len(df))
-    step=max(1,len(df)//10)
-    ticks=list(range(0,len(df),step))
-    ax.set_xticks(ticks)
-    ax.set_xticklabels([df.loc[i,"time"].strftime("%H:%M") for i in ticks],fontsize=9)
-    ax.grid(True,alpha=0.22)
-    direction = setup["direction"] if setup else "NO M15 SETUP"
-    ax.set_title(f"NDS DOUBLE HOOK MTF | {name} | M1 | {direction}",
-                 fontsize=15,fontweight="bold")
-    ax.set_ylabel("Price")
-    ax.legend(loc="upper left",fontsize=8,ncol=2)
+    low_y, high_y = min(y_values), max(y_values)
+    pad = max((high_y-low_y)*0.10, abs(high_y)*0.0004)
+    ax.set_ylim(low_y-pad, high_y+pad)
+    ax.set_xlim(-1, len(df))
+    style_time_axis(ax, df, tick_count=12)
+    ax.set_ylabel("Price", fontsize=11)
+    ax.set_xlabel("UTC time", fontsize=10)
     fig.tight_layout()
 
-    path=CHART_DIR/f"nds_{name.lower()}_m1.png"
-    fig.savefig(path,dpi=170,bbox_inches="tight")
+    path = CHART_DIR / f"nds_{name.lower()}_m15.png"
+    fig.savefig(path, dpi=180, bbox_inches="tight")
     plt.close(fig)
     return path
+
+
+def make_m1_chart(name, m1, setup=None, pattern=None, trade=None):
+    """Entry chart: exactly the last 150 closed M1 Heikin Ashi candles."""
+    if m1.empty:
+        return None
+    # Calculate HA using the full fetched history first, then display only
+    # the latest 150 candles so the HA open is not artificially reset.
+    ha_all = to_heikin_ashi(m1.reset_index(drop=True))
+    offset = max(0, len(ha_all) - M1_CHART_CANDLES)
+    df = ha_all.tail(M1_CHART_CANDLES).reset_index(drop=True).copy()
+
+    fig, ax = plt.subplots(figsize=(22, 11), dpi=190)
+    fig.patch.set_facecolor("white")
+    ax.set_facecolor("#fbfcfe")
+    draw_candles(
+        ax, df, open_col="ha_open", high_col="ha_high", low_col="ha_low",
+        close_col="ha_close", width=0.78, wick_width=1.45
+    )
+
+    # N1/N2/N3 prices and trigger are the original market prices from the
+    # strategy. Heikin Ashi is used for chart display only.
+    if pattern:
+        labels = [
+            ("N1", pattern.get("n1"), pattern.get("n1_idx"), "#2563eb"),
+            ("N2", pattern.get("n2"), pattern.get("n2_idx"), "#d97706"),
+            ("N3", pattern.get("n3"), pattern.get("n3_idx"), "#16a34a"),
+        ]
+        for label, price, idx, color in labels:
+            if price is None or idx is None:
+                continue
+            x = int(idx) - offset
+            if 0 <= x < len(df):
+                # Anchor the marker to the displayed HA candle while retaining
+                # the exact raw pivot price in the label.
+                is_high = label in ("N1", "N3") and setup and setup.get("direction") == "SHORT"
+                marker_y = float(df.loc[x, "ha_high"] if is_high else df.loc[x, "ha_low"])
+                ax.scatter([x], [marker_y], s=125, color=color,
+                           edgecolors="white", linewidths=1.6, zorder=8)
+                ax.annotate(
+                    f"{label}\n{float(price):,.2f}", (x, marker_y),
+                    xytext=(0, 17 if is_high else -25), textcoords="offset points",
+                    ha="center", va="center", fontsize=11, fontweight="bold",
+                    bbox={"boxstyle":"round,pad=0.32", "fc":"white",
+                          "ec":color, "lw":1.25, "alpha":0.98}, zorder=9
+                )
+
+        level = pattern.get("trigger_level")
+        if level is not None:
+            ax.axhline(float(level), color="#0891b2", linestyle="-.",
+                       linewidth=2.0, label=f"Break level  {float(level):,.2f}")
+
+    if trade:
+        for key, label, color in [
+            ("entry", "ENTRY", "#0f766e"),
+            ("sl", "STOP LOSS", "#dc2626"),
+            ("tp", "TAKE PROFIT", "#2563eb"),
+        ]:
+            if trade.get(key) is not None:
+                ax.axhline(float(trade[key]), color=color, linestyle="--",
+                           linewidth=1.8, label=f"{label}  {float(trade[key]):,.2f}")
+
+    # Fit the view to the 150 HA candles, but include visible strategy levels.
+    y_values = [float(df["ha_low"].min()), float(df["ha_high"].max())]
+    if pattern:
+        y_values += [float(pattern[k]) for k in ("n1", "n2", "n3")
+                     if pattern.get(k) is not None]
+        if pattern.get("trigger_level") is not None:
+            y_values.append(float(pattern["trigger_level"]))
+    if trade:
+        y_values += [float(trade[k]) for k in ("entry", "sl", "tp")
+                     if trade.get(k) is not None]
+    low_y, high_y = min(y_values), max(y_values)
+    pad = max((high_y-low_y)*0.075, abs(high_y)*0.00025)
+    ax.set_ylim(low_y-pad, high_y+pad)
+    ax.set_xlim(-1, len(df))
+    style_time_axis(ax, df, tick_count=15)
+    direction = setup.get("direction", "NO M15 SETUP") if setup else "NO M15 SETUP"
+    ax.set_title(
+        f"NDS DOUBLE HOOK MTF | {name} | M1 | HEIKIN ASHI | LAST 150 | {direction}",
+        fontsize=16, fontweight="bold", pad=14
+    )
+    ax.set_ylabel("Heikin Ashi price", fontsize=11)
+    ax.set_xlabel("UTC time", fontsize=10)
+    if pattern or trade:
+        ax.legend(loc="upper left", fontsize=9, ncol=2, framealpha=0.95)
+    fig.tight_layout()
+
+    path = CHART_DIR / f"nds_{name.lower()}_m1.png"
+    fig.savefig(path, dpi=190, bbox_inches="tight")
+    plt.close(fig)
+    return path
+
+
+def make_charts(name, m1, m15, setup=None, pattern=None, trade=None):
+    """Create and return separate M15 and M1 chart files."""
+    return (
+        make_m15_chart(name, m15, setup),
+        make_m1_chart(name, m1, setup, pattern, trade),
+    )
 
 
 # ============================================================
@@ -819,8 +971,8 @@ def analyze_symbol(con, name, market):
         f"<i>Paper trading only. No live orders.</i>"
     )
 
-    chart=make_chart(name,m1,setup,pattern,chart_trade)
-    return report,chart,signal_text
+    charts=make_charts(name,m1,m15,setup,pattern,chart_trade)
+    return report,charts,signal_text
 
 
 def main():
@@ -828,10 +980,12 @@ def main():
     try:
         for name,market in MARKETS.items():
             try:
-                report,chart,signal=analyze_symbol(con,name,market)
+                report,charts,signal=analyze_symbol(con,name,market)
                 telegram_send_message(report)
-                if chart:
-                    telegram_send_photo(chart,f"NDS Double Hook MTF | {name} | M1")
+                for chart in charts:
+                    if chart:
+                        timeframe = "M15" if "_m15." in str(chart) else "M1 | Heikin Ashi | 150 candles"
+                        telegram_send_photo(chart,f"NDS Double Hook MTF | {name} | {timeframe}")
                 if signal:
                     log.info("%s",signal)
                     telegram_send_message(f"<b>{name} SIGNAL UPDATE</b>\n{signal}")
