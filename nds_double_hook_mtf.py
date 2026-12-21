@@ -123,6 +123,19 @@ def db_connect():
             last_signal_key TEXT
         )
     """)
+    # Permanent blacklist survives history-window rollover and restarts.
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS invalidated_m15_legs (
+            symbol TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            a_time TEXT NOT NULL,
+            b_time TEXT NOT NULL,
+            a_price REAL NOT NULL,
+            b_price REAL NOT NULL,
+            invalidated_at TEXT NOT NULL,
+            PRIMARY KEY (symbol, direction, a_time, b_time)
+        )
+    """)
     con.commit()
     return con
 
@@ -316,7 +329,31 @@ def m15_setup_invalidated_after_b(df, b_idx, a_price, direction):
     return bool((df.loc[start:, "low"].astype(float) <= a_price).any())
 
 
-def detect_m15_setup(m15):
+def m15_leg_is_blacklisted(con, symbol, direction, a_time, b_time):
+    if con is None or not symbol:
+        return False
+    row = con.execute(
+        """SELECT 1 FROM invalidated_m15_legs
+           WHERE symbol=? AND direction=? AND a_time=? AND b_time=? LIMIT 1""",
+        (symbol, direction, a_time, b_time)
+    ).fetchone()
+    return row is not None
+
+
+def blacklist_m15_leg(con, symbol, direction, a_time, b_time, a_price, b_price):
+    if con is None or not symbol:
+        return
+    con.execute(
+        """INSERT OR IGNORE INTO invalidated_m15_legs
+           (symbol, direction, a_time, b_time, a_price, b_price, invalidated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (symbol, direction, a_time, b_time, float(a_price), float(b_price),
+         datetime.now(timezone.utc).isoformat())
+    )
+    con.commit()
+
+
+def detect_m15_setup(m15, con=None, symbol=None):
     """
     LONG:
       A = confirmed swing low, B = later swing high, C = later swing low.
@@ -328,9 +365,8 @@ def detect_m15_setup(m15):
 
     Critical invalidation rule:
       If ANY closed candle after B reaches/passes A (including a wick),
-      that A-B structure is permanently rejected. The scan then continues
-      looking for a newer independent A-B-C structure. It never reuses the
-      invalidated A/B pair for a later entry.
+      that A-B structure is stored in SQLite and permanently rejected.
+      The blacklist survives history-window rollover and restarts.
     """
     df = add_atr(m15).reset_index(drop=True)
     highs, lows = find_pivots(df)
@@ -346,6 +382,13 @@ def detect_m15_setup(m15):
             atr = df.loc[a, "atr"]
             if leg <= 0 or pd.isna(atr) or atr <= 0 or leg / atr < MIN_IMPULSE_ATR:
                 continue
+            a_time_key = df.loc[a, "time"].isoformat()
+            b_time_key = df.loc[b, "time"].isoformat()
+            if m15_leg_is_blacklisted(con, symbol, "LONG", a_time_key, b_time_key):
+                continue
+            if m15_setup_invalidated_after_b(df, b, pa, "LONG"):
+                blacklist_m15_leg(con, symbol, "LONG", a_time_key, b_time_key, pa, pb)
+                continue
             for c in lows:
                 if c <= b:
                     continue
@@ -353,10 +396,6 @@ def detect_m15_setup(m15):
                 retr = (pb - pc) / leg
                 atr_c = df.loc[c, "atr"]
                 if not (RETRACE_MIN <= retr < RETRACE_MAX):
-                    continue
-                # Reject the complete old impulse if price touched/broke A
-                # at any point after B, even if the selected C later retreats.
-                if m15_setup_invalidated_after_b(df, b, pa, "LONG"):
                     continue
                 if pd.isna(atr_c) or atr_c <= 0 or (pb-pc)/atr_c < MIN_CORRECTION_ATR:
                     continue
@@ -382,6 +421,13 @@ def detect_m15_setup(m15):
             atr = df.loc[a, "atr"]
             if leg <= 0 or pd.isna(atr) or atr <= 0 or leg / atr < MIN_IMPULSE_ATR:
                 continue
+            a_time_key = df.loc[a, "time"].isoformat()
+            b_time_key = df.loc[b, "time"].isoformat()
+            if m15_leg_is_blacklisted(con, symbol, "SHORT", a_time_key, b_time_key):
+                continue
+            if m15_setup_invalidated_after_b(df, b, pa, "SHORT"):
+                blacklist_m15_leg(con, symbol, "SHORT", a_time_key, b_time_key, pa, pb)
+                continue
             for c in highs:
                 if c <= b:
                     continue
@@ -389,10 +435,6 @@ def detect_m15_setup(m15):
                 retr = (pc - pb) / leg
                 atr_c = df.loc[c, "atr"]
                 if not (RETRACE_MIN <= retr < RETRACE_MAX):
-                    continue
-                # Reject the complete old impulse if price touched/broke A
-                # at any point after B, even if the selected C later retreats.
-                if m15_setup_invalidated_after_b(df, b, pa, "SHORT"):
                     continue
                 if pd.isna(atr_c) or atr_c <= 0 or (pc-pb)/atr_c < MIN_BEAR_CORRECTION_ATR:
                     continue
@@ -953,7 +995,7 @@ def fmt(value):
 def analyze_symbol(con, name, market):
     m1,m15=fetch_market_data(market)
     last=float(m1.iloc[-1]["close"])
-    setup=detect_m15_setup(m15)
+    setup=detect_m15_setup(m15, con=con, symbol=name)
     open_before=get_open_trade(con,name)
     trade_status=None
     signal_text=""
