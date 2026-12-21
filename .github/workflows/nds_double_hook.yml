@@ -1,7 +1,9 @@
+
 name: NDS Double Hook MTF
 
 on:
   schedule:
+    # GitHub Actions evaluates this schedule in UTC.
     - cron: "*/5 * * * *"
   workflow_dispatch:
 
