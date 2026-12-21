@@ -487,6 +487,63 @@ def detect_m15_setup(m15, con=None, symbol=None):
     return max(candidates, key=lambda x: x["c_idx"])
 
 
+def detect_m15_candidate(m15, con=None, symbol=None):
+    """Return the newest structurally plausible A-B-C candidate for charting.
+
+    This is diagnostic only: it never authorizes an entry. Candidates may be
+    below 86.4% correction; structures at/above 100% are permanently
+    blacklisted and excluded. Trading still uses detect_m15_setup() only.
+    """
+    df = add_atr(m15).reset_index(drop=True)
+    highs, lows = find_pivots(df)
+    candidates = []
+
+    for direction, a_nodes, b_nodes, c_nodes in (
+        ("LONG", lows, highs, lows),
+        ("SHORT", highs, lows, highs),
+    ):
+        for a in a_nodes:
+            for b in b_nodes:
+                if b <= a:
+                    continue
+                pa = float(df.loc[a, "low"] if direction == "LONG" else df.loc[a, "high"])
+                pb = float(df.loc[b, "high"] if direction == "LONG" else df.loc[b, "low"])
+                if not m15_anchor_is_extreme_before_b(df, a, b, pa, direction):
+                    continue
+                leg = (pb-pa) if direction == "LONG" else (pa-pb)
+                atr_a = df.loc[a, "atr"]
+                if leg <= 0 or pd.isna(atr_a) or atr_a <= 0 or leg/atr_a < MIN_IMPULSE_ATR:
+                    continue
+                a_key = df.loc[a, "time"].isoformat()
+                b_key = df.loc[b, "time"].isoformat()
+                if m15_leg_is_blacklisted(con, symbol, direction, a_key, b_key):
+                    continue
+                if m15_setup_invalidated_after_b(df, b, pa, direction):
+                    blacklist_m15_leg(con, symbol, direction, a_key, b_key, pa, pb)
+                    continue
+                for c in c_nodes:
+                    if c <= b or len(df)-1-c > 80:
+                        continue
+                    pc = float(df.loc[c, "low"] if direction == "LONG" else df.loc[c, "high"])
+                    retr = ((pb-pc)/leg) if direction == "LONG" else ((pc-pb)/leg)
+                    # At 100% the A-B impulse is invalid, regardless of later recovery.
+                    if retr >= RETRACE_MAX:
+                        blacklist_m15_leg(con, symbol, direction, a_key, b_key, pa, pb)
+                        continue
+                    atr_c = df.loc[c, "atr"]
+                    corr_range = (pb-pc) if direction == "LONG" else (pc-pb)
+                    if pd.isna(atr_c) or atr_c <= 0 or corr_range/atr_c < MIN_CORRECTION_ATR:
+                        continue
+                    target = (pc + 0.864*corr_range) if direction == "LONG" else (pc - 0.864*corr_range)
+                    candidates.append({
+                        "direction": direction, "a_idx": a, "b_idx": b, "c_idx": c,
+                        "a": pa, "b": pb, "c": pc, "retracement": retr*100,
+                        "target": target, "a_time": df.loc[a,"time"],
+                        "b_time": df.loc[b,"time"], "c_time": df.loc[c,"time"],
+                    })
+    return max(candidates, key=lambda x: x["c_idx"]) if candidates else None
+
+
 # ============================================================
 # M1: FOUR-NODE COUNTER-TREND FLAG123 REVERSAL
 # ============================================================
@@ -777,85 +834,84 @@ def style_time_axis(ax, df, tick_count=12):
     ax.margins(x=0.015)
 
 
-def make_m15_chart(name, m15, setup=None):
-    """M15 overview with the main A-B-C structure and 86.4% target."""
+def make_m15_chart(name, m15, setup=None, candidate=None):
+    """M15 chart always uses Heikin Ashi and marks setup/candidate structure."""
     if m15.empty:
         return None
 
-    if setup:
-        a_idx = int(setup["a_idx"])
-        b_idx = int(setup["b_idx"])
-        c_idx = int(setup["c_idx"])
-        # Keep A/B/C visible together, with a little context on both sides.
-        left = max(0, min(a_idx, b_idx, c_idx) - 8)
-        right = min(len(m15), max(a_idx, b_idx, c_idx) + 16)
-        if right - left < M15_CHART_CANDLES:
-            left = max(0, right - M15_CHART_CANDLES)
-        df = m15.iloc[left:right].reset_index(drop=True).copy()
+    structure = setup if setup else candidate
+    if structure:
+        a_idx, b_idx, c_idx = (int(structure[k]) for k in ("a_idx", "b_idx", "c_idx"))
+        left = max(0, min(a_idx, b_idx, c_idx)-8)
+        right = min(len(m15), max(a_idx, b_idx, c_idx)+16)
+        if right-left < M15_CHART_CANDLES:
+            left = max(0, right-M15_CHART_CANDLES)
+        raw = m15.iloc[left:right].reset_index(drop=True).copy()
     else:
-        left = max(0, len(m15) - M15_CHART_CANDLES)
-        df = m15.iloc[left:].reset_index(drop=True).copy()
+        left = max(0, len(m15)-M15_CHART_CANDLES)
+        raw = m15.iloc[left:].reset_index(drop=True).copy()
 
-    if df.empty:
+    if raw.empty:
         return None
-
+    df = to_heikin_ashi(raw)
     fig, ax = plt.subplots(figsize=(19, 9.5), dpi=180)
     fig.patch.set_facecolor("white")
     ax.set_facecolor("#fbfcfe")
-    draw_candles(ax, df, width=0.68, wick_width=1.35)
+    draw_candles(ax, df, open_col="ha_open", high_col="ha_high",
+                 low_col="ha_low", close_col="ha_close", width=0.68, wick_width=1.35)
 
-    if setup:
-        points = [
-            ("A", setup["a_idx"], setup["a"], "#2563eb", "bottom"),
-            ("B", setup["b_idx"], setup["b"], "#0f766e", "top"),
-            ("C", setup["c_idx"], setup["c"], "#d97706", "bottom"),
-        ]
+    if structure:
+        direction = structure.get("direction", "")
+        points = [("A", structure["a_idx"], structure["a"], "#2563eb", "bottom"),
+                  ("B", structure["b_idx"], structure["b"], "#0f766e", "top"),
+                  ("C", structure["c_idx"], structure["c"], "#d97706", "bottom" if direction == "LONG" else "top")]
         for label, raw_idx, price, color, valign in points:
-            x = int(raw_idx) - left
+            x = int(raw_idx)-left
             if 0 <= x < len(df):
-                ax.scatter([x], [price], s=95, color=color, edgecolors="white",
-                           linewidths=1.5, zorder=7)
-                offset_y = 13 if valign == "top" else -20
-                ax.annotate(
-                    f"{label}\n{float(price):,.2f}", (x, float(price)),
-                    xytext=(0, offset_y), textcoords="offset points",
+                marker_y = float(df.loc[x, "ha_low"] if label in ("A", "C") and valign == "bottom" else
+                                 df.loc[x, "ha_high"] if label in ("B", "C") else price)
+                ax.scatter([x], [marker_y], s=95, color=color, edgecolors="white", linewidths=1.5, zorder=7)
+                ax.annotate(f"{label}\n{float(price):,.2f}", (x, marker_y),
+                    xytext=(0, -22 if valign == "bottom" else 14), textcoords="offset points",
                     ha="center", va="center", fontsize=10, fontweight="bold",
-                    bbox={"boxstyle":"round,pad=0.30", "fc":"white",
-                          "ec":color, "lw":1.2, "alpha":0.97}, zorder=8
-                )
+                    bbox={"boxstyle":"round,pad=0.30", "fc":"white", "ec":color, "lw":1.2, "alpha":0.97}, zorder=8)
 
-        direction = setup.get("direction", "")
-        target = float(setup["target"])
-        ax.axhline(target, color="#2563eb", linestyle="--", linewidth=2.0,
-                   label=f"86.4% target  {target:,.2f}")
-        ax.plot(
-            [int(setup["a_idx"])-left, int(setup["b_idx"])-left,
-             int(setup["c_idx"])-left],
-            [float(setup["a"]), float(setup["b"]), float(setup["c"])],
-            color="#64748b", linewidth=1.5, linestyle=":", alpha=0.9,
-            zorder=4, label="A → B → C"
-        )
-        ax.set_title(
-            f"NDS DOUBLE HOOK MTF | {name} | M15 | {direction} MAIN STRUCTURE",
-            fontsize=16, fontweight="bold", pad=14
-        )
-        ax.legend(loc="upper left", fontsize=9, framealpha=0.95)
-        y_values = [float(df["low"].min()), float(df["high"].max()),
-                    float(setup["a"]), float(setup["b"]), float(setup["c"]), target]
+        ax.plot([int(structure["a_idx"])-left, int(structure["b_idx"])-left],
+                [float(structure["a"]), float(structure["b"])],
+                color="#64748b", linewidth=2.0, linestyle="--", label="Main impulse A → B", zorder=4)
+        ax.plot([int(structure["b_idx"])-left, int(structure["c_idx"])-left],
+                [float(structure["b"]), float(structure["c"])],
+                color="#d97706", linewidth=2.0, linestyle="-.", label="Correction B → C", zorder=4)
+        target = float(structure["target"])
+        ax.axhline(target, color="#2563eb", linestyle=":", linewidth=2.2,
+                   label=f"86.4% correction level  {target:,.2f}")
+        status = "VALID SETUP" if setup else "CANDIDATE ONLY - NOT VALID FOR ENTRY"
+        ax.set_title(f"NDS DOUBLE HOOK MTF | {name} | M15 | HEIKIN ASHI | {direction} | {status}",
+                     fontsize=15, fontweight="bold", pad=14)
+        ax.text(0.99, 0.98, f"Correction: {float(structure['retracement']):.2f}%",
+                transform=ax.transAxes, ha="right", va="top", fontsize=11, fontweight="bold",
+                bbox={"boxstyle":"round,pad=0.35", "fc":"white", "ec":"#64748b", "alpha":0.95})
+        y_values = [float(df["ha_low"].min()), float(df["ha_high"].max()),
+                    float(structure["a"]), float(structure["b"]), float(structure["c"]), target]
     else:
-        ax.set_title(f"NDS DOUBLE HOOK MTF | {name} | M15 | NO VALID SETUP",
-                     fontsize=16, fontweight="bold", pad=14)
-        y_values = [float(df["low"].min()), float(df["high"].max())]
+        ax.set_title(f"NDS DOUBLE HOOK MTF | {name} | M15 | HEIKIN ASHI | NO CANDIDATE FOUND",
+                     fontsize=15, fontweight="bold", pad=14)
+        ax.text(0.5, 0.96, "No structurally valid A-B-C candidate in the scanned history",
+                transform=ax.transAxes, ha="center", va="top", fontsize=11,
+                bbox={"boxstyle":"round,pad=0.35", "fc":"white", "ec":"#64748b"})
+        y_values = [float(df["ha_low"].min()), float(df["ha_high"].max())]
 
     low_y, high_y = min(y_values), max(y_values)
     pad = max((high_y-low_y)*0.10, abs(high_y)*0.0004)
     ax.set_ylim(low_y-pad, high_y+pad)
     ax.set_xlim(-1, len(df))
     style_time_axis(ax, df, tick_count=12)
-    ax.set_ylabel("Price", fontsize=11)
+    ax.set_ylabel("Heikin Ashi price", fontsize=11)
     ax.set_xlabel("UTC time", fontsize=10)
+    handles, labels = ax.get_legend_handles_labels()
+    if handles:
+        ax.legend(loc="upper left", fontsize=9, framealpha=0.95)
     fig.tight_layout()
-
     path = CHART_DIR / f"nds_{name.lower()}_m15.png"
     fig.savefig(path, dpi=180, bbox_inches="tight")
     plt.close(fig)
@@ -980,10 +1036,10 @@ def make_m1_chart(name, m1, setup=None, pattern=None, trade=None):
     return path
 
 
-def make_charts(name, m1, m15, setup=None, pattern=None, trade=None):
+def make_charts(name, m1, m15, setup=None, pattern=None, trade=None, candidate=None):
     """Create and return separate M15 and M1 chart files."""
     return (
-        make_m15_chart(name, m15, setup),
+        make_m15_chart(name, m15, setup, candidate),
         make_m1_chart(name, m1, setup, pattern, trade),
     )
 
@@ -1028,6 +1084,7 @@ def analyze_symbol(con, name, market):
     m1,m15=fetch_market_data(market)
     last=float(m1.iloc[-1]["close"])
     setup=detect_m15_setup(m15, con=con, symbol=name)
+    candidate = None if setup else detect_m15_candidate(m15, con=con, symbol=name)
     open_before=get_open_trade(con,name)
     trade_status=None
     signal_text=""
@@ -1064,7 +1121,15 @@ def analyze_symbol(con, name, market):
             f"86.4% target: {fmt(setup['target'])}"
         )
     else:
-        m15_text="M15: <b>NO VALID DIRECTIONAL SETUP</b>"
+        if candidate:
+            m15_text=(
+                f"M15: <b>{candidate['direction']} CANDIDATE ONLY (NO ENTRY)</b>\n"
+                f"A {fmt(candidate['a'])} | B {fmt(candidate['b'])} | C {fmt(candidate['c'])}\n"
+                f"Correction: {candidate['retracement']:.2f}% (valid zone starts at 86.4%)\n"
+                f"Projected 86.4% level: {fmt(candidate['target'])}"
+            )
+        else:
+            m15_text="M15: <b>NO VALID SETUP OR CANDIDATE FOUND</b>"
 
     if pattern:
         node_label = "P" if setup and setup["direction"] == "SHORT" else "T"
@@ -1121,7 +1186,7 @@ def analyze_symbol(con, name, market):
         f"<i>Paper trading only. No live orders.</i>"
     )
 
-    charts=make_charts(name,m1,m15,setup,pattern,chart_trade)
+    charts=make_charts(name,m1,m15,setup,pattern,chart_trade,candidate)
     return report,charts,signal_text
 
 
