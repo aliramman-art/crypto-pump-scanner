@@ -296,6 +296,26 @@ def ordered_nodes(df, highs, lows):
 # M15: DIRECTION + DEEP CORRECTION SETUP
 # ============================================================
 
+def m15_setup_invalidated_after_b(df, b_idx, a_price, direction):
+    """Return True if the correction reaches/passes 100% of A-B after B.
+
+    SHORT: any later high >= A invalidates the bearish impulse/correction.
+    LONG : any later low  <= A invalidates the bullish impulse/correction.
+
+    Check every closed candle after B, not only the selected C pivot. This
+    catches wick penetrations and cases where price crosses A then retreats
+    before a later pivot is confirmed. A newer A/B/C structure can still be
+    selected because its own B occurs after the invalidation.
+    """
+    start = int(b_idx) + 1
+    if start >= len(df):
+        return False
+    a_price = float(a_price)
+    if direction == "SHORT":
+        return bool((df.loc[start:, "high"].astype(float) >= a_price).any())
+    return bool((df.loc[start:, "low"].astype(float) <= a_price).any())
+
+
 def detect_m15_setup(m15):
     """
     LONG:
@@ -306,7 +326,11 @@ def detect_m15_setup(m15):
       A = confirmed swing high, B = later swing low, C = later swing high.
       Correction (C-B)/(A-B) must be 86.4% to less than 100%.
 
-    A full break of A invalidates the old setup.
+    Critical invalidation rule:
+      If ANY closed candle after B reaches/passes A (including a wick),
+      that A-B structure is permanently rejected. The scan then continues
+      looking for a newer independent A-B-C structure. It never reuses the
+      invalidated A/B pair for a later entry.
     """
     df = add_atr(m15).reset_index(drop=True)
     highs, lows = find_pivots(df)
@@ -329,6 +353,10 @@ def detect_m15_setup(m15):
                 retr = (pb - pc) / leg
                 atr_c = df.loc[c, "atr"]
                 if not (RETRACE_MIN <= retr < RETRACE_MAX):
+                    continue
+                # Reject the complete old impulse if price touched/broke A
+                # at any point after B, even if the selected C later retreats.
+                if m15_setup_invalidated_after_b(df, b, pa, "LONG"):
                     continue
                 if pd.isna(atr_c) or atr_c <= 0 or (pb-pc)/atr_c < MIN_CORRECTION_ATR:
                     continue
@@ -361,6 +389,10 @@ def detect_m15_setup(m15):
                 retr = (pc - pb) / leg
                 atr_c = df.loc[c, "atr"]
                 if not (RETRACE_MIN <= retr < RETRACE_MAX):
+                    continue
+                # Reject the complete old impulse if price touched/broke A
+                # at any point after B, even if the selected C later retreats.
+                if m15_setup_invalidated_after_b(df, b, pa, "SHORT"):
                     continue
                 if pd.isna(atr_c) or atr_c <= 0 or (pc-pb)/atr_c < MIN_BEAR_CORRECTION_ATR:
                     continue
