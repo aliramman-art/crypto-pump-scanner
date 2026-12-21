@@ -332,6 +332,35 @@ def m15_anchor_is_extreme_before_b(df, a_idx, b_idx, a_price, direction):
     return not bool((segment["high"].astype(float) > a_price).any())
 
 
+def m15_b_is_extreme_from_a_to_b(df, a_idx, b_idx, b_price, direction):
+    """Require B to be the true raw-OHLC impulse extreme from A through B.
+
+    LONG: B must be the highest real High in (A, B].
+    SHORT: B must be the lowest real Low in (A, B].
+
+    This is distinct from m15_b_is_final_impulse_extreme(), which checks
+    whether price extends the impulse AFTER B. Both checks are required.
+    Without this interval check, a later swing node can be incorrectly chosen
+    as B even though a stronger impulse extreme occurred earlier between A
+    and that node (the bug visible in the user's GOLD SHORT chart).
+    """
+    start = int(a_idx) + 1
+    end = int(b_idx)
+    if start > end or end >= len(df):
+        return False
+    segment = df.loc[start:end]
+    if segment.empty:
+        return False
+    b_price = float(b_price)
+    if direction == "LONG":
+        extreme = float(segment["high"].astype(float).max())
+    else:
+        extreme = float(segment["low"].astype(float).min())
+    # Use a small numerical tolerance only; do not allow a materially more
+    # extreme earlier candle to be ignored.
+    return bool(np.isclose(b_price, extreme, rtol=1e-10, atol=1e-10))
+
+
 def m15_b_is_final_impulse_extreme(df, b_idx, b_price, direction):
     """Reject an old B if price extends the impulse beyond B later.
 
@@ -400,14 +429,16 @@ def blacklist_m15_leg(con, symbol, direction, a_time, b_time, a_price, b_price):
 def detect_m15_setup(m15, con=None, symbol=None):
     """
     LONG:
-      A = confirmed swing low and the lowest low through B; B = later swing high;
-      C = later swing low. B must remain the highest real high after B;
+      A = confirmed swing low; B = the highest real High in (A, B] and a
+      confirmed later HA swing high; C = the lowest real Low after B. B must
+      remain the highest real high after B;
       any later extension above B forces selection of a newer B.
       Correction (B-C)/(B-A) must be 86.4% to less than 100%.
 
     SHORT:
-      A = confirmed swing high and the highest high through B; B = later swing low;
-      C = later swing high. B must remain the lowest real low after B;
+      A = confirmed swing high; B = the lowest real Low in (A, B] and a
+      confirmed later HA swing low; C = the highest real High after B. B must
+      remain the lowest real low after B;
       any later extension below B forces selection of a newer B.
       Correction (C-B)/(A-B) must be 86.4% to less than 100%.
 
@@ -435,6 +466,11 @@ def detect_m15_setup(m15, con=None, symbol=None):
             # A must remain the lowest price from A through B. If price
             # makes a lower low before B, this is not the true impulse anchor.
             if not m15_anchor_is_extreme_before_b(df, a, b, pa, "LONG"):
+                continue
+            # B must also be the highest real High from A through B. This
+            # rejects a later HA pivot if an earlier higher impulse high was
+            # already printed between A and that pivot.
+            if not m15_b_is_extreme_from_a_to_b(df, a, b, pb, "LONG"):
                 continue
             # B must remain the highest real-market high after it. If price
             # later extends above B, this was not the true impulse endpoint.
@@ -486,6 +522,11 @@ def detect_m15_setup(m15, con=None, symbol=None):
             # A must remain the highest price from A through B. If price
             # makes a higher high before B, this is not the true impulse anchor.
             if not m15_anchor_is_extreme_before_b(df, a, b, pa, "SHORT"):
+                continue
+            # B must also be the lowest real Low from A through B. This is
+            # the missing interval check that prevents choosing a later,
+            # higher low after an earlier deeper impulse low.
+            if not m15_b_is_extreme_from_a_to_b(df, a, b, pb, "SHORT"):
                 continue
             # B must remain the lowest real-market low after it.
             if not m15_b_is_final_impulse_extreme(df, b, pb, "SHORT"):
@@ -559,6 +600,10 @@ def detect_m15_candidate(m15, con=None, symbol=None):
                 pa = float(df.loc[a, "low"] if direction == "LONG" else df.loc[a, "high"])
                 pb = float(df.loc[b, "high"] if direction == "LONG" else df.loc[b, "low"])
                 if not m15_anchor_is_extreme_before_b(df, a, b, pa, direction):
+                    continue
+                # B must be the true impulse extreme in the full A-to-B
+                # interval, not merely a later confirmed HA pivot.
+                if not m15_b_is_extreme_from_a_to_b(df, a, b, pb, direction):
                     continue
                 # Never keep an obsolete B after a later impulse extension.
                 if not m15_b_is_final_impulse_extreme(df, b, pb, direction):
