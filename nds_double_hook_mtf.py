@@ -9,7 +9,8 @@ Filename and workflow contract preserved:
   DB: nds_double_hook.sqlite3
 
 Strategy:
-  M15: identify the main directional impulse and its deep correction zone.
+  M15: identify swing-node locations from Heikin Ashi candles; calculate all
+       A/B/C levels, retracements, targets and wick invalidation from real OHLC.
   M1: detect a counter-trend 123Flag reversal using FOUR peaks or FOUR troughs.
        M15 SHORT: four rising M1 peaks, then a confirmed break below the
                   pullback low formed after peak 4.
@@ -392,8 +393,14 @@ def detect_m15_setup(m15, con=None, symbol=None):
       that A-B structure is stored in SQLite and permanently rejected.
       The blacklist survives history-window rollover and restarts.
     """
+    # Keep raw OHLC for all price levels, ATR filters and wick invalidation.
+    # Heikin Ashi is used only to identify the M15 swing-node locations.
     df = add_atr(m15).reset_index(drop=True)
-    highs, lows = find_pivots(df)
+    ha = to_heikin_ashi(df)
+    pivot_df = df.copy()
+    pivot_df["high"] = ha["ha_high"].to_numpy(dtype=float)
+    pivot_df["low"] = ha["ha_low"].to_numpy(dtype=float)
+    highs, lows = find_pivots(pivot_df)
     candidates = []
 
     # Long impulse and bearish correction
@@ -494,8 +501,14 @@ def detect_m15_candidate(m15, con=None, symbol=None):
     below 86.4% correction; structures at/above 100% are permanently
     blacklisted and excluded. Trading still uses detect_m15_setup() only.
     """
+    # Diagnostic candidates follow the same HA swing structure as real setups.
+    # Their displayed/trading prices remain actual raw OHLC values.
     df = add_atr(m15).reset_index(drop=True)
-    highs, lows = find_pivots(df)
+    ha = to_heikin_ashi(df)
+    pivot_df = df.copy()
+    pivot_df["high"] = ha["ha_high"].to_numpy(dtype=float)
+    pivot_df["low"] = ha["ha_low"].to_numpy(dtype=float)
+    highs, lows = find_pivots(pivot_df)
     candidates = []
 
     for direction, a_nodes, b_nodes, c_nodes in (
@@ -840,20 +853,23 @@ def make_m15_chart(name, m15, setup=None, candidate=None):
         return None
 
     structure = setup if setup else candidate
+    # Calculate HA recursively over the COMPLETE available M15 history first.
+    # Only then slice the visible chart window; this avoids restarting HA Open
+    # from an arbitrary chart-window candle.
+    ha_all = to_heikin_ashi(m15.reset_index(drop=True))
     if structure:
         a_idx, b_idx, c_idx = (int(structure[k]) for k in ("a_idx", "b_idx", "c_idx"))
         left = max(0, min(a_idx, b_idx, c_idx)-8)
-        right = min(len(m15), max(a_idx, b_idx, c_idx)+16)
+        right = min(len(ha_all), max(a_idx, b_idx, c_idx)+16)
         if right-left < M15_CHART_CANDLES:
             left = max(0, right-M15_CHART_CANDLES)
-        raw = m15.iloc[left:right].reset_index(drop=True).copy()
+        df = ha_all.iloc[left:right].reset_index(drop=True).copy()
     else:
-        left = max(0, len(m15)-M15_CHART_CANDLES)
-        raw = m15.iloc[left:].reset_index(drop=True).copy()
+        left = max(0, len(ha_all)-M15_CHART_CANDLES)
+        df = ha_all.iloc[left:].reset_index(drop=True).copy()
 
-    if raw.empty:
+    if df.empty:
         return None
-    df = to_heikin_ashi(raw)
     fig, ax = plt.subplots(figsize=(19, 9.5), dpi=180)
     fig.patch.set_facecolor("white")
     ax.set_facecolor("#fbfcfe")
@@ -868,8 +884,8 @@ def make_m15_chart(name, m15, setup=None, candidate=None):
         for label, raw_idx, price, color, valign in points:
             x = int(raw_idx)-left
             if 0 <= x < len(df):
-                marker_y = float(df.loc[x, "ha_low"] if label in ("A", "C") and valign == "bottom" else
-                                 df.loc[x, "ha_high"] if label in ("B", "C") else price)
+                # Marker and label use the actual market level for this HA-identified node.
+                marker_y = float(price)
                 ax.scatter([x], [marker_y], s=95, color=color, edgecolors="white", linewidths=1.5, zorder=7)
                 ax.annotate(f"{label}\n{float(price):,.2f}", (x, marker_y),
                     xytext=(0, -22 if valign == "bottom" else 14), textcoords="offset points",
@@ -884,7 +900,20 @@ def make_m15_chart(name, m15, setup=None, candidate=None):
                 color="#d97706", linewidth=2.0, linestyle="-.", label="Correction B → C", zorder=4)
         target = float(structure["target"])
         ax.axhline(target, color="#2563eb", linestyle=":", linewidth=2.2,
-                   label=f"86.4% correction level  {target:,.2f}")
+                   label=f"86.4% correction-leg target  {target:,.2f}")
+
+        # Show where the main A-B impulse has retraced 86.4%, plus the A-level
+        # that represents the 100% invalidation boundary.
+        a_price = float(structure["a"])
+        b_price = float(structure["b"])
+        if direction == "LONG":
+            threshold_864 = b_price - 0.864 * (b_price - a_price)
+        else:
+            threshold_864 = b_price + 0.864 * (a_price - b_price)
+        ax.axhline(threshold_864, color="#7c3aed", linestyle="--", linewidth=1.8,
+                   label=f"86.4% main-leg correction threshold  {threshold_864:,.2f}")
+        ax.axhline(a_price, color="#dc2626", linestyle="-", linewidth=1.35, alpha=0.85,
+                   label=f"100% invalidation (A)  {a_price:,.2f}")
         status = "VALID SETUP" if setup else "CANDIDATE ONLY - NOT VALID FOR ENTRY"
         ax.set_title(f"NDS DOUBLE HOOK MTF | {name} | M15 | HEIKIN ASHI | {direction} | {status}",
                      fontsize=15, fontweight="bold", pad=14)
@@ -892,7 +921,8 @@ def make_m15_chart(name, m15, setup=None, candidate=None):
                 transform=ax.transAxes, ha="right", va="top", fontsize=11, fontweight="bold",
                 bbox={"boxstyle":"round,pad=0.35", "fc":"white", "ec":"#64748b", "alpha":0.95})
         y_values = [float(df["ha_low"].min()), float(df["ha_high"].max()),
-                    float(structure["a"]), float(structure["b"]), float(structure["c"]), target]
+                    float(structure["a"]), float(structure["b"]), float(structure["c"]),
+                    target, threshold_864]
     else:
         ax.set_title(f"NDS DOUBLE HOOK MTF | {name} | M15 | HEIKIN ASHI | NO CANDIDATE FOUND",
                      fontsize=15, fontweight="bold", pad=14)
