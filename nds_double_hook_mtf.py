@@ -309,6 +309,28 @@ def ordered_nodes(df, highs, lows):
 # M15: DIRECTION + DEEP CORRECTION SETUP
 # ============================================================
 
+def m15_anchor_is_extreme_before_b(df, a_idx, b_idx, a_price, direction):
+    """Require A to be the true extreme of the impulse interval A..B.
+
+    LONG: no candle after A and through B may print a lower low than A.
+    SHORT: no candle after A and through B may print a higher high than A.
+
+    This prevents an older, weaker pivot from being selected as A when a
+    more extreme swing formed before the impulse reached B.
+    """
+    start = int(a_idx) + 1
+    end = int(b_idx)
+    if start > end:
+        return False
+    a_price = float(a_price)
+    segment = df.loc[start:end]
+    if segment.empty:
+        return False
+    if direction == "LONG":
+        return not bool((segment["low"].astype(float) < a_price).any())
+    return not bool((segment["high"].astype(float) > a_price).any())
+
+
 def m15_setup_invalidated_after_b(df, b_idx, a_price, direction):
     """Return True if the correction reaches/passes 100% of A-B after B.
 
@@ -356,11 +378,13 @@ def blacklist_m15_leg(con, symbol, direction, a_time, b_time, a_price, b_price):
 def detect_m15_setup(m15, con=None, symbol=None):
     """
     LONG:
-      A = confirmed swing low, B = later swing high, C = later swing low.
+      A = confirmed swing low and the lowest low through B; B = later swing high;
+      C = later swing low.
       Correction (B-C)/(B-A) must be 86.4% to less than 100%.
 
     SHORT:
-      A = confirmed swing high, B = later swing low, C = later swing high.
+      A = confirmed swing high and the highest high through B; B = later swing low;
+      C = later swing high.
       Correction (C-B)/(A-B) must be 86.4% to less than 100%.
 
     Critical invalidation rule:
@@ -378,6 +402,10 @@ def detect_m15_setup(m15, con=None, symbol=None):
             if b <= a:
                 continue
             pa, pb = float(df.loc[a, "low"]), float(df.loc[b, "high"])
+            # A must remain the lowest price from A through B. If price
+            # makes a lower low before B, this is not the true impulse anchor.
+            if not m15_anchor_is_extreme_before_b(df, a, b, pa, "LONG"):
+                continue
             leg = pb - pa
             atr = df.loc[a, "atr"]
             if leg <= 0 or pd.isna(atr) or atr <= 0 or leg / atr < MIN_IMPULSE_ATR:
@@ -417,6 +445,10 @@ def detect_m15_setup(m15, con=None, symbol=None):
             if b <= a:
                 continue
             pa, pb = float(df.loc[a, "high"]), float(df.loc[b, "low"])
+            # A must remain the highest price from A through B. If price
+            # makes a higher high before B, this is not the true impulse anchor.
+            if not m15_anchor_is_extreme_before_b(df, a, b, pa, "SHORT"):
+                continue
             leg = pa - pb
             atr = df.loc[a, "atr"]
             if leg <= 0 or pd.isna(atr) or atr <= 0 or leg / atr < MIN_IMPULSE_ATR:
