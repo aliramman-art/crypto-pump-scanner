@@ -451,27 +451,31 @@ def detect_m15_setup(m15, con=None, symbol=None):
             if m15_setup_invalidated_after_b(df, b, pa, "LONG"):
                 blacklist_m15_leg(con, symbol, "LONG", a_time_key, b_time_key, pa, pb)
                 continue
-            for c in lows:
-                if c <= b:
-                    continue
-                pc = float(df.loc[c, "low"])
-                retr = (pb - pc) / leg
-                atr_c = df.loc[c, "atr"]
-                if not (RETRACE_MIN <= retr < RETRACE_MAX):
-                    continue
-                if pd.isna(atr_c) or atr_c <= 0 or (pb-pc)/atr_c < MIN_CORRECTION_ATR:
-                    continue
-                if len(df) - 1 - c > 80:
-                    continue
-                candidates.append({
-                    "direction": "LONG", "a_idx": a, "b_idx": b, "c_idx": c,
-                    "a": pa, "b": pb, "c": pc,
-                    "retracement": retr * 100,
-                    "target": pc + 0.864 * (pb-pc),
-                    "a_time": df.loc[a, "time"], "b_time": df.loc[b, "time"],
-                    "c_time": df.loc[c, "time"],
-                    "key": f"L|{df.loc[a,'time'].isoformat()}|{df.loc[b,'time'].isoformat()}|{df.loc[c,'time'].isoformat()}"
-                })
+            # C is the deepest REAL low anywhere after B, not merely the
+            # latest confirmed HA pivot. This prevents a lower intervening
+            # wick from being ignored and understating the correction.
+            correction_window = df.loc[b + 1:]
+            if correction_window.empty:
+                continue
+            c = int(correction_window["low"].astype(float).idxmin())
+            pc = float(df.loc[c, "low"])
+            retr = (pb - pc) / leg
+            atr_c = df.loc[c, "atr"]
+            if not (RETRACE_MIN <= retr < RETRACE_MAX):
+                continue
+            if pd.isna(atr_c) or atr_c <= 0 or (pb-pc)/atr_c < MIN_CORRECTION_ATR:
+                continue
+            if len(df) - 1 - c > 80:
+                continue
+            candidates.append({
+                "direction": "LONG", "a_idx": a, "b_idx": b, "c_idx": c,
+                "a": pa, "b": pb, "c": pc,
+                "retracement": retr * 100,
+                "target": pc + 0.864 * (pb-pc),
+                "a_time": df.loc[a, "time"], "b_time": df.loc[b, "time"],
+                "c_time": df.loc[c, "time"],
+                "key": f"L|{df.loc[a,'time'].isoformat()}|{df.loc[b,'time'].isoformat()}|{df.loc[c,'time'].isoformat()}"
+            })
 
     # Short impulse and bullish correction
     for a in highs:
@@ -497,27 +501,30 @@ def detect_m15_setup(m15, con=None, symbol=None):
             if m15_setup_invalidated_after_b(df, b, pa, "SHORT"):
                 blacklist_m15_leg(con, symbol, "SHORT", a_time_key, b_time_key, pa, pb)
                 continue
-            for c in highs:
-                if c <= b:
-                    continue
-                pc = float(df.loc[c, "high"])
-                retr = (pc - pb) / leg
-                atr_c = df.loc[c, "atr"]
-                if not (RETRACE_MIN <= retr < RETRACE_MAX):
-                    continue
-                if pd.isna(atr_c) or atr_c <= 0 or (pc-pb)/atr_c < MIN_BEAR_CORRECTION_ATR:
-                    continue
-                if len(df) - 1 - c > 80:
-                    continue
-                candidates.append({
-                    "direction": "SHORT", "a_idx": a, "b_idx": b, "c_idx": c,
-                    "a": pa, "b": pb, "c": pc,
-                    "retracement": retr * 100,
-                    "target": pc - 0.864 * (pc-pb),
-                    "a_time": df.loc[a, "time"], "b_time": df.loc[b, "time"],
-                    "c_time": df.loc[c, "time"],
-                    "key": f"S|{df.loc[a,'time'].isoformat()}|{df.loc[b,'time'].isoformat()}|{df.loc[c,'time'].isoformat()}"
-                })
+            # C is the highest REAL high anywhere after B, not merely the
+            # latest confirmed HA pivot. This is the symmetric SHORT rule.
+            correction_window = df.loc[b + 1:]
+            if correction_window.empty:
+                continue
+            c = int(correction_window["high"].astype(float).idxmax())
+            pc = float(df.loc[c, "high"])
+            retr = (pc - pb) / leg
+            atr_c = df.loc[c, "atr"]
+            if not (RETRACE_MIN <= retr < RETRACE_MAX):
+                continue
+            if pd.isna(atr_c) or atr_c <= 0 or (pc-pb)/atr_c < MIN_BEAR_CORRECTION_ATR:
+                continue
+            if len(df) - 1 - c > 80:
+                continue
+            candidates.append({
+                "direction": "SHORT", "a_idx": a, "b_idx": b, "c_idx": c,
+                "a": pa, "b": pb, "c": pc,
+                "retracement": retr * 100,
+                "target": pc - 0.864 * (pc-pb),
+                "a_time": df.loc[a, "time"], "b_time": df.loc[b, "time"],
+                "c_time": df.loc[c, "time"],
+                "key": f"S|{df.loc[a,'time'].isoformat()}|{df.loc[b,'time'].isoformat()}|{df.loc[c,'time'].isoformat()}"
+            })
 
     if not candidates:
         return None
@@ -567,26 +574,38 @@ def detect_m15_candidate(m15, con=None, symbol=None):
                 if m15_setup_invalidated_after_b(df, b, pa, direction):
                     blacklist_m15_leg(con, symbol, direction, a_key, b_key, pa, pb)
                     continue
-                for c in c_nodes:
-                    if c <= b or len(df)-1-c > 80:
-                        continue
-                    pc = float(df.loc[c, "low"] if direction == "LONG" else df.loc[c, "high"])
-                    retr = ((pb-pc)/leg) if direction == "LONG" else ((pc-pb)/leg)
-                    # At 100% the A-B impulse is invalid, regardless of later recovery.
-                    if retr >= RETRACE_MAX:
-                        blacklist_m15_leg(con, symbol, direction, a_key, b_key, pa, pb)
-                        continue
-                    atr_c = df.loc[c, "atr"]
-                    corr_range = (pb-pc) if direction == "LONG" else (pc-pb)
-                    if pd.isna(atr_c) or atr_c <= 0 or corr_range/atr_c < MIN_CORRECTION_ATR:
-                        continue
-                    target = (pc + 0.864*corr_range) if direction == "LONG" else (pc - 0.864*corr_range)
-                    candidates.append({
-                        "direction": direction, "a_idx": a, "b_idx": b, "c_idx": c,
-                        "a": pa, "b": pb, "c": pc, "retracement": retr*100,
-                        "target": target, "a_time": df.loc[a,"time"],
-                        "b_time": df.loc[b,"time"], "c_time": df.loc[c,"time"],
-                    })
+                correction_window = df.loc[b + 1:]
+                if correction_window.empty:
+                    continue
+                # Always use the most extreme raw OHLC correction price after B.
+                # HA pivots identify A/B, but must not hide an intervening wick.
+                if direction == "LONG":
+                    c = int(correction_window["low"].astype(float).idxmin())
+                    pc = float(df.loc[c, "low"])
+                else:
+                    c = int(correction_window["high"].astype(float).idxmax())
+                    pc = float(df.loc[c, "high"])
+                # Diagnostic chart candidates retain the true correction
+                # extreme even when it is older than the entry freshness window.
+                # detect_m15_setup() separately enforces the 80-candle entry age.
+                retr = ((pb-pc)/leg) if direction == "LONG" else ((pc-pb)/leg)
+                # At 100% the A-B impulse is invalid, regardless of later recovery.
+                if retr >= RETRACE_MAX:
+                    blacklist_m15_leg(con, symbol, direction, a_key, b_key, pa, pb)
+                    continue
+                if retr <= 0:
+                    continue
+                atr_c = df.loc[c, "atr"]
+                corr_range = (pb-pc) if direction == "LONG" else (pc-pb)
+                if pd.isna(atr_c) or atr_c <= 0 or corr_range/atr_c < MIN_CORRECTION_ATR:
+                    continue
+                target = (pc + 0.864*corr_range) if direction == "LONG" else (pc - 0.864*corr_range)
+                candidates.append({
+                    "direction": direction, "a_idx": a, "b_idx": b, "c_idx": c,
+                    "a": pa, "b": pb, "c": pc, "retracement": retr*100,
+                    "target": target, "a_time": df.loc[a,"time"],
+                    "b_time": df.loc[b,"time"], "c_time": df.loc[c,"time"],
+                })
     return max(candidates, key=lambda x: x["c_idx"]) if candidates else None
 
 
