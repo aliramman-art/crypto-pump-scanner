@@ -764,7 +764,7 @@ def detect_flag123(m1, setup=None):
         types3 = [n[1] for n in trio]
         prices3 = [float(n[2]) for n in trio]
         if types3 == ["L", "H", "L"] and prices3[2] > prices3[0]:
-            ratio = ((prices3[2] - prices3[0]) / (prices3[1] - prices3[0])
+            ratio = ((prices3[1] - prices3[2]) / (prices3[1] - prices3[0])
                      if prices3[1] > prices3[0] else 0.0)
             all_hooks.append({
                 "direction": "LONG", "node_indices": idxs3,
@@ -772,7 +772,7 @@ def detect_flag123(m1, setup=None):
                 "hook_ratio": ratio * 100.0
             })
         elif types3 == ["H", "L", "H"] and prices3[2] < prices3[0]:
-            ratio = ((prices3[0] - prices3[2]) / (prices3[0] - prices3[1])
+            ratio = ((prices3[2] - prices3[1]) / (prices3[0] - prices3[1])
                      if prices3[0] > prices3[1] else 0.0)
             all_hooks.append({
                 "direction": "SHORT", "node_indices": idxs3,
@@ -808,8 +808,10 @@ def detect_flag123(m1, setup=None):
                 low1, peak1, low2, peak2, low3 = prices
                 if not (low2 > low1 and low3 > low2):
                     continue
-                hook1_ratio = (low2-low1)/(peak1-low1) if peak1 > low1 else 0.0
-                hook2_ratio = (low3-low2)/(peak2-low2) if peak2 > low2 else 0.0
+                # Positive hook: percentage of the rise from the starting low to the
+                # peak that is given back during the downward return leg.
+                hook1_ratio = (peak1-low2)/(peak1-low1) if peak1 > low1 else 0.0
+                hook2_ratio = (peak2-low3)/(peak2-low2) if peak2 > low2 else 0.0
                 break_level = max(peak1, peak2)
                 stop = min(low1, low2, low3)
                 second_hook_endpoint = low3
@@ -821,8 +823,10 @@ def detect_flag123(m1, setup=None):
                 high1, trough1, high2, trough2, high3 = prices
                 if not (high2 < high1 and high3 < high2):
                     continue
-                hook1_ratio = (high1-high2)/(high1-trough1) if high1 > trough1 else 0.0
-                hook2_ratio = (high2-high3)/(high2-trough2) if high2 > trough2 else 0.0
+                # Negative hook: percentage of the fall from the starting high to the
+                # trough that is recovered during the upward return leg.
+                hook1_ratio = (high2-trough1)/(high1-trough1) if high1 > trough1 else 0.0
+                hook2_ratio = (high3-trough2)/(high2-trough2) if high2 > trough2 else 0.0
                 break_level = min(trough1, trough2)
                 stop = max(high1, high2, high3)
                 second_hook_endpoint = high3
