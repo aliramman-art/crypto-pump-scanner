@@ -1281,9 +1281,8 @@ def make_m1_chart(name, m1, setup=None, pattern=None, trade=None):
                     marker=".", markersize=2.0, alpha=0.25, zorder=2.3)
 
     # Draw the selected hook pattern with stronger styling and labels.
-    # The arcs are translucent and sit behind node labels so candle bodies
-    # and wicks remain clearly visible.
-    if pattern:
+    # Monitoring-only payloads have no selected breakout level to annotate.
+    if pattern and pattern.get("status") != "MONITORING":
         from matplotlib.patches import Arc
         labels = pattern.get("node_labels", [])
         indices = pattern.get("node_indices", [])
