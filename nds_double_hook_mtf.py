@@ -588,6 +588,7 @@ def detect_m15_setup(m15, con=None, symbol=None):  # M15 main structure
         key=lambda x: (
             x["c_idx"],
             x["b_idx"],
+            x["a_idx"],
             x["leg_atr_ratio"],
             -abs(x["retracement"] - RETRACE_MIN * 100),
         ),
@@ -680,6 +681,7 @@ def detect_m15_candidate(m15, con=None, symbol=None):
         key=lambda x: (
             x["c_idx"],
             x["b_idx"],
+            x["a_idx"],
             0 if RETRACE_MIN * 100 <= x["retracement"] < RETRACE_MAX * 100 else 1,
             x.get("leg_atr_ratio", 0.0),
             -abs(x["retracement"] - RETRACE_MIN * 100),
@@ -691,151 +693,154 @@ def detect_m15_candidate(m15, con=None, symbol=None):
 # M1: TWO-HOOK COUNTER-TREND REVERSAL
 # ============================================================
 
-def detect_flag123(m1, setup):
-    """Detect two consecutive geometric semicircle hooks on closed M1 data.
+def detect_flag123(m1, setup=None):
+    """Continuously detect and chart M1 two-hook patterns, with or without M15.
 
-    LONG: L1-H1-L2-H2-L3. Each positive hook starts at a low, reaches an
-          internal peak, and ends at a higher low. Its endpoint ratio is
-          (end-start)/(peak-start), accepted from 50% through 100%.
-          BUY requires a later candle CLOSE above both hook peaks.
+    If a valid M15 setup exists, only its direction is considered and a closed
+    M1 breakout can become a trade signal. Without a valid M15 setup, both
+    directions are scanned and hooks/breakouts remain diagnostic only.
 
-    SHORT: H1-L1-H2-L2-H3. Each negative hook starts at a high, reaches an
-           internal trough, and ends at a lower high. Its endpoint ratio is
-           (start-end)/(start-trough), accepted from 50% through 100%.
-           SELL requires a later candle CLOSE below both hook troughs.
-
-    A wick beyond the second hook endpoint is allowed. A candle CLOSE beyond
-    that endpoint invalidates the pair and the scan continues for new hooks.
+    LONG hooks: L1-H1-L2-H2-L3, with L1 < L2 < L3.
+    SHORT hooks: H1-L1-H2-L2-H3, with H1 > H2 > H3.
+    Each hook endpoint must cover 50%-100% of its own start-to-apex/trough
+    distance. Wicks beyond the second endpoint are allowed; a CLOSE beyond it
+    invalidates the pair.
     """
-    if setup is None or m1 is None or m1.empty:
+    if m1 is None or m1.empty:
         return None
 
     df = m1.reset_index(drop=True).copy()
     highs, lows = find_pivots(df)
     nodes = ordered_nodes(df, highs, lows)
-    correction_time = pd.Timestamp(setup["c_time"])
-    nodes = [n for n in nodes if pd.Timestamp(df.loc[n[0], "time"]) >= correction_time]
+    if setup is not None:
+        correction_time = pd.Timestamp(setup["c_time"])
+        nodes = [n for n in nodes if pd.Timestamp(df.loc[n[0], "time"]) >= correction_time]
+    # Always monitor both hook directions. A breakout can authorize an entry
+    # only when its direction agrees with the active M15 setup.
+    directions = ["LONG", "SHORT"]
     if len(nodes) < 5:
         return None
 
-    direction = setup["direction"]
     cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=SIGNAL_LOOKBACK_MINUTES)
-    candidates, waiting = [], []
+    waiting, diagnostic_breakouts, candidates = [], [], []
 
-    for k in range(len(nodes) - 4):
-        seq = nodes[k:k+5]
-        idxs = [int(n[0]) for n in seq]
-        types = [n[1] for n in seq]
-        prices = [float(n[2]) for n in seq]
-        if any(idxs[j] >= idxs[j+1] for j in range(4)):
-            continue
+    for direction in directions:
+        for k in range(len(nodes) - 4):
+            seq = nodes[k:k+5]
+            idxs = [int(n[0]) for n in seq]
+            types = [n[1] for n in seq]
+            prices = [float(n[2]) for n in seq]
+            if any(idxs[j] >= idxs[j+1] for j in range(4)):
+                continue
 
-        if direction == "LONG":
-            if types != ["L", "H", "L", "H", "L"]:
-                continue
-            low1, peak1, low2, peak2, low3 = prices
-            if not (low2 > low1 and low3 > low2):
-                continue
-            hook1_ratio = (low2-low1)/(peak1-low1) if peak1 > low1 else 0.0
-            hook2_ratio = (low3-low2)/(peak2-low2) if peak2 > low2 else 0.0
-            trade_direction = "LONG"
-            break_level = max(peak1, peak2)
-            stop = min(low1, low2, low3)
-            hook_labels = ["HOOK 1 START", "HOOK 1 PEAK", "HOOK 1 END / HOOK 2 START",
-                           "HOOK 2 PEAK", "HOOK 2 END"]
-            second_hook_endpoint = low3
-        else:
-            if types != ["H", "L", "H", "L", "H"]:
-                continue
-            high1, trough1, high2, trough2, high3 = prices
-            if not (high2 < high1 and high3 < high2):
-                continue
-            hook1_ratio = (high1-high2)/(high1-trough1) if high1 > trough1 else 0.0
-            hook2_ratio = (high2-high3)/(high2-trough2) if high2 > trough2 else 0.0
-            trade_direction = "SHORT"
-            break_level = min(trough1, trough2)
-            stop = max(high1, high2, high3)
-            hook_labels = ["HOOK 1 START", "HOOK 1 TROUGH", "HOOK 1 END / HOOK 2 START",
-                           "HOOK 2 TROUGH", "HOOK 2 END"]
-            second_hook_endpoint = high3
-
-        if not (0.50 <= hook1_ratio <= 1.00 and 0.50 <= hook2_ratio <= 1.00):
-            continue
-
-        pattern = {
-            "direction": trade_direction,
-            "node_labels": hook_labels,
-            "node_indices": idxs,
-            "node_prices": prices,
-            "node_types": types,
-            "hook_ratios": [hook1_ratio*100, hook2_ratio*100],
-            "n1_idx": idxs[0], "n2_idx": idxs[1], "n3_idx": idxs[2],
-            "n4_idx": idxs[3], "n5_idx": idxs[4],
-            "n1": prices[0], "n2": prices[1], "n3": prices[2],
-            "n4": prices[3], "n5": prices[4],
-            "hook1_price": prices[0], "hook2_price": prices[2],
-            "trigger_idx": idxs[4],
-            "trigger_level": float(break_level),
-            "sl": float(stop), "tp": float(setup["target"]),
-            "setup_key": setup.get("key") or (
-                f"{direction}|{pd.Timestamp(setup['a_time']).isoformat()}|"
-                f"{pd.Timestamp(setup['b_time']).isoformat()}|"
-                f"{pd.Timestamp(setup['c_time']).isoformat()}"
-            ),
-            "status": "WAIT_BREAKOUT",
-        }
-
-        # Endpoint invalidation is close-only. Wick penetration is permitted.
-        invalidated = False
-        for j in range(idxs[4] + 1, len(df)):
-            close = float(df.loc[j, "close"])
-            if trade_direction == "LONG" and close < second_hook_endpoint:
-                invalidated = True
-                break
-            if trade_direction == "SHORT" and close > second_hook_endpoint:
-                invalidated = True
-                break
-            broke_out = (close > break_level if trade_direction == "LONG"
-                         else close < break_level)
-            if broke_out:
-                break
-        if invalidated:
-            continue
-
-        for j in range(idxs[4] + 1, len(df)):
-            candle_time = pd.Timestamp(df.loc[j, "time"])
-            if candle_time < cutoff:
-                continue
-            close = float(df.loc[j, "close"])
-            triggered = close > break_level if trade_direction == "LONG" else close < break_level
-            if not triggered:
-                continue
-            entry = close
-            target = float(setup["target"])
-            if trade_direction == "LONG":
-                if not (stop < entry < target):
+            if direction == "LONG":
+                if types != ["L", "H", "L", "H", "L"]:
                     continue
-                risk, reward = entry-stop, target-entry
+                low1, peak1, low2, peak2, low3 = prices
+                if not (low2 > low1 and low3 > low2):
+                    continue
+                hook1_ratio = (low2-low1)/(peak1-low1) if peak1 > low1 else 0.0
+                hook2_ratio = (low3-low2)/(peak2-low2) if peak2 > low2 else 0.0
+                break_level = max(peak1, peak2)
+                stop = min(low1, low2, low3)
+                second_hook_endpoint = low3
+                labels = ["HOOK 1 START", "HOOK 1 PEAK", "HOOK 1 END / HOOK 2 START",
+                          "HOOK 2 PEAK", "HOOK 2 END"]
             else:
-                if not (target < entry < stop):
+                if types != ["H", "L", "H", "L", "H"]:
                     continue
-                risk, reward = stop-entry, entry-target
-            rr = reward/risk if risk > 0 else 0.0
-            if rr < MIN_RR:
-                continue
-            confirmed = dict(pattern)
-            confirmed.update({
-                "entry": entry, "sl": stop, "tp": target, "rr": rr,
-                "signal_time": df.loc[j, "time"], "signal_idx": j,
-                "breakout_idx": j, "status": trade_direction,
-            })
-            candidates.append(confirmed)
-            break
+                high1, trough1, high2, trough2, high3 = prices
+                if not (high2 < high1 and high3 < high2):
+                    continue
+                hook1_ratio = (high1-high2)/(high1-trough1) if high1 > trough1 else 0.0
+                hook2_ratio = (high2-high3)/(high2-trough2) if high2 > trough2 else 0.0
+                break_level = min(trough1, trough2)
+                stop = max(high1, high2, high3)
+                second_hook_endpoint = high3
+                labels = ["HOOK 1 START", "HOOK 1 TROUGH", "HOOK 1 END / HOOK 2 START",
+                          "HOOK 2 TROUGH", "HOOK 2 END"]
 
-        waiting.append(pattern)
+            if not (0.50 <= hook1_ratio <= 1.00 and 0.50 <= hook2_ratio <= 1.00):
+                continue
+
+            target = float(setup["target"]) if setup is not None else None
+            pattern = {
+                "direction": direction, "node_labels": labels,
+                "node_indices": idxs, "node_prices": prices, "node_types": types,
+                "hook_ratios": [hook1_ratio*100, hook2_ratio*100],
+                "n1_idx": idxs[0], "n2_idx": idxs[1], "n3_idx": idxs[2],
+                "n4_idx": idxs[3], "n5_idx": idxs[4],
+                "n1": prices[0], "n2": prices[1], "n3": prices[2],
+                "n4": prices[3], "n5": prices[4],
+                "hook1_price": prices[0], "hook2_price": prices[2],
+                "trigger_idx": idxs[4], "trigger_level": float(break_level),
+                "sl": float(stop), "tp": target, "status": "WAIT_BREAKOUT",
+            }
+            if setup is not None:
+                pattern["setup_key"] = setup.get("key") or (
+                    f"{direction}|{pd.Timestamp(setup['a_time']).isoformat()}|"
+                    f"{pd.Timestamp(setup['b_time']).isoformat()}|"
+                    f"{pd.Timestamp(setup['c_time']).isoformat()}"
+                )
+
+            # The second hook endpoint is node 5. Only closes after that node
+            # invalidate it; wick penetration alone is deliberately ignored.
+            invalidated = False
+            breakout_row = None
+            for j in range(idxs[4] + 1, len(df)):
+                close = float(df.loc[j, "close"])
+                if direction == "LONG" and close < second_hook_endpoint:
+                    invalidated = True
+                    break
+                if direction == "SHORT" and close > second_hook_endpoint:
+                    invalidated = True
+                    break
+                broke = close > break_level if direction == "LONG" else close < break_level
+                if broke:
+                    breakout_row = j
+                    break
+            if invalidated:
+                continue
+
+            if breakout_row is not None:
+                breakout_time = pd.Timestamp(df.loc[breakout_row, "time"])
+                entry = float(df.loc[breakout_row, "close"])
+                if setup is None or direction != setup["direction"]:
+                    diagnostic = dict(pattern)
+                    diagnostic.update({"status": "BREAKOUT_ONLY", "entry": entry,
+                                       "breakout_idx": breakout_row,
+                                       "signal_time": df.loc[breakout_row, "time"]})
+                    diagnostic_breakouts.append(diagnostic)
+                elif breakout_time >= cutoff:
+                    if direction == "LONG":
+                        valid_levels = stop < entry < target
+                        risk, reward = entry-stop, target-entry
+                    else:
+                        valid_levels = target < entry < stop
+                        risk, reward = stop-entry, entry-target
+                    if valid_levels:
+                        rr = reward/risk if risk > 0 else 0.0
+                        if rr >= MIN_RR:
+                            confirmed = dict(pattern)
+                            confirmed.update({"entry": entry, "sl": stop, "tp": target,
+                                "rr": rr, "signal_time": df.loc[breakout_row, "time"],
+                                "signal_idx": breakout_row, "breakout_idx": breakout_row,
+                                "status": direction})
+                            candidates.append(confirmed)
+
+            waiting.append(pattern)
 
     if candidates:
         return max(candidates, key=lambda x: x["signal_idx"])
+    # With an active M15 setup, keep showing the matching-direction hook
+    # structure rather than letting an opposite-direction diagnostic event
+    # hide it on the chart.
+    if setup is not None and waiting:
+        matching = [x for x in waiting if x["direction"] == setup["direction"]]
+        if matching:
+            return max(matching, key=lambda x: x["n5_idx"])
+    if diagnostic_breakouts:
+        return max(diagnostic_breakouts, key=lambda x: x["breakout_idx"])
     return max(waiting, key=lambda x: x["n5_idx"]) if waiting else None
 
 
@@ -1215,7 +1220,7 @@ def make_m1_chart(name, m1, setup=None, pattern=None, trade=None):
     ax.set_ylim(low_y-pad, high_y+pad)
     ax.set_xlim(-1, len(df))
     style_time_axis(ax, df, tick_count=16)
-    direction = setup.get("direction", "NO M15 SETUP") if setup else "NO M15 SETUP"
+    direction = setup.get("direction", "NO M15 SETUP") if setup else "M1 HOOK MONITORING / NO M15 ENTRY"
     ax.set_title(
         f"NDS DOUBLE HOOK MTF | {name} | M1 | HEIKIN ASHI | LAST 150 | {direction}",
         fontsize=17, fontweight="bold", pad=15
@@ -1292,7 +1297,7 @@ def analyze_symbol(con, name, market):
             signal_text=f"TRADE CLOSED {trade_status['result']} @ {fmt(trade_status['exit'])}"
 
     chart_setup = setup if setup is not None else candidate
-    pattern = detect_flag123(m1, chart_setup) if chart_setup else None
+    pattern = detect_flag123(m1, setup)
 
     # A diagnostic M15 candidate may display M1 hooks, but it must never
     # authorize a paper entry. Only an active valid M15 setup can trade.
@@ -1337,13 +1342,24 @@ def analyze_symbol(con, name, market):
             for label, price in zip(pattern.get("node_labels", []),
                                     pattern.get("node_prices", []))
         )
-        if pattern["status"] == "WAIT_BREAKOUT":
+        if pattern["status"] == "BREAKOUT_ONLY":
             m1_text=(
-                f"M1: <b>TWO-HOOK SETUP WAITING</b> ({pattern['direction']})\n"
+                f"M1: <b>{pattern['direction']} BREAKOUT OBSERVED (DIAGNOSTIC ONLY)</b>\n"
+                f"{nodes_text}\n"
+                f"Hook ratios: {pattern['hook_ratios'][0]:.1f}% / {pattern['hook_ratios'][1]:.1f}%\n"
+                f"Break level: {fmt(pattern['trigger_level'])} | Close: {fmt(pattern['entry'])}\n"
+                f"No matching M15 setup, therefore no trade signal."
+            )
+        elif pattern["status"] == "WAIT_BREAKOUT":
+            monitor_only = (setup is None or pattern["direction"] != setup["direction"])
+            status_label = "TWO-HOOK MONITORING ONLY" if monitor_only else "TWO-HOOK SETUP WAITING"
+            m1_text=(
+                f"M1: <b>{status_label}</b> ({pattern['direction']})\n"
                 f"{nodes_text}\n"
                 f"Hook ratios: {pattern['hook_ratios'][0]:.1f}% / {pattern['hook_ratios'][1]:.1f}%\n"
                 f"Break level: {fmt(pattern['trigger_level'])}\n"
                 f"Waiting for an M1 candle to close beyond the hook boundary."
+                + (" No matching M15 setup, so no entry signal." if monitor_only else "")
             )
         else:
             m1_text=(
@@ -1355,14 +1371,11 @@ def analyze_symbol(con, name, market):
                 f"M15 target: {fmt(pattern['tp'])}"
             )
     else:
-        if setup:
-            m1_text=(
-                "M1: Waiting for two geometric semicircle hooks. "
-                "Each endpoint must be 50%-100% of its start-to-apex range; "
-                "entry requires a closed-candle breakout."
-            )
-        else:
-            m1_text="M1: Waiting for a valid M15 A-B-C setup first."
+        m1_text=(
+            "M1: Scanning both directions continuously for geometric two-hook "
+            "semicircles (50%-100% endpoint ratio). Hooks and closed-candle "
+            "breakouts are charted; no entry without a valid M15 setup."
+        )
 
     if current:
         _,_,_,entry,sl,tp,qty=current
