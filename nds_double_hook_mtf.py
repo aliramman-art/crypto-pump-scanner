@@ -752,6 +752,34 @@ def detect_flag123(m1, setup=None):
     # only a hook pair formed after M15 C may authorize a trade (checked below).
     visible_start = max(0, len(df) - M1_CHART_CANDLES)
     nodes = [n for n in nodes if int(n[0]) >= visible_start]
+
+    # Build a display-only inventory of every directional M1 hook.
+    # This runs regardless of M15 setup and does not affect trade validation.
+    all_hooks = []
+    for k in range(max(0, len(nodes) - 2)):
+        trio = nodes[k:k+3]
+        if len(trio) != 3:
+            continue
+        idxs3 = [int(n[0]) for n in trio]
+        types3 = [n[1] for n in trio]
+        prices3 = [float(n[2]) for n in trio]
+        if types3 == ["L", "H", "L"] and prices3[2] > prices3[0]:
+            ratio = ((prices3[2] - prices3[0]) / (prices3[1] - prices3[0])
+                     if prices3[1] > prices3[0] else 0.0)
+            all_hooks.append({
+                "direction": "LONG", "node_indices": idxs3,
+                "node_prices": prices3, "node_types": types3,
+                "hook_ratio": ratio * 100.0
+            })
+        elif types3 == ["H", "L", "H"] and prices3[2] < prices3[0]:
+            ratio = ((prices3[0] - prices3[2]) / (prices3[0] - prices3[1])
+                     if prices3[0] > prices3[1] else 0.0)
+            all_hooks.append({
+                "direction": "SHORT", "node_indices": idxs3,
+                "node_prices": prices3, "node_types": types3,
+                "hook_ratio": ratio * 100.0
+            })
+
     correction_time = pd.Timestamp(setup["c_time"]) if setup is not None else None
     # Always monitor both hook directions. A breakout can authorize an entry
     # only when its direction agrees with the active M15 setup.
@@ -888,6 +916,7 @@ def detect_flag123(m1, setup=None):
         if selected is not None:
             selected = dict(selected)
             selected["all_patterns"] = all_patterns
+            selected["all_hooks"] = all_hooks
         return selected
 
     if candidates:
@@ -901,7 +930,14 @@ def detect_flag123(m1, setup=None):
             return with_all_patterns(max(matching, key=lambda x: x["n5_idx"]))
     if diagnostic_breakouts:
         return with_all_patterns(max(diagnostic_breakouts, key=lambda x: x["breakout_idx"]))
-    return with_all_patterns(max(waiting, key=lambda x: x["n5_idx"])) if waiting else None
+    if waiting:
+        return with_all_patterns(max(waiting, key=lambda x: x["n5_idx"]))
+    # Keep a chart payload even when no complete two-hook setup exists.
+    # The chart can still display every independently detected M1 hook.
+    return {
+        "status": "MONITORING", "direction": "BOTH",
+        "all_patterns": all_patterns, "all_hooks": all_hooks
+    }
 
 
 # ============================================================
@@ -1159,10 +1195,54 @@ def make_m1_chart(name, m1, setup=None, pattern=None, trade=None):
         close_col="ha_close", width=0.90, wick_width=2.0
     )
 
-    # Draw ALL detected positive and negative M1 hook patterns first.
-    # The selected pattern is drawn again below with stronger styling.
+    # Draw every independently detected positive and negative M1 hook.
+    # This section also runs when no complete two-hook setup is selected.
     if pattern:
         from matplotlib.patches import Arc
+        for hook in pattern.get("all_hooks", []):
+            idxs3 = hook.get("node_indices", [])
+            prices3 = hook.get("node_prices", [])
+            if len(idxs3) != 3 or len(prices3) != 3:
+                continue
+            xs3 = [int(i) - offset for i in idxs3]
+            if not all(0 <= x < len(df) for x in xs3) or xs3[2] <= xs3[0]:
+                continue
+            is_long_hook = hook.get("direction") == "LONG"
+            hook_color = "#00a651" if is_long_hook else "#e11d48"
+            x1, x2 = xs3[0], xs3[2]
+            segment = df.iloc[x1:x2 + 1]
+            candle_span = max(float(df["ha_high"].max()-df["ha_low"].min()), 1e-8)
+            local_span = max(float(segment["ha_high"].max()-segment["ha_low"].min()),
+                             candle_span * 0.045, 1e-8)
+            arc_height = local_span * 1.15
+            endpoint_y = float(prices3[1])
+            if is_long_hook:
+                center_y = endpoint_y - arc_height * 0.48
+                theta1, theta2 = 0, 180
+                node_label = "POSITIVE HOOK"
+            else:
+                center_y = endpoint_y + arc_height * 0.48
+                theta1, theta2 = 180, 360
+                node_label = "NEGATIVE HOOK"
+            ax.add_patch(Arc(
+                ((x1+x2)/2.0, center_y), width=max(x2-x1, 1.0),
+                height=arc_height, angle=0, theta1=theta1, theta2=theta2,
+                color=hook_color, linewidth=3.0, alpha=0.88, zorder=5
+            ))
+            ax.plot(xs3, prices3, color=hook_color, linewidth=1.8,
+                    linestyle="--", marker="o", markersize=5.5,
+                    markeredgecolor="white", markeredgewidth=0.8, zorder=6)
+            ax.annotate(
+                f"{node_label} | {hook.get('hook_ratio', 0.0):.0f}%",
+                (xs3[1], float(prices3[1])),
+                xytext=(0, 20 if is_long_hook else -24),
+                textcoords="offset points", ha="center", va="center",
+                fontsize=8.5, fontweight="bold", color=hook_color,
+                bbox={"boxstyle":"round,pad=0.25", "fc":"white",
+                      "ec":hook_color, "lw":1.2, "alpha":0.96}, zorder=9
+            )
+
+        # Draw ALL complete two-hook patterns as a lighter overlay too.
         for item in pattern.get("all_patterns", [pattern]):
             idxs = item.get("node_indices", [])
             prices_all = item.get("node_prices", [])
@@ -1449,7 +1529,17 @@ def analyze_symbol(con, name, market):
         else:
             m15_text="M15: <b>NO VALID SETUP OR CANDIDATE FOUND</b>"
 
-    if pattern:
+    if pattern and pattern.get("status") == "MONITORING":
+        hook_counts = pattern.get("all_hooks", [])
+        positive_count = sum(1 for h in hook_counts if h.get("direction") == "LONG")
+        negative_count = sum(1 for h in hook_counts if h.get("direction") == "SHORT")
+        m1_text = (
+            f"M1: <b>HOOK MONITORING (BOTH DIRECTIONS)</b>\\n"
+            f"Positive hooks: {positive_count} | Negative hooks: {negative_count}\\n"
+            f"All confirmed M1 hook arcs are plotted independently of M15.\\n"
+            f"No complete breakout setup; no entry signal."
+        )
+    elif pattern:
         nodes_text = " | ".join(
             f"{label}: {fmt(price)}"
             for label, price in zip(pattern.get("node_labels", []),
