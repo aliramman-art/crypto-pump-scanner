@@ -1519,6 +1519,14 @@ def analyze_symbol(con, name, market):
         f"<i>Paper trading only. No live orders.</i>"
     )
 
+    # Preserve the exact report text and chart images for inspection in Actions artifacts.
+    report_dir = Path("reports")
+    report_dir.mkdir(parents=True, exist_ok=True)
+    clean_report = (report.replace("<b>", "").replace("</b>", "")
+                    .replace("<i>", "").replace("</i>", ""))
+    (report_dir / f"nds_{name.lower()}_report.txt").write_text(clean_report, encoding="utf-8")
+    log.info("TELEGRAM REPORT | %s\\n%s", name, clean_report)
+
     charts=make_charts(name,m1,m15,setup,pattern,chart_trade,candidate)
     return report,charts,signal_text
 
