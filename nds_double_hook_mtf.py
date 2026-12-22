@@ -574,7 +574,7 @@ def detect_flag123(m5, setup=None):
                                        "signal_time": df.loc[breakout_row, "time"]})
                     diagnostic_breakouts.append(diagnostic)
                 elif (breakout_time >= cutoff and
-                      pattern.get("formed_after_h1_c", False)):
+                      pattern.get("formed_after_h1_hook", False)):
                     if direction == "LONG":
                         valid_levels = stop < entry < target
                         risk, reward = entry-stop, target-entry
