@@ -1,26 +1,27 @@
+
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
 """
-NDS DOUBLE HOOK MTF - MULTI-STRUCTURE M15 + FOUR-NODE FLAG123
+NDS DOUBLE HOOK MTF - H4 STRUCTURE + M15 FOUR-NODE FLAG123
 
-M15:
+H4:
   Heikin Ashi identifies swing nodes.
   Real OHLC calculates all prices and retracements.
   Scan historical local impulse legs.
   Priority:
-      1. Correction between 86.4% and 100%.
-      2. Larger main impulse leg.
-      3. Correction closer to 86.4% when leg sizes are equal.
+      1. Larger main impulse leg.
+      2. Correction closer to 86.4% when leg sizes are equal.
+      3. Newer structure when previous criteria are equal.
   Permanently blacklist an impulse if its correction reaches 100%.
 
-M1:
+M15:
   SHORT: H1 < H2 < H3 and H4 < H3.
   LONG : L1 > L2 > L3 and L4 > L3.
   Symmetry uses first three nodes.
   Entry = close of candle confirming node 4.
   SL = node 4.
-  TP = M15 86.4% target.
+  TP = H4 86.4% target.
 
 Paper trading only. No live orders.
 """
@@ -77,11 +78,15 @@ ATR_PERIOD = 14
 PIVOT_LEFT = 3
 PIVOT_RIGHT = 3
 
-M15_HISTORY = 700
-M1_HISTORY = 700
+# Main structure: H4
+H4_HISTORY = 700
 
-M1_CHART_CANDLES = 150
-M15_CHART_CANDLES = 100
+# Entry pattern: M15
+ENTRY_M15_HISTORY = 700
+
+# Charts
+M15_CHART_CANDLES = 150
+H4_CHART_CANDLES = 100
 
 MIN_IMPULSE_ATR = 2.0
 MIN_CORRECTION_ATR = 0.8
@@ -92,13 +97,14 @@ RETRACE_MAX = 1.0
 
 SYMMETRY_MIN_RATIO = 0.40
 
-SIGNAL_LOOKBACK_MINUTES = 10
+# M15 entry confirmation lookback
+SIGNAL_LOOKBACK_MINUTES = 45
 
 PAPER_QUANTITY = 1.0
 MIN_RR = float(os.getenv("MIN_RR", "0"))
 
 REQUEST_TIMEOUT = 25
-USER_AGENT = "NDS-Double-Hook-MTF/2.2"
+USER_AGENT = "NDS-Double-Hook-MTF/2.3"
 
 
 logging.basicConfig(
@@ -142,6 +148,8 @@ def db_connect():
         )
     """)
 
+    # نام جدول حفظ شده تا داده‌های قبلی از بین نروند.
+    # از این نسخه به بعد این جدول ساختارهای H4 را ثبت می‌کند.
     con.execute("""
         CREATE TABLE IF NOT EXISTS invalidated_m15_legs (
             symbol TEXT NOT NULL,
@@ -274,8 +282,9 @@ def fetch_spot_ohlc(pair, interval):
         )
 
     history = (
-        M1_HISTORY if int(interval) == 1
-        else M15_HISTORY
+        ENTRY_M15_HISTORY
+        if int(interval) == 15
+        else H4_HISTORY
     )
 
     return clean_closed_candles(
@@ -287,11 +296,15 @@ def fetch_spot_ohlc(pair, interval):
 def fetch_futures_ohlc(symbol, resolution):
     now = int(datetime.now(timezone.utc).timestamp())
 
-    minutes = 1 if resolution == "1m" else 15
+    minutes = (
+        15 if resolution == "15m"
+        else 240
+    )
 
     history = (
-        M1_HISTORY if minutes == 1
-        else M15_HISTORY
+        ENTRY_M15_HISTORY
+        if minutes == 15
+        else H4_HISTORY
     )
 
     start = now - history * minutes * 60
@@ -366,33 +379,38 @@ def fetch_futures_ohlc(symbol, resolution):
 
 def fetch_market_data(market):
     if market["kind"] == "spot":
-        m1 = fetch_spot_ohlc(
-            market["symbol"],
-            1
-        )
 
-        m15 = fetch_spot_ohlc(
+        # Entry timeframe: M15
+        entry_m15 = fetch_spot_ohlc(
             market["symbol"],
             15
         )
 
-    else:
-        m1 = fetch_futures_ohlc(
+        # Main structure timeframe: H4
+        main_h4 = fetch_spot_ohlc(
             market["symbol"],
-            "1m"
+            240
         )
 
-        m15 = fetch_futures_ohlc(
+    else:
+
+        entry_m15 = fetch_futures_ohlc(
             market["symbol"],
             "15m"
         )
 
-    if len(m1) < 80 or len(m15) < 40:
-        raise RuntimeError(
-            f"Insufficient candles: M1={len(m1)}, M15={len(m15)}"
+        main_h4 = fetch_futures_ohlc(
+            market["symbol"],
+            "4h"
         )
 
-    return m1, m15
+    if len(entry_m15) < 80 or len(main_h4) < 40:
+        raise RuntimeError(
+            f"Insufficient candles: "
+            f"M15={len(entry_m15)}, H4={len(main_h4)}"
+        )
+
+    return entry_m15, main_h4
 
 
 # ============================================================
@@ -540,7 +558,7 @@ def ordered_nodes(df, highs, lows):
 
 
 # ============================================================
-# M15 STRUCTURE VALIDATION
+# H4 STRUCTURE VALIDATION
 # ============================================================
 
 def m15_b_is_extreme_from_a_to_b(
@@ -701,28 +719,10 @@ def blacklist_m15_leg(
 
 
 # ============================================================
-# M15 STRUCTURE PRIORITY
+# H4 STRUCTURE PRIORITY
 # ============================================================
 
 def m15_structure_priority(structure, valid_setup=True):
-    """
-    اولویت ساختار:
-
-    ستاپ معتبر:
-      1. اندازه بزرگ‌تر لگ اصلی
-      2. اصلاح نزدیک‌تر به 86.4 درصد
-      3. ساختار جدیدتر
-
-    کاندیدا:
-      1. اندازه بزرگ‌تر لگ اصلی
-      2. اصلاح نزدیک‌تر به محدوده 86.4 درصد
-      3. ساختار جدیدتر
-
-    نکته:
-      leg_size بر اساس اختلاف واقعی قیمت A و B است.
-      رتبه‌بندی برای هر نماد به‌صورت مستقل انجام می‌شود.
-    """
-
     leg_size = float(structure["leg_size"])
     retracement = float(structure["retracement"])
 
@@ -740,24 +740,10 @@ def m15_structure_priority(structure, valid_setup=True):
 
 
 # ============================================================
-# M15 MULTI-STRUCTURE SCANNER
+# H4 MULTI-STRUCTURE SCANNER
 # ============================================================
 
 def scan_m15_structures(m15, con=None, symbol=None):
-    """
-    بررسی ساختارهای متعدد در تاریخچه M15.
-
-    قواعد:
-    - ساختارهای محلی تاریخی بررسی می‌شوند.
-    - B باید اکستریم مسیر A تا B باشد.
-    - شکستن B در جهت لگ، ساختار را نامعتبر می‌کند.
-    - اصلاح 100 درصد یا بیشتر برای همیشه ثبت می‌شود.
-    - اصلاح 86.4 تا کمتر از 100 درصد ستاپ معتبر است.
-    - از بین ستاپ‌های معتبر، لگ بزرگ‌تر اولویت دارد.
-    - در صورت برابر بودن اندازه لگ، اصلاح نزدیک‌تر به 86.4
-      اولویت می‌گیرد.
-    """
-
     df = add_atr(m15).reset_index(drop=True)
 
     ha = to_heikin_ashi(df)
@@ -882,8 +868,7 @@ def scan_m15_structures(m15, con=None, symbol=None):
 
             target = pc - 0.864 * correction_range
 
-        # اصلاح 100 درصد یا بیشتر:
-        # ثبت دائمی و حذف همیشگی این لگ.
+        # 100% یا بیشتر: ابطال دائمی لگ
         if retr >= RETRACE_MAX:
 
             blacklist_m15_leg(
@@ -966,12 +951,6 @@ def scan_m15_structures(m15, con=None, symbol=None):
         elif 0 < retr < RETRACE_MIN:
             candidates.append(structure)
 
-    # --------------------------------------------------------
-    # اولویت ستاپ‌های معتبر:
-    # لگ بزرگ‌تر اولویت اول است.
-    # نزدیکی اصلاح به 86.4 فقط معیار دوم است.
-    # --------------------------------------------------------
-
     if setups:
 
         best_setup = max(
@@ -983,11 +962,6 @@ def scan_m15_structures(m15, con=None, symbol=None):
         )
 
         return best_setup, None
-
-    # --------------------------------------------------------
-    # اگر ستاپ معتبر نداریم:
-    # از بین کاندیداها لگ بزرگ‌تر انتخاب می‌شود.
-    # --------------------------------------------------------
 
     if candidates:
 
@@ -1025,7 +999,7 @@ def detect_m15_candidate(m15, con=None, symbol=None):
 
 
 # ============================================================
-# M1 FOUR-NODE 123FLAG
+# M15 FOUR-NODE 123FLAG
 # ============================================================
 
 def symmetry_ok(
@@ -1595,7 +1569,7 @@ def style_time_axis(ax, df, tick_count=12):
 
 
 # ============================================================
-# M15 CHART
+# H4 CHART
 # ============================================================
 
 def make_m15_chart(
@@ -1632,10 +1606,10 @@ def make_m15_chart(
             max(a_idx, b_idx, c_idx) + 16
         )
 
-        if right - left < M15_CHART_CANDLES:
+        if right - left < H4_CHART_CANDLES:
             left = max(
                 0,
-                right - M15_CHART_CANDLES
+                right - H4_CHART_CANDLES
             )
 
         df = ha_all.iloc[
@@ -1646,7 +1620,7 @@ def make_m15_chart(
 
         left = max(
             0,
-            len(ha_all) - M15_CHART_CANDLES
+            len(ha_all) - H4_CHART_CANDLES
         )
 
         df = ha_all.iloc[
@@ -1836,7 +1810,7 @@ def make_m15_chart(
         ax.set_title(
             (
                 f"NDS DOUBLE HOOK MTF | {name} | "
-                f"M15 | HEIKIN ASHI | {direction} | {status}"
+                f"H4 | HEIKIN ASHI | {direction} | {status}"
             ),
             fontsize=15,
             fontweight="bold",
@@ -1879,7 +1853,7 @@ def make_m15_chart(
         ax.set_title(
             (
                 f"NDS DOUBLE HOOK MTF | {name} | "
-                "M15 | HEIKIN ASHI | NO CANDIDATE FOUND"
+                "H4 | HEIKIN ASHI | NO CANDIDATE FOUND"
             ),
             fontsize=15,
             fontweight="bold",
@@ -1951,7 +1925,7 @@ def make_m15_chart(
 
     fig.tight_layout()
 
-    path = CHART_DIR / f"nds_{name.lower()}_m15.png"
+    path = CHART_DIR / f"nds_{name.lower()}_h4.png"
 
     fig.savefig(
         path,
@@ -1965,7 +1939,7 @@ def make_m15_chart(
 
 
 # ============================================================
-# M1 CHART
+# M15 ENTRY CHART
 # ============================================================
 
 def make_m1_chart(
@@ -1984,11 +1958,11 @@ def make_m1_chart(
 
     offset = max(
         0,
-        len(ha_all) - M1_CHART_CANDLES
+        len(ha_all) - M15_CHART_CANDLES
     )
 
     df = ha_all.tail(
-        M1_CHART_CANDLES
+        M15_CHART_CANDLES
     ).reset_index(drop=True).copy()
 
     if df.empty:
@@ -2232,7 +2206,7 @@ def make_m1_chart(
                     color="#2563eb",
                     linestyle=":",
                     linewidth=1.8,
-                    label=f"M15 TARGET {target:,.2f}"
+                    label=f"H4 TARGET {target:,.2f}"
                 )
 
             else:
@@ -2243,7 +2217,7 @@ def make_m1_chart(
                     color="#2563eb",
                     linestyle=":",
                     linewidth=1.8,
-                    label=f"M15 TARGET (off-scale) {target:,.2f}"
+                    label=f"H4 TARGET (off-scale) {target:,.2f}"
                 )
 
     low_y = min(visible_prices)
@@ -2274,15 +2248,15 @@ def make_m1_chart(
     )
 
     direction = (
-        setup.get("direction", "NO M15 SETUP")
+        setup.get("direction", "NO H4 SETUP")
         if setup
-        else "NO M15 SETUP"
+        else "NO H4 SETUP"
     )
 
     ax.set_title(
         (
             f"NDS DOUBLE HOOK MTF | {name} | "
-            f"M1 | HEIKIN ASHI | LAST 150 | {direction}"
+            f"M15 | HEIKIN ASHI | LAST 150 | {direction}"
         ),
         fontsize=17,
         fontweight="bold",
@@ -2314,7 +2288,7 @@ def make_m1_chart(
 
     fig.tight_layout()
 
-    path = CHART_DIR / f"nds_{name.lower()}_m1.png"
+    path = CHART_DIR / f"nds_{name.lower()}_m15.png"
 
     fig.savefig(
         path,
@@ -2426,6 +2400,8 @@ def fmt(value):
 
 def analyze_symbol(con, name, market):
 
+    # m1 variable now contains M15 entry candles.
+    # m15 variable now contains H4 structure candles.
     m1, m15 = fetch_market_data(market)
 
     last = float(
@@ -2501,7 +2477,7 @@ def analyze_symbol(con, name, market):
                 f"{'🟢 LONG' if pattern['direction']=='LONG' else '🔴 SHORT'} PAPER SIGNAL\n"
                 f"Entry: {fmt(pattern['entry'])}\n"
                 f"SL (Node 4): {fmt(pattern['sl'])}\n"
-                f"TP (M15 86.4%): {fmt(pattern['tp'])}\n"
+                f"TP (H4 86.4%): {fmt(pattern['tp'])}\n"
                 f"RR: {pattern['rr']:.2f}\n"
                 f"Price symmetry: {pattern['price_symmetry']:.2f}\n"
                 f"Time symmetry: {pattern['time_symmetry']:.2f}\n"
@@ -2519,13 +2495,13 @@ def analyze_symbol(con, name, market):
     )
 
     # --------------------------------------------------------
-    # M15 MESSAGE
+    # H4 MESSAGE
     # --------------------------------------------------------
 
     if setup:
 
         m15_text = (
-            f"M15: <b>{setup['direction']} SETUP</b>\n"
+            f"H4: <b>{setup['direction']} SETUP</b>\n"
             f"A {fmt(setup['a'])} | "
             f"B {fmt(setup['b'])} | "
             f"C {fmt(setup['c'])}\n"
@@ -2537,7 +2513,7 @@ def analyze_symbol(con, name, market):
     elif candidate:
 
         m15_text = (
-            f"M15: <b>{candidate['direction']} CANDIDATE ONLY (NO ENTRY)</b>\n"
+            f"H4: <b>{candidate['direction']} CANDIDATE ONLY (NO ENTRY)</b>\n"
             f"A {fmt(candidate['a'])} | "
             f"B {fmt(candidate['b'])} | "
             f"C {fmt(candidate['c'])}\n"
@@ -2550,11 +2526,11 @@ def analyze_symbol(con, name, market):
     else:
 
         m15_text = (
-            "M15: <b>NO VALID SETUP OR CANDIDATE FOUND</b>"
+            "H4: <b>NO VALID SETUP OR CANDIDATE FOUND</b>"
         )
 
     # --------------------------------------------------------
-    # M1 MESSAGE
+    # M15 ENTRY MESSAGE
     # --------------------------------------------------------
 
     if pattern:
@@ -2575,11 +2551,11 @@ def analyze_symbol(con, name, market):
         )
 
         m1_text = (
-            f"M1: <b>{pattern['direction']} 123FLAG CONFIRMED</b>\n"
+            f"M15: <b>{pattern['direction']} 123FLAG CONFIRMED</b>\n"
             f"{node_text}\n"
             f"Entry: {fmt(pattern['entry'])} "
             f"| Node 4 SL: {fmt(pattern['sl'])}\n"
-            f"M15 TP: {fmt(pattern['tp'])} "
+            f"H4 TP: {fmt(pattern['tp'])} "
             f"| RR: {pattern['rr']:.2f}\n"
             f"{symmetry_text}\n"
             f"Confirmation candle: {pattern['signal_time']}"
@@ -2588,7 +2564,7 @@ def analyze_symbol(con, name, market):
     else:
 
         m1_text = (
-            "M1: Waiting for four consecutive "
+            "M15: Waiting for four consecutive "
             "counter-trend peaks/troughs. "
             "Entry requires confirmation of node 4 "
             "and valid price/time symmetry."
@@ -2719,9 +2695,9 @@ def main():
                     if chart:
 
                         timeframe = (
-                            "M15"
-                            if "_m15." in str(chart)
-                            else "M1 | Heikin Ashi | 150 candles"
+                            "H4 | Main Structure"
+                            if "_h4." in str(chart)
+                            else "M15 | Heikin Ashi | 150 candles"
                         )
 
                         telegram_send_photo(
