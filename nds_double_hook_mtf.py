@@ -724,45 +724,101 @@ def detect_m15_candidate(m15, con=None, symbol=None):
     ) if candidates else None
 
 
-def detect_m15_lawful_hook(m15, structure):
-    """Detect the M15 return-flag node sequence relative to N1."""
-    if not structure:
+def detect_m15_lawful_hook(m15, structure=None):
+    """Always return the newest M15 positive/negative return-hook candidate.
+
+    LONG: N1 is a low/flag waist; node 1 is a later low above N1;
+          N2 and N3 are later lows below N1.
+    SHORT: exact inverse using highs.
+    Partial formations are returned as DEVELOPING rather than disappearing.
+    Detection is independent of whether the M15 A-B-C trade setup is valid.
+    """
+    if m15 is None or m15.empty:
         return None
+
     df = m15.reset_index(drop=True).copy()
     ha = to_heikin_ashi(df)
     pivot_df = df.copy()
     pivot_df["high"] = ha["ha_high"].to_numpy(dtype=float)
     pivot_df["low"] = ha["ha_low"].to_numpy(dtype=float)
     highs, lows = find_pivots(pivot_df)
-    direction = structure["direction"]
-    n1_idx, n1 = int(structure["c_idx"]), float(structure["c"])
-    nodes = lows if direction == "LONG" else highs
-    col = "low" if direction == "LONG" else "high"
-    later = [(int(i), float(df.loc[i, col])) for i in nodes if int(i) > n1_idx]
-    sequences = []
-    for p1, (i1, v1) in enumerate(later):
-        if not (v1 > n1 if direction == "LONG" else v1 < n1):
-            continue
-        for p2 in range(p1 + 1, len(later)):
-            i2, v2 = later[p2]
-            if not (v2 < n1 if direction == "LONG" else v2 > n1):
-                continue
-            for p3 in range(p2 + 1, len(later)):
-                i3, v3 = later[p3]
-                if (v3 < n1 if direction == "LONG" else v3 > n1):
-                    sequences.append((i1, v1, i2, v2, i3, v3))
-    if not sequences:
-        return {"direction": direction, "n1_idx": n1_idx, "n1": n1,
-                "status": "WAITING", "ratio": None}
-    i1, v1, i2, v2, i3, v3 = max(sequences, key=lambda x: x[4])
-    impulse = abs(float(structure["b"]) - float(structure["a"]))
-    ratio = abs(v1 - v3) / impulse * 100.0 if impulse else 0.0
-    return {
-        "direction": direction, "n1_idx": n1_idx, "n1": n1,
-        "node1_idx": i1, "node1": v1, "n2_idx": i2, "n2": v2,
-        "n3_idx": i3, "n3": v3, "ratio": ratio,
-        "status": "VALID" if 86.4 <= ratio < 100.0 else "OUT_OF_RANGE",
-    }
+
+    candidates = []
+    for direction, pivots, col in (
+        ("LONG", lows, "low"),
+        ("SHORT", highs, "high"),
+    ):
+        anchors = [(int(i), float(df.loc[i, col]), "PIVOT") for i in pivots]
+        if structure and structure.get("direction") == direction:
+            ci = int(structure["c_idx"])
+            cp = float(structure["c"])
+            anchors.append((ci, cp, "ABC_C"))
+
+        # Evaluate every possible waist. The latest formed node in the
+        # sequence determines recency, not the age/size of the old impulse.
+        for anchor_idx, n1, anchor_source in anchors:
+            later = [(int(i), float(df.loc[i, col])) for i in pivots
+                     if int(i) > anchor_idx]
+            first = None
+            second = None
+            third = None
+
+            for item in later:
+                i, value = item
+                qualifies = value > n1 if direction == "LONG" else value < n1
+                if qualifies:
+                    first = item
+                    break
+
+            if first is not None:
+                for item in later:
+                    if item[0] <= first[0]:
+                        continue
+                    qualifies = item[1] < n1 if direction == "LONG" else item[1] > n1
+                    if qualifies:
+                        second = item
+                        break
+
+            if second is not None:
+                for item in later:
+                    if item[0] <= second[0]:
+                        continue
+                    qualifies = item[1] < n1 if direction == "LONG" else item[1] > n1
+                    if qualifies:
+                        third = item
+                        break
+
+            last_idx = (third or second or first or (anchor_idx, n1))[0]
+            first_price = first[1] if first else None
+            second_price = second[1] if second else None
+            third_price = third[1] if third else None
+            ratio = None
+            if first is not None and third is not None:
+                denominator = abs(first[1] - n1)
+                numerator = abs(first[1] - third[1])
+                ratio = numerator / denominator * 100.0 if denominator else 0.0
+
+            complete = third is not None
+            in_range = complete and ratio is not None and 86.4 <= ratio < 100.0
+            status = "VALID" if in_range else ("OUT_OF_RANGE" if complete else "DEVELOPING")
+            candidates.append({
+                "direction": direction, "n1_idx": anchor_idx, "n1": n1,
+                "node1_idx": first[0] if first else None, "node1": first_price,
+                "n2_idx": second[0] if second else None, "n2": second_price,
+                "n3_idx": third[0] if third else None, "n3": third_price,
+                "ratio": ratio, "status": status, "last_idx": last_idx,
+                "anchor_source": anchor_source,
+            })
+
+    if not candidates:
+        return None
+
+    # Prefer the most recently progressed positive or negative hook.
+    # A completed hook wins only when its last node is equally recent.
+    return max(candidates, key=lambda x: (
+        x["last_idx"], 1 if x["status"] == "VALID" else 0,
+        x["n1_idx"]
+    ))
 
 
 # ============================================================
@@ -1189,36 +1245,6 @@ def make_m15_chart(name, m15, setup=None, candidate=None, lawful_hook=None):
                    label=f"86.4% main-leg correction threshold  {threshold_864:,.2f}")
         ax.axhline(a_price, color="#dc2626", linestyle="-", linewidth=1.35, alpha=0.85,
                    label=f"100% invalidation (A)  {a_price:,.2f}")
-        if lawful_hook:
-            hook_points = [
-                ("N1", lawful_hook.get("n1_idx"), lawful_hook.get("n1")),
-                ("1", lawful_hook.get("node1_idx"), lawful_hook.get("node1")),
-                ("N2", lawful_hook.get("n2_idx"), lawful_hook.get("n2")),
-                ("N3", lawful_hook.get("n3_idx"), lawful_hook.get("n3")),
-            ]
-            for label, raw_idx, price in hook_points:
-                if raw_idx is None or price is None:
-                    continue
-                x = int(raw_idx) - left
-                if 0 <= x < len(df):
-                    color = "#16a34a" if label in ("N1", "1") else "#dc2626"
-                    ax.scatter([x], [float(price)], s=125, marker="D",
-                               color=color, edgecolors="white", linewidths=1.4, zorder=10)
-                    ax.annotate(f"{label}\\n{float(price):,.2f}", (x, float(price)),
-                                xytext=(0, 18 if label in ("N1", "N2") else -25),
-                                textcoords="offset points", ha="center", fontsize=11,
-                                fontweight="bold",
-                                bbox={"boxstyle":"round,pad=0.25", "fc":"white",
-                                      "ec":color, "lw":1.2}, zorder=11)
-            ratio_text = (f"{lawful_hook['ratio']:.2f}%" if lawful_hook.get("ratio") is not None
-                          else "waiting for nodes")
-            ax.text(0.01, 0.97, f"M15 LAWFUL HOOK | {lawful_hook['status']} | "
-                    f"Return flag / impulse: {ratio_text}",
-                    transform=ax.transAxes, ha="left", va="top", fontsize=12,
-                    fontweight="bold",
-                    bbox={"boxstyle":"round,pad=0.35", "fc":"white",
-                          "ec":"#16a34a" if lawful_hook["status"] == "VALID" else "#d97706",
-                          "alpha":0.96}, zorder=12)
         status = "VALID SETUP" if setup else "CANDIDATE ONLY - NOT VALID FOR ENTRY"
         ax.set_title(f"NDS DOUBLE HOOK MTF | {name} | M15 | HEIKIN ASHI | {direction} | {status}",
                      fontsize=19, fontweight="bold", pad=18)
@@ -1231,10 +1257,50 @@ def make_m15_chart(name, m15, setup=None, candidate=None, lawful_hook=None):
     else:
         ax.set_title(f"NDS DOUBLE HOOK MTF | {name} | M15 | HEIKIN ASHI | NO CANDIDATE FOUND",
                      fontsize=19, fontweight="bold", pad=18)
-        ax.text(0.5, 0.96, "No structurally valid A-B-C candidate in the scanned history",
+        ax.text(0.5, 0.96, "No valid A-B-C trade setup; M15 hooks are still monitored",
                 transform=ax.transAxes, ha="center", va="top", fontsize=11,
                 bbox={"boxstyle":"round,pad=0.35", "fc":"white", "ec":"#64748b"})
         y_values = [float(df["ha_low"].min()), float(df["ha_high"].max())]
+
+    # Always plot the newest M15 hook, even when there is no A-B-C candidate.
+    if lawful_hook:
+        hook_points = [
+            ("N1", lawful_hook.get("n1_idx"), lawful_hook.get("n1")),
+            ("1", lawful_hook.get("node1_idx"), lawful_hook.get("node1")),
+            ("N2", lawful_hook.get("n2_idx"), lawful_hook.get("n2")),
+            ("N3", lawful_hook.get("n3_idx"), lawful_hook.get("n3")),
+        ]
+        hook_color = "#16a34a" if lawful_hook["direction"] == "LONG" else "#dc2626"
+        hook_x, hook_y = [], []
+        for label, raw_idx, price in hook_points:
+            if raw_idx is None or price is None:
+                continue
+            x = int(raw_idx) - left
+            if 0 <= x < len(df):
+                hook_x.append(x)
+                hook_y.append(float(price))
+                ax.scatter([x], [float(price)], s=145, marker="D",
+                           color=hook_color, edgecolors="white", linewidths=1.5, zorder=10)
+                ax.annotate(f"{label}\\n{float(price):,.2f}", (x, float(price)),
+                            xytext=(0, 20 if label in ("N1", "N2") else -25),
+                            textcoords="offset points", ha="center", fontsize=11,
+                            fontweight="bold",
+                            bbox={"boxstyle":"round,pad=0.25", "fc":"white",
+                                  "ec":hook_color, "lw":1.2}, zorder=11)
+        if len(hook_x) > 1:
+            ax.plot(hook_x, hook_y, color=hook_color, linewidth=2.2,
+                    linestyle="--", marker="o", zorder=9,
+                    label=f"Newest {lawful_hook['direction']} M15 hook")
+        ratio_text = (f"{lawful_hook['ratio']:.2f}%"
+                      if lawful_hook.get("ratio") is not None else "forming")
+        ax.text(0.01, 0.97,
+                f"NEWEST M15 {lawful_hook['direction']} HOOK | {lawful_hook['status']} | "
+                f"Return: {ratio_text}",
+                transform=ax.transAxes, ha="left", va="top", fontsize=12,
+                fontweight="bold",
+                bbox={"boxstyle":"round,pad=0.35", "fc":"white",
+                      "ec":hook_color, "alpha":0.96}, zorder=12)
+        y_values.extend(hook_y)
 
     low_y, high_y = min(y_values), max(y_values)
     pad = max((high_y-low_y)*0.10, abs(high_y)*0.0004)
@@ -1620,6 +1686,20 @@ def analyze_symbol(con, name, market):
                 )
         else:
             m15_text="M15: <b>NO VALID SETUP OR CANDIDATE FOUND</b>"
+
+    if lawful_hook:
+        ratio_text = (f"{lawful_hook['ratio']:.2f}%"
+                      if lawful_hook.get("ratio") is not None else "forming")
+        m15_text += (
+            f"\\n\\n<b>Newest M15 {lawful_hook['direction']} hook: "
+            f"{lawful_hook['status']}</b>\\n"
+            f"N1: {fmt(lawful_hook['n1'])}"
+        )
+        for label, key in (("1", "node1"), ("N2", "n2"), ("N3", "n3")):
+            value = lawful_hook.get(key)
+            if value is not None:
+                m15_text += f" | {label}: {fmt(value)}"
+        m15_text += f"\\nReturn ratio: {ratio_text}"
 
     if pattern and pattern.get("status") == "MONITORING":
         hook_counts = pattern.get("all_hooks", [])
