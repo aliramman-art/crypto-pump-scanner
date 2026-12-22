@@ -1233,7 +1233,21 @@ def analyze_symbol(con, name, market):
         if trade_status and trade_status["closed"]:
             signal_text=f"TRADE CLOSED {trade_status['result']} @ {fmt(trade_status['exit'])}"
 
-    pattern=detect_flag123(m1,setup) if setup else None
+    # Trading pattern is evaluated ONLY against a qualified M15 setup.
+    # For charting, also evaluate the diagnostic M15 candidate so the M1
+    # hook arcs remain visible while waiting for the 86.4% correction zone.
+    pattern = detect_flag123(m1, setup) if setup else None
+    chart_reference = setup if setup is not None else candidate
+    chart_pattern = detect_flag123(m1, chart_reference) if chart_reference else None
+    if setup is None and chart_pattern is not None:
+        # A diagnostic candidate may illustrate hooks, but must never display
+        # or imply a tradable breakout before the M15 setup qualifies.
+        chart_pattern = dict(chart_pattern)
+        chart_pattern["status"] = "WAIT_BREAKOUT"
+        chart_pattern.pop("breakout_idx", None)
+        chart_pattern.pop("signal_idx", None)
+        chart_pattern.pop("signal_time", None)
+        chart_pattern.pop("entry", None)
 
     if pattern and pattern.get("status") in ("LONG","SHORT") and not get_open_trade(con,name):
         key=f"{setup['key']}|{pattern['signal_time'].isoformat()}|{pattern['direction']}"
@@ -1297,6 +1311,12 @@ def analyze_symbol(con, name, market):
                 "M1: Waiting for two higher lows + hook-high breakout (BUY), "
                 "or two lower highs + hook-low breakdown (SELL)."
             )
+        elif candidate:
+            m1_text=(
+                "M1: Diagnostic only. Showing two-hook structure against the "
+                "older/current M15 candidate; no entry is allowed until the "
+                "M15 correction reaches 86.4%."
+            )
         else:
             m1_text="M1: Waiting for a valid M15 A-B-C setup first."
 
@@ -1329,7 +1349,7 @@ def analyze_symbol(con, name, market):
         f"<i>Paper trading only. No live orders.</i>"
     )
 
-    charts=make_charts(name,m1,m15,setup,pattern,chart_trade,candidate)
+    charts=make_charts(name,m1,m15,setup,chart_pattern,chart_trade,candidate)
     return report,charts,signal_text
 
 
