@@ -1670,13 +1670,6 @@ def analyze_symbol(con, name, market):
                 f"Correction: {candidate['retracement']:.2f}% (valid zone starts at 86.4%)\n"
                 f"Projected 86.4% level: {fmt(candidate['target'])}"
             )
-            if lawful_hook:
-                hook_ratio = (f"{lawful_hook['ratio']:.2f}%"
-                              if lawful_hook.get("ratio") is not None else "waiting for nodes")
-                m15_text += (
-                    f"\nLawful M15 hook: {lawful_hook['status']}"
-                    f" | Return flag / impulse: {hook_ratio}"
-                )
         else:
             m15_text="M15: <b>NO VALID SETUP OR CANDIDATE FOUND</b>"
 
