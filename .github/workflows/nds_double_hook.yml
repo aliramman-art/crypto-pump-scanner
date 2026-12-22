@@ -44,6 +44,17 @@ jobs:
         with:
           path: nds_double_hook.sqlite3
           key: nds-double-hook-db-${{ github.ref_name }}-${{ github.run_id }}
+
+      - name: Upload reports and charts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nds-reports-and-charts
+          path: |
+            reports/
+            charts/
+          if-no-files-found: warn
+          retention-days: 7
           restore-keys: |
             nds-double-hook-db-${{ github.ref_name }}-
 
