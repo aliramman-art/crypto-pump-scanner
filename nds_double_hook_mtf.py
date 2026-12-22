@@ -219,7 +219,7 @@ def fetch_spot_ohlc(pair, interval):
     )
     for col in ["open", "high", "low", "close", "volume"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
-    history = M5_HISTORY if int(interval) == 1 else H1_HISTORY
+    history = M5_HISTORY if int(interval) == 5 else H1_HISTORY
     return clean_closed_candles(df, int(interval)).tail(history).reset_index(drop=True)
 
 
