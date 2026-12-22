@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-NDS DOUBLE HOOK MTF - FOUR-NODE FLAG123 REVERSAL VERSION
+NDS DOUBLE HOOK MTF - M15 MAIN STRUCTURE + M1 TWO-HOOK ENTRY
 
 Filename and workflow contract preserved:
   nds_double_hook_mtf.py
@@ -9,17 +9,13 @@ Filename and workflow contract preserved:
   DB: nds_double_hook.sqlite3
 
 Strategy:
-  H4: identify the main swing structure from Heikin Ashi candles over roughly
-      one month; calculate A/B/C levels, retracements, targets and invalidation
-      from real OHLC.
-  M15: detect a counter-trend 123Flag reversal using FOUR peaks or troughs.
-       H4 SHORT: four rising M15 peaks, then a confirmed break below the
-                 pullback low formed after peak 4.
-       H4 LONG : four falling M15 troughs, then a confirmed break above the
-                 rebound high formed after trough 4.
-  Symmetry: compare the three time gaps and the three price differences
-            between the four same-type nodes. Minimum ratio is deliberately
-            flexible (0.40), not a strict equality test.
+  M15: identify the main swing structure from Heikin Ashi candles; calculate
+       A/B/C levels, retracements, targets and invalidation from real OHLC.
+  M1: detect a two-hook reversal after the M15 correction.
+      M15 LONG: two successively higher M1 lows, then a closed candle above
+                the highs of both hooks confirms BUY.
+      M15 SHORT: two successively lower M1 highs, then a closed candle below
+                 the lows of both hooks confirms SELL.
   Execution: paper trading only. No private exchange keys and no live orders.
 """
 
@@ -65,28 +61,26 @@ ATR_PERIOD = 14
 PIVOT_LEFT = 3
 PIVOT_RIGHT = 3
 
-# Legacy names retained: M15_HISTORY now stores H4 candles; M1_HISTORY stores M15.
-M15_HISTORY = 190       # H4: about 31 days, including ATR/pivot warm-up
-M1_HISTORY = 700        # M15: latest candles for 123Flag and trade management
-M1_CHART_CANDLES = 150  # M15 entry chart
-M15_CHART_CANDLES = 190 # H4 structure chart: approximately one month
+# Main structure and entry use the original M15 / M1 timeframes.
+M15_HISTORY = 700       # M15 structure history
+M1_HISTORY = 700        # M1 entry / trade-management history
+M1_CHART_CANDLES = 150  # Last 150 M1 candles
+M15_CHART_CANDLES = 700 # Full available M15 structure history
 
-# H4 impulse and correction filters
+# M15 impulse and correction filters
 MIN_IMPULSE_ATR = 2.0
 MIN_CORRECTION_ATR = 0.8
 MIN_BEAR_CORRECTION_ATR = MIN_CORRECTION_ATR
 RETRACE_MIN = 0.864
 RETRACE_MAX = 1.0
 
-# Flexible symmetry for the three intervals / three price differences
-# between four consecutive same-type nodes. 0.40 is intentionally permissive.
-SYMMETRY_MIN_RATIO = 0.40
-
-SIGNAL_LOOKBACK_MINUTES = 45
+# M1 hook detection uses two confirmed swing lows/highs.
+# Pivots use PIVOT_LEFT/PIVOT_RIGHT closed candles for confirmation.
+SIGNAL_LOOKBACK_MINUTES = 15
 PAPER_QUANTITY = 1.0
 MIN_RR = float(os.getenv("MIN_RR", "0"))
 REQUEST_TIMEOUT = 25
-USER_AGENT = "NDS-Double-Hook-MTF/2.1-H4-M15"
+USER_AGENT = "NDS-Double-Hook-MTF/2.2-M15-M1"
 
 
 logging.basicConfig(
@@ -212,14 +206,14 @@ def fetch_spot_ohlc(pair, interval):
     )
     for col in ["open", "high", "low", "close", "volume"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
-    history = M1_HISTORY if int(interval) == 15 else M15_HISTORY
+    history = M1_HISTORY if int(interval) == 1 else M15_HISTORY
     return clean_closed_candles(df, int(interval)).tail(history).reset_index(drop=True)
 
 
 def fetch_futures_ohlc(symbol, resolution):
     now = int(datetime.now(timezone.utc).timestamp())
-    minutes = 15 if resolution == "15m" else 240
-    history = M1_HISTORY if minutes == 15 else M15_HISTORY
+    minutes = 1 if resolution == "1m" else 15
+    history = M1_HISTORY if minutes == 1 else M15_HISTORY
     start = now - history * minutes * 60
     url = f"https://futures.kraken.com/api/charts/v1/trade/{symbol}/{resolution}"
     data = http_get(url, {"from": start, "to": now})
@@ -247,14 +241,14 @@ def fetch_futures_ohlc(symbol, resolution):
 
 def fetch_market_data(market):
     if market["kind"] == "spot":
-        m1 = fetch_spot_ohlc(market["symbol"], 15)   # M15 entry candles
-        m15 = fetch_spot_ohlc(market["symbol"], 240) # H4 main-structure candles
+        m1 = fetch_spot_ohlc(market["symbol"], 1)   # M1 entry candles
+        m15 = fetch_spot_ohlc(market["symbol"], 15) # M15 main-structure candles
     else:
-        m1 = fetch_futures_ohlc(market["symbol"], "15m")
-        m15 = fetch_futures_ohlc(market["symbol"], "4h")
-    if len(m1) < 80 or len(m15) < 40:
+        m1 = fetch_futures_ohlc(market["symbol"], "1m")
+        m15 = fetch_futures_ohlc(market["symbol"], "15m")
+    if len(m1) < 80 or len(m15) < 80:
         raise RuntimeError(
-            f"Insufficient candles: M15={len(m1)}, H4={len(m15)}"
+            f"Insufficient candles: M1={len(m1)}, M15={len(m15)}"
         )
     return m1, m15
 
@@ -310,7 +304,7 @@ def ordered_nodes(df, highs, lows):
 
 
 # ============================================================
-# H4: MAIN DIRECTION + DEEP CORRECTION SETUP
+# M15: MAIN DIRECTION + DEEP CORRECTION SETUP
 # ============================================================
 
 def m15_anchor_is_extreme_before_b(df, a_idx, b_idx, a_price, direction):
@@ -429,7 +423,7 @@ def blacklist_m15_leg(con, symbol, direction, a_time, b_time, a_price, b_price):
     con.commit()
 
 
-def detect_m15_setup(m15, con=None, symbol=None):  # m15 contains H4 candles
+def detect_m15_setup(m15, con=None, symbol=None):  # M15 main structure
     """
     LONG:
       A = confirmed swing low; B = the highest real High in (A, B] and a
@@ -451,7 +445,7 @@ def detect_m15_setup(m15, con=None, symbol=None):  # m15 contains H4 candles
       The blacklist survives history-window rollover and restarts.
     """
     # Keep raw OHLC for all price levels, ATR filters and wick invalidation.
-    # Heikin Ashi is used only to identify the H4 swing-node locations.
+    # Heikin Ashi is used only to identify the M15 swing-node locations.
     df = add_atr(m15).reset_index(drop=True)
     ha = to_heikin_ashi(df)
     pivot_df = df.copy()
@@ -679,34 +673,25 @@ def detect_m15_candidate(m15, con=None, symbol=None):
 
 
 # ============================================================
-# M15: FOUR-NODE COUNTER-TREND FLAG123 REVERSAL
+# M1: TWO-HOOK COUNTER-TREND REVERSAL
 # ============================================================
 
-def symmetry_ok(values, minimum_ratio=SYMMETRY_MIN_RATIO):
-    """Flexible symmetry: smallest of three measurements / largest."""
-    vals = [abs(float(v)) for v in values]
-    if len(vals) < 2 or any(v <= 0 for v in vals):
-        return False, 0.0
-    ratio = min(vals) / max(vals)
-    return ratio >= minimum_ratio, ratio
-
-
 def detect_flag123(m1, setup):
-    """Detect the four-node counter-trend 123Flag reversal.
+    """Detect the requested two-hook reversal on closed M1 candles.
 
-    H4 SHORT: M15 counter-trend is rising. Require four successively higher
-      confirmed peaks (H-L-H-L-H-L-H-L). The final L is the reversal trigger:
-      a CLOSED M15 candle must close below that L to confirm SHORT.
+    M15 LONG (the M1 correction is falling):
+      L1 -> H1 -> L2 -> H2, with L2 > L1.
+      BUY only when a later CLOSED M1 candle closes above max(H1, H2).
 
-    H4 LONG: M15 counter-trend is falling. Require four successively lower
-      confirmed troughs (L-H-L-H-L-H-L-H). The final H is the trigger:
-      a CLOSED M15 candle must close above that H to confirm LONG.
+    M15 SHORT (the M1 correction is rising):
+      H1 -> L1 -> H2 -> L2, with H2 < H1.
+      SELL only when a later CLOSED M1 candle closes below min(L1, L2).
 
-    Symmetry is measured between the three time gaps and the three absolute
-    price differences of the four peaks/troughs. No exact equality required.
-    Raw OHLC is used for detection and trading; Heikin Ashi is display-only.
+    The stop is beyond the two hook lows/highs. The M15 86.4% target is
+    retained unchanged. Pivots are confirmed, and breakout is close-based,
+    never wick-only.
     """
-    if setup is None or m1.empty:
+    if setup is None or m1 is None or m1.empty:
         return None
 
     df = m1.reset_index(drop=True).copy()
@@ -714,7 +699,7 @@ def detect_flag123(m1, setup):
     nodes = ordered_nodes(df, highs, lows)
     correction_time = pd.Timestamp(setup["c_time"])
     nodes = [n for n in nodes if pd.Timestamp(df.loc[n[0], "time"]) >= correction_time]
-    if len(nodes) < 8:
+    if len(nodes) < 4:
         return None
 
     direction = setup["direction"]
@@ -722,89 +707,76 @@ def detect_flag123(m1, setup):
     candidates = []
     waiting = []
 
-    for k in range(len(nodes) - 7):
-        seq = nodes[k:k+8]
-        idxs = [n[0] for n in seq]
+    for k in range(len(nodes) - 3):
+        seq = nodes[k:k+4]
+        idxs = [int(n[0]) for n in seq]
         types = [n[1] for n in seq]
         prices = [float(n[2]) for n in seq]
-        if any(idxs[j] >= idxs[j+1] for j in range(7)):
+        if any(idxs[j] >= idxs[j+1] for j in range(3)):
             continue
 
-        if direction == "SHORT":
-            # Four progressively higher peaks, with intervening troughs.
-            if types != ["H", "L", "H", "L", "H", "L", "H", "L"]:
+        if direction == "LONG":
+            # Two higher lows, each followed by its hook high.
+            if types != ["L", "H", "L", "H"]:
                 continue
-            peak_prices = prices[0::2]
-            peak_idxs = idxs[0::2]
-            if not all(peak_prices[j+1] > peak_prices[j] for j in range(3)):
+            low1, high1, low2, high2 = prices
+            if not low2 > low1:
                 continue
-            price_diffs = [peak_prices[j+1] - peak_prices[j] for j in range(3)]
-            time_gaps = [peak_idxs[j+1] - peak_idxs[j] for j in range(3)]
-            trigger_level = prices[7]  # pullback low after fourth peak
-            stop = max(peak_prices)
-            node_labels = ["P1", "P2", "P3", "P4"]
+            break_level = max(high1, high2)
+            stop = min(low1, low2)
+            hook_labels = ["HOOK 1 LOW", "HOOK 1 HIGH", "HOOK 2 LOW", "HOOK 2 HIGH"]
+            trade_direction = "LONG"
         else:
-            # Four progressively lower troughs, with intervening rebounds.
-            if types != ["L", "H", "L", "H", "L", "H", "L", "H"]:
+            # Two lower highs, each followed by its hook low.
+            if types != ["H", "L", "H", "L"]:
                 continue
-            trough_prices = prices[0::2]
-            trough_idxs = idxs[0::2]
-            if not all(trough_prices[j+1] < trough_prices[j] for j in range(3)):
+            high1, low1, high2, low2 = prices
+            if not high2 < high1:
                 continue
-            price_diffs = [trough_prices[j] - trough_prices[j+1] for j in range(3)]
-            time_gaps = [trough_idxs[j+1] - trough_idxs[j] for j in range(3)]
-            trigger_level = prices[7]  # rebound high after fourth trough
-            stop = min(trough_prices)
-            node_labels = ["T1", "T2", "T3", "T4"]
+            break_level = min(low1, low2)
+            stop = max(high1, high2)
+            hook_labels = ["HOOK 1 HIGH", "HOOK 1 LOW", "HOOK 2 HIGH", "HOOK 2 LOW"]
+            trade_direction = "SHORT"
 
-        price_ok, price_sym = symmetry_ok(price_diffs)
-        time_ok, time_sym = symmetry_ok(time_gaps)
-        if not (price_ok and time_ok):
-            continue
-
-        fourth_node_idx = idxs[6]
-        trigger_node_idx = idxs[7]
         pattern = {
-            "direction": direction,
-            "node_labels": node_labels,
-            "node_indices": idxs[0::2],
-            "node_prices": peak_prices if direction == "SHORT" else trough_prices,
-            "n1_idx": idxs[0], "n2_idx": idxs[2],
-            "n3_idx": idxs[4], "n4_idx": idxs[6],
-            "n1": prices[0], "n2": prices[2],
-            "n3": prices[4], "n4": prices[6],
-            "trigger_idx": trigger_node_idx,
-            "trigger_level": trigger_level,
-            "sl": stop,
+            "direction": trade_direction,
+            "node_labels": hook_labels,
+            "node_indices": idxs,
+            "node_prices": prices,
+            "node_types": types,
+            "n1_idx": idxs[0], "n2_idx": idxs[1],
+            "n3_idx": idxs[2], "n4_idx": idxs[3],
+            "n1": prices[0], "n2": prices[1],
+            "n3": prices[2], "n4": prices[3],
+            "hook1_price": prices[0], "hook2_price": prices[2],
+            "trigger_idx": idxs[3],
+            "trigger_level": float(break_level),
+            "sl": float(stop),
             "tp": float(setup["target"]),
-            "price_symmetry": price_sym,
-            "time_symmetry": time_sym,
-            "symmetry": min(price_sym, time_sym),
             "setup_key": setup["key"],
             "status": "WAIT_BREAKOUT",
         }
 
-        # A reversal is confirmed only by a CLOSED raw-price candle beyond
-        # the post-fourth-node trigger level. Never trigger on a wick alone.
-        for j in range(trigger_node_idx + 1, len(df)):
+        # Only a candle AFTER the second hook's opposite node may trigger.
+        for j in range(idxs[3] + 1, len(df)):
             candle_time = pd.Timestamp(df.loc[j, "time"])
             if candle_time < cutoff:
                 continue
             close = float(df.loc[j, "close"])
-            triggered = close < trigger_level if direction == "SHORT" else close > trigger_level
+            triggered = close > break_level if trade_direction == "LONG" else close < break_level
             if not triggered:
                 continue
 
             entry = close
             target = float(setup["target"])
-            if direction == "SHORT":
-                if not (target < entry < stop):
-                    continue
-                risk, reward = stop-entry, entry-target
-            else:
+            if trade_direction == "LONG":
                 if not (stop < entry < target):
                     continue
-                risk, reward = entry-stop, target-entry
+                risk, reward = entry - stop, target - entry
+            else:
+                if not (target < entry < stop):
+                    continue
+                risk, reward = stop - entry, entry - target
             rr = reward / risk if risk > 0 else 0.0
             if rr < MIN_RR:
                 continue
@@ -813,7 +785,7 @@ def detect_flag123(m1, setup):
             confirmed.update({
                 "entry": entry, "sl": stop, "tp": target, "rr": rr,
                 "signal_time": df.loc[j, "time"],
-                "signal_idx": j, "status": direction,
+                "signal_idx": j, "breakout_idx": j, "status": trade_direction,
             })
             candidates.append(confirmed)
             break
@@ -915,7 +887,7 @@ def performance_stats(con, symbol):
 
 
 # ============================================================
-# CHARTS: H4 MONTH STRUCTURE + M15 HEIKIN ASHI ENTRY VIEW
+# CHARTS: M15 MONTH STRUCTURE + M15 HEIKIN ASHI ENTRY VIEW
 # ============================================================
 
 def to_heikin_ashi(df):
@@ -969,20 +941,20 @@ def style_time_axis(ax, df, tick_count=12):
 
 
 def make_m15_chart(name, m15, setup=None, candidate=None):
-    """Full approximately 30-day H4 Heikin Ashi chart with A/B/C and levels."""
+    """M15 Heikin Ashi structure chart with A/B/C and correction levels."""
     if m15.empty:
         return None
 
     structure = setup if setup else candidate
-    # Calculate HA recursively over the COMPLETE fetched H4 history first.
-    # Then show the full last ~30 days, not a narrow zoom around A/B/C.
+    # Calculate HA recursively over the COMPLETE fetched M15 history first.
+    # Show the full available M15 structure history so A, B and C remain visible.
     ha_all = to_heikin_ashi(m15.reset_index(drop=True))
     left = max(0, len(ha_all) - M15_CHART_CANDLES)
     df = ha_all.iloc[left:].reset_index(drop=True).copy()
 
     if df.empty:
         return None
-    fig, ax = plt.subplots(figsize=(25, 13), dpi=220)
+    fig, ax = plt.subplots(figsize=(30, 14), dpi=220)
     fig.patch.set_facecolor("white")
     ax.set_facecolor("#fbfcfe")
     draw_candles(ax, df, open_col="ha_open", high_col="ha_high",
@@ -1027,7 +999,7 @@ def make_m15_chart(name, m15, setup=None, candidate=None):
         ax.axhline(a_price, color="#dc2626", linestyle="-", linewidth=1.35, alpha=0.85,
                    label=f"100% invalidation (A)  {a_price:,.2f}")
         status = "VALID SETUP" if setup else "CANDIDATE ONLY - NOT VALID FOR ENTRY"
-        ax.set_title(f"NDS DOUBLE HOOK MTF | {name} | H4 | HEIKIN ASHI | ~30 DAYS | {direction} | {status}",
+        ax.set_title(f"NDS DOUBLE HOOK MTF | {name} | M15 | HEIKIN ASHI | {direction} | {status}",
                      fontsize=19, fontweight="bold", pad=18)
         ax.text(0.99, 0.98, f"Correction: {float(structure['retracement']):.2f}%",
                 transform=ax.transAxes, ha="right", va="top", fontsize=14, fontweight="bold",
@@ -1036,7 +1008,7 @@ def make_m15_chart(name, m15, setup=None, candidate=None):
                     float(structure["a"]), float(structure["b"]), float(structure["c"]),
                     target, threshold_864]
     else:
-        ax.set_title(f"NDS DOUBLE HOOK MTF | {name} | H4 | HEIKIN ASHI | ~30 DAYS | NO CANDIDATE FOUND",
+        ax.set_title(f"NDS DOUBLE HOOK MTF | {name} | M15 | HEIKIN ASHI | NO CANDIDATE FOUND",
                      fontsize=19, fontweight="bold", pad=18)
         ax.text(0.5, 0.96, "No structurally valid A-B-C candidate in the scanned history",
                 transform=ax.transAxes, ha="center", va="top", fontsize=11,
@@ -1055,14 +1027,14 @@ def make_m15_chart(name, m15, setup=None, candidate=None):
         ax.legend(loc="upper left", fontsize=11, framealpha=0.97, ncol=2)
     ax.tick_params(axis="both", labelsize=11)
     fig.tight_layout()
-    path = CHART_DIR / f"nds_{name.lower()}_h4.png"
+    path = CHART_DIR / f"nds_{name.lower()}_m15.png"
     fig.savefig(path, dpi=220, bbox_inches="tight")
     plt.close(fig)
     return path
 
 
 def make_m1_chart(name, m1, setup=None, pattern=None, trade=None):
-    """Large, zoomed M15 entry chart with the last 150 Heikin Ashi candles."""
+    """Large, zoomed M1 entry chart with the last 150 Heikin Ashi candles."""
     if m1.empty:
         return None
 
@@ -1080,48 +1052,54 @@ def make_m1_chart(name, m1, setup=None, pattern=None, trade=None):
         close_col="ha_close", width=0.90, wick_width=2.0
     )
 
-    # Mark the four same-type nodes, using original raw prices for labels.
+    # Mark both hooks and their breakout boundary on the M1 chart.
     if pattern:
-        labels = pattern.get("node_labels", ["P1", "P2", "P3", "P4"])
+        labels = pattern.get("node_labels", [])
         indices = pattern.get("node_indices", [])
         prices = pattern.get("node_prices", [])
-        is_peak_pattern = setup and setup.get("direction") == "SHORT"
-        for label, raw_idx, price in zip(labels, indices, prices):
+        node_types = pattern.get("node_types", [])
+        hook_x = [int(i) - offset for i in indices]
+        if len(hook_x) >= 4 and all(-1 <= x < len(df) for x in hook_x):
+            ax.plot(hook_x, [float(v) for v in prices], color="#f59e0b",
+                    linewidth=2.2, linestyle="--", marker="o", markersize=5,
+                    alpha=0.9, zorder=6, label="Two-hook shape")
+        for label, raw_idx, price, node_type in zip(labels, indices, prices, node_types):
             x = int(raw_idx) - offset
             if 0 <= x < len(df):
-                marker_y = float(df.loc[x, "ha_high"] if is_peak_pattern else df.loc[x, "ha_low"])
-                color = "#b91c1c" if is_peak_pattern else "#047857"
-                ax.scatter([x], [marker_y], s=115, color=color,
+                is_high = node_type == "H"
+                marker_y = float(df.loc[x, "ha_high"] if is_high else df.loc[x, "ha_low"])
+                color = "#b91c1c" if is_high else "#047857"
+                ax.scatter([x], [marker_y], s=125, color=color,
                            edgecolors="white", linewidths=1.8, zorder=8)
                 ax.annotate(
                     f"{label}\n{float(price):,.2f}", (x, marker_y),
-                    xytext=(0, 20 if is_peak_pattern else -27),
+                    xytext=(0, 22 if is_high else -28),
                     textcoords="offset points", ha="center", va="center",
-                    fontsize=10.5, fontweight="bold",
+                    fontsize=9.5, fontweight="bold",
                     bbox={"boxstyle":"round,pad=0.30", "fc":"white",
                           "ec":color, "lw":1.35, "alpha":0.98}, zorder=9
                 )
 
-        trigger_idx = pattern.get("trigger_idx")
+        trigger_idx = pattern.get("breakout_idx", pattern.get("trigger_idx"))
         if trigger_idx is not None:
             x = int(trigger_idx) - offset
             if 0 <= x < len(df):
-                ax.scatter([x],
-                           [float(df.loc[x, "ha_low"] if is_peak_pattern else df.loc[x, "ha_high"])],
-                           s=95, color="#d97706", edgecolors="white",
+                ax.scatter([x], [float(df.loc[x, "ha_close"])],
+                           s=100, color="#d97706", edgecolors="white",
                            linewidths=1.5, zorder=8)
-                ax.annotate("REVERSAL\nLEVEL", (x, float(df.loc[x, "ha_low"] if is_peak_pattern else df.loc[x, "ha_high"])),
-                            xytext=(0, -25 if is_peak_pattern else 20),
-                            textcoords="offset points", ha="center", va="center",
-                            fontsize=9, fontweight="bold",
+                breakout_label = ("BUY BREAK" if pattern.get("direction") == "LONG" else "SELL BREAK") if pattern.get("status") in ("LONG", "SHORT") else "HOOK 2\nREADY"
+                ax.annotate(breakout_label, (x, float(df.loc[x, "ha_close"])),
+                            xytext=(0, 24), textcoords="offset points",
+                            ha="center", va="center", fontsize=9,
+                            fontweight="bold",
                             bbox={"boxstyle":"round,pad=0.25", "fc":"white",
                                   "ec":"#d97706", "lw":1.2}, zorder=9)
 
         ax.axhline(float(pattern["trigger_level"]), color="#0891b2",
                    linestyle="-.", linewidth=2.0,
-                   label=f"Reversal break  {float(pattern['trigger_level']):,.2f}")
+                   label=f"HOOK BREAK  {float(pattern['trigger_level']):,.2f}")
 
-    # Keep nearby entry and stop visible. A distant H4 target is deliberately
+    # Keep nearby entry and stop visible. A distant M15 target is deliberately
     # excluded from the y-axis scaling so the M15 candles do not flatten.
     visible_prices = [float(df["ha_low"].min()), float(df["ha_high"].max())]
     if pattern:
@@ -1135,7 +1113,7 @@ def make_m1_chart(name, m1, setup=None, pattern=None, trade=None):
             value = trade.get(key)
             if value is not None:
                 value = float(value)
-                # Include only levels reasonably close to the visible M15 range.
+                # Include only levels reasonably close to the visible M1 range.
                 candle_range = max(float(df["ha_high"].max()-df["ha_low"].min()), 1e-9)
                 if float(df["ha_low"].min()) - candle_range*0.25 <= value <= float(df["ha_high"].max()) + candle_range*0.25:
                     ax.axhline(value, color=color, linestyle="--", linewidth=1.8,
@@ -1146,14 +1124,14 @@ def make_m1_chart(name, m1, setup=None, pattern=None, trade=None):
         if target is not None:
             target = float(target)
             # Show target in legend only when it is off-screen; never compress
-            # the candle area to accommodate a far-away H4 objective.
+            # the candle area to accommodate a far-away M15 objective.
             candle_low, candle_high = float(df["ha_low"].min()), float(df["ha_high"].max())
             if candle_low <= target <= candle_high:
                 ax.axhline(target, color="#2563eb", linestyle=":", linewidth=1.8,
-                           label=f"H4 TARGET  {target:,.2f}")
+                           label=f"M15 TARGET  {target:,.2f}")
             else:
                 ax.plot([], [], color="#2563eb", linestyle=":", linewidth=1.8,
-                        label=f"H4 TARGET (off-scale)  {target:,.2f}")
+                        label=f"M15 TARGET (off-scale)  {target:,.2f}")
 
     low_y, high_y = min(visible_prices), max(visible_prices)
     span = max(high_y-low_y, abs(high_y)*0.00015, 1e-6)
@@ -1161,9 +1139,9 @@ def make_m1_chart(name, m1, setup=None, pattern=None, trade=None):
     ax.set_ylim(low_y-pad, high_y+pad)
     ax.set_xlim(-1, len(df))
     style_time_axis(ax, df, tick_count=16)
-    direction = setup.get("direction", "NO H4 SETUP") if setup else "NO H4 SETUP"
+    direction = setup.get("direction", "NO M15 SETUP") if setup else "NO M15 SETUP"
     ax.set_title(
-        f"NDS DOUBLE HOOK MTF | {name} | M15 | HEIKIN ASHI | LAST 150 | {direction}",
+        f"NDS DOUBLE HOOK MTF | {name} | M1 | HEIKIN ASHI | LAST 150 | {direction}",
         fontsize=17, fontweight="bold", pad=15
     )
     ax.set_ylabel("Heikin Ashi price", fontsize=12)
@@ -1173,14 +1151,14 @@ def make_m1_chart(name, m1, setup=None, pattern=None, trade=None):
     ax.tick_params(axis="both", labelsize=10)
     fig.tight_layout()
 
-    path = CHART_DIR / f"nds_{name.lower()}_m15.png"
+    path = CHART_DIR / f"nds_{name.lower()}_m1.png"
     fig.savefig(path, dpi=200, bbox_inches="tight")
     plt.close(fig)
     return path
 
 
 def make_charts(name, m1, m15, setup=None, pattern=None, trade=None, candidate=None):
-    """Return the H4 month structure chart followed by the M15 entry chart."""
+    """Return the M15 structure chart followed by the M1 entry chart."""
     return (
         make_m15_chart(name, m15, setup, candidate),
         make_m1_chart(name, m1, setup, pattern, trade),
@@ -1249,7 +1227,7 @@ def analyze_symbol(con, name, market):
                 f"Entry: {fmt(pattern['entry'])}\n"
                 f"SL: {fmt(pattern['sl'])}\nTP: {fmt(pattern['tp'])}\n"
                 f"RR: {pattern['rr']:.2f}\n"
-                f"Symmetry: {pattern['symmetry']:.2f}\n"
+                f"M1 two-hook breakout confirmed\n"
                 f"Time: {pattern['signal_time']}"
             )
 
@@ -1258,7 +1236,7 @@ def analyze_symbol(con, name, market):
 
     if setup:
         m15_text=(
-            f"H4: <b>{setup['direction']} SETUP</b>\n"
+            f"M15: <b>{setup['direction']} SETUP</b>\n"
             f"A {fmt(setup['a'])} | B {fmt(setup['b'])} | C {fmt(setup['c'])}\n"
             f"Correction: {setup['retracement']:.2f}%\n"
             f"86.4% target: {fmt(setup['target'])}"
@@ -1266,39 +1244,43 @@ def analyze_symbol(con, name, market):
     else:
         if candidate:
             m15_text=(
-                f"H4: <b>{candidate['direction']} CANDIDATE ONLY (NO ENTRY)</b>\n"
+                f"M15: <b>{candidate['direction']} CANDIDATE ONLY (NO ENTRY)</b>\n"
                 f"A {fmt(candidate['a'])} | B {fmt(candidate['b'])} | C {fmt(candidate['c'])}\n"
                 f"Correction: {candidate['retracement']:.2f}% (valid zone starts at 86.4%)\n"
                 f"Projected 86.4% level: {fmt(candidate['target'])}"
             )
         else:
-            m15_text="H4: <b>NO VALID SETUP OR CANDIDATE FOUND</b>"
+            m15_text="M15: <b>NO VALID SETUP OR CANDIDATE FOUND</b>"
 
     if pattern:
-        node_label = "P" if setup and setup["direction"] == "SHORT" else "T"
         nodes_text = " | ".join(
-            f"{node_label}{i+1} {fmt(pattern[f'n{i+1}'])}" for i in range(4)
-        )
-        symmetry_text = (
-            f"Price symmetry: {pattern['price_symmetry']:.2f} | "
-            f"Time symmetry: {pattern['time_symmetry']:.2f}"
+            f"{label}: {fmt(price)}"
+            for label, price in zip(pattern.get("node_labels", []),
+                                    pattern.get("node_prices", []))
         )
         if pattern["status"] == "WAIT_BREAKOUT":
             m1_text=(
-                f"M15: <b>123FLAG REVERSAL WAITING</b> ({pattern['direction']})\n"
+                f"M1: <b>TWO-HOOK SETUP WAITING</b> ({pattern['direction']})\n"
                 f"{nodes_text}\n"
-                f"Reversal break: {fmt(pattern['trigger_level'])}\n"
-                f"{symmetry_text}"
+                f"Break level: {fmt(pattern['trigger_level'])}\n"
+                f"Waiting for an M1 candle to close beyond the hook boundary."
             )
         else:
             m1_text=(
-                f"M15: <b>{pattern['direction']} 123FLAG REVERSAL CONFIRMED</b>\n"
+                f"M1: <b>{pattern['direction']} TWO-HOOK CONFIRMED</b>\n"
                 f"{nodes_text}\n"
+                f"Break level: {fmt(pattern['trigger_level'])}\n"
                 f"Entry {fmt(pattern['entry'])} | RR {pattern['rr']:.2f}\n"
-                f"{symmetry_text}"
+                f"M15 target: {fmt(pattern['tp'])}"
             )
     else:
-        m1_text="M15: Waiting for four counter-trend peaks/troughs with flexible time/price symmetry."
+        if setup:
+            m1_text=(
+                "M1: Waiting for two higher lows + hook-high breakout (BUY), "
+                "or two lower highs + hook-low breakdown (SELL)."
+            )
+        else:
+            m1_text="M1: Waiting for a valid M15 A-B-C setup first."
 
     if current:
         _,_,_,entry,sl,tp,qty=current
@@ -1343,9 +1325,9 @@ def main():
                 for chart in charts:
                     if chart:
                         timeframe = (
-                            "H4 | Heikin Ashi | approximately 30 days"
-                            if "_h4." in str(chart)
-                            else "M15 | Heikin Ashi | last 150 candles"
+                            "M15 | Heikin Ashi | structure"
+                            if "_m15." in str(chart)
+                            else "M1 | Heikin Ashi | last 150 candles"
                         )
                         telegram_send_photo(chart,f"NDS Double Hook MTF | {name} | {timeframe}")
                 if signal:
