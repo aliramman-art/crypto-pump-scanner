@@ -653,6 +653,10 @@ def detect_m15_candidate(m15, con=None, symbol=None):
                     "retracement": retr*100,
                     "target": target, "a_time": df.loc[a,"time"],
                     "b_time": df.loc[b,"time"], "c_time": df.loc[c,"time"],
+                    # detect_flag123() uses this stable key even for chart-only
+                    # candidates. Without it, diagnostic chart generation raises
+                    # KeyError and prevents the charts from being sent.
+                    "key": f"{direction[0]}|{df.loc[a,'time'].isoformat()}|{df.loc[b,'time'].isoformat()}|{df.loc[c,'time'].isoformat()}",
                 })
     # Prefer the newest eligible (86.4% <= correction < 100%) candidate.
     # If none has reached 86.4%, show the newest diagnostic candidate only.
@@ -669,7 +673,7 @@ def detect_m15_candidate(m15, con=None, symbol=None):
 # M1: TWO-HOOK COUNTER-TREND REVERSAL
 # ============================================================
 
-def detect_flag123(m1, setup):
+def detect_flag123(m1, setup, chart_mode=False):
     """Detect the requested two-hook reversal on closed M1 candles.
 
     M15 LONG (the M1 correction is falling):
@@ -691,7 +695,15 @@ def detect_flag123(m1, setup):
     highs, lows = find_pivots(df)
     nodes = ordered_nodes(df, highs, lows)
     correction_time = pd.Timestamp(setup["c_time"])
-    nodes = [n for n in nodes if pd.Timestamp(df.loc[n[0], "time"]) >= correction_time]
+    if chart_mode:
+        # Chart-only hooks must be visible in the actual last-150-candle chart.
+        # An old M15 fallback candidate can predate the fetched M1 window, so
+        # applying its C timestamp here would suppress every visible hook.
+        chart_start = max(0, len(df) - M1_CHART_CANDLES)
+        nodes = [n for n in nodes if int(n[0]) >= chart_start]
+    else:
+        # Trading hooks remain strictly after the M15 correction point.
+        nodes = [n for n in nodes if pd.Timestamp(df.loc[n[0], "time"]) >= correction_time]
     if len(nodes) < 4:
         return None
 
@@ -1238,7 +1250,9 @@ def analyze_symbol(con, name, market):
     # hook arcs remain visible while waiting for the 86.4% correction zone.
     pattern = detect_flag123(m1, setup) if setup else None
     chart_reference = setup if setup is not None else candidate
-    chart_pattern = detect_flag123(m1, chart_reference) if chart_reference else None
+    # Chart-only pattern detection is independent of the old M15 C timestamp;
+    # it scans the displayed M1 window. It can draw hooks but cannot trade.
+    chart_pattern = detect_flag123(m1, chart_reference, chart_mode=True) if chart_reference else None
     if setup is None and chart_pattern is not None:
         # A diagnostic candidate may illustrate hooks, but must never display
         # or imply a tradable breakout before the M15 setup qualifies.
