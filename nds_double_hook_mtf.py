@@ -71,6 +71,10 @@ M15_CHART_CANDLES = 700 # Full available M15 structure history
 MIN_IMPULSE_ATR = 2.0
 MIN_CORRECTION_ATR = 0.8
 MIN_BEAR_CORRECTION_ATR = MIN_CORRECTION_ATR
+# GOLD has a different volatility/price scale and was being filtered too
+# aggressively by BTC's fixed ATR thresholds. These are independent filters.
+GOLD_MIN_IMPULSE_ATR = float(os.getenv("GOLD_MIN_IMPULSE_ATR", "1.20"))
+GOLD_MIN_CORRECTION_ATR = float(os.getenv("GOLD_MIN_CORRECTION_ATR", "0.40"))
 RETRACE_MIN = 0.864
 RETRACE_MAX = 1.0
 
@@ -423,6 +427,13 @@ def blacklist_m15_leg(con, symbol, direction, a_time, b_time, a_price, b_price):
     con.commit()
 
 
+def m15_atr_thresholds(symbol):
+    """Return symbol-specific M15 ATR filters without weakening BTC."""
+    if str(symbol or "").upper() == "GOLD":
+        return GOLD_MIN_IMPULSE_ATR, GOLD_MIN_CORRECTION_ATR
+    return MIN_IMPULSE_ATR, MIN_CORRECTION_ATR
+
+
 def detect_m15_setup(m15, con=None, symbol=None):  # M15 main structure
     """
     LONG:
@@ -453,6 +464,7 @@ def detect_m15_setup(m15, con=None, symbol=None):  # M15 main structure
     pivot_df["low"] = ha["ha_low"].to_numpy(dtype=float)
     highs, lows = find_pivots(pivot_df)
     candidates = []
+    min_impulse_atr, min_correction_atr = m15_atr_thresholds(symbol)
 
     # Long impulse and bearish correction
     for a in lows:
@@ -475,7 +487,7 @@ def detect_m15_setup(m15, con=None, symbol=None):  # M15 main structure
                 continue
             leg = pb - pa
             atr = df.loc[a, "atr"]
-            if leg <= 0 or pd.isna(atr) or atr <= 0 or leg / atr < MIN_IMPULSE_ATR:
+            if leg <= 0 or pd.isna(atr) or atr <= 0 or leg / atr < min_impulse_atr:
                 continue
             a_time_key = df.loc[a, "time"].isoformat()
             b_time_key = df.loc[b, "time"].isoformat()
@@ -496,7 +508,7 @@ def detect_m15_setup(m15, con=None, symbol=None):  # M15 main structure
             atr_c = df.loc[c, "atr"]
             if not (RETRACE_MIN <= retr < RETRACE_MAX):
                 continue
-            if pd.isna(atr_c) or atr_c <= 0 or (pb-pc)/atr_c < MIN_CORRECTION_ATR:
+            if pd.isna(atr_c) or atr_c <= 0 or (pb-pc)/atr_c < min_correction_atr:
                 continue
             # Keep a correction that is still active anywhere in the month scan.
             if len(df) - 1 - c > M15_CHART_CANDLES:
@@ -532,7 +544,7 @@ def detect_m15_setup(m15, con=None, symbol=None):  # M15 main structure
                 continue
             leg = pa - pb
             atr = df.loc[a, "atr"]
-            if leg <= 0 or pd.isna(atr) or atr <= 0 or leg / atr < MIN_IMPULSE_ATR:
+            if leg <= 0 or pd.isna(atr) or atr <= 0 or leg / atr < min_impulse_atr:
                 continue
             a_time_key = df.loc[a, "time"].isoformat()
             b_time_key = df.loc[b, "time"].isoformat()
@@ -552,7 +564,7 @@ def detect_m15_setup(m15, con=None, symbol=None):  # M15 main structure
             atr_c = df.loc[c, "atr"]
             if not (RETRACE_MIN <= retr < RETRACE_MAX):
                 continue
-            if pd.isna(atr_c) or atr_c <= 0 or (pc-pb)/atr_c < MIN_BEAR_CORRECTION_ATR:
+            if pd.isna(atr_c) or atr_c <= 0 or (pc-pb)/atr_c < min_correction_atr:
                 continue
             if len(df) - 1 - c > M15_CHART_CANDLES:
                 continue
@@ -569,14 +581,15 @@ def detect_m15_setup(m15, con=None, symbol=None):  # M15 main structure
 
     if not candidates:
         return None
-    # Main-leg priority: larger ATR-normalized impulse first, then correction
-    # closest to 86.4%, then the more recent C if the first two tie.
+    # Prefer the newest valid structure first. Impulse size is only a
+    # secondary tie-breaker; a large stale leg must not hide a newer setup.
     return max(
         candidates,
         key=lambda x: (
+            x["c_idx"],
+            x["b_idx"],
             x["leg_atr_ratio"],
             -abs(x["retracement"] - RETRACE_MIN * 100),
-            x["c_idx"],
         ),
     )
 
@@ -597,6 +610,7 @@ def detect_m15_candidate(m15, con=None, symbol=None):
     pivot_df["low"] = ha["ha_low"].to_numpy(dtype=float)
     highs, lows = find_pivots(pivot_df)
     candidates = []
+    min_impulse_atr, min_correction_atr = m15_atr_thresholds(symbol)
 
     for direction, a_nodes, b_nodes, c_nodes in (
         ("LONG", lows, highs, lows),
@@ -619,7 +633,7 @@ def detect_m15_candidate(m15, con=None, symbol=None):
                     continue
                 leg = (pb-pa) if direction == "LONG" else (pa-pb)
                 atr_a = df.loc[a, "atr"]
-                if leg <= 0 or pd.isna(atr_a) or atr_a <= 0 or leg/atr_a < MIN_IMPULSE_ATR:
+                if leg <= 0 or pd.isna(atr_a) or atr_a <= 0 or leg/atr_a < min_impulse_atr:
                     continue
                 a_key = df.loc[a, "time"].isoformat()
                 b_key = df.loc[b, "time"].isoformat()
@@ -650,7 +664,7 @@ def detect_m15_candidate(m15, con=None, symbol=None):
                     continue
                 atr_c = df.loc[c, "atr"]
                 corr_range = (pb-pc) if direction == "LONG" else (pc-pb)
-                if pd.isna(atr_c) or atr_c <= 0 or corr_range/atr_c < MIN_CORRECTION_ATR:
+                if pd.isna(atr_c) or atr_c <= 0 or corr_range/atr_c < min_correction_atr:
                     continue
                 target = (pc + 0.864*corr_range) if direction == "LONG" else (pc - 0.864*corr_range)
                 candidates.append({
@@ -664,10 +678,11 @@ def detect_m15_candidate(m15, con=None, symbol=None):
     return max(
         candidates,
         key=lambda x: (
+            x["c_idx"],
+            x["b_idx"],
             0 if RETRACE_MIN * 100 <= x["retracement"] < RETRACE_MAX * 100 else 1,
             x.get("leg_atr_ratio", 0.0),
             -abs(x["retracement"] - RETRACE_MIN * 100),
-            x["c_idx"],
         ),
     ) if candidates else None
 
@@ -677,19 +692,20 @@ def detect_m15_candidate(m15, con=None, symbol=None):
 # ============================================================
 
 def detect_flag123(m1, setup):
-    """Detect the requested two-hook reversal on closed M1 candles.
+    """Detect two consecutive geometric semicircle hooks on closed M1 data.
 
-    M15 LONG (the M1 correction is falling):
-      L1 -> H1 -> L2 -> H2, with L2 > L1.
-      BUY only when a later CLOSED M1 candle closes above max(H1, H2).
+    LONG: L1-H1-L2-H2-L3. Each positive hook starts at a low, reaches an
+          internal peak, and ends at a higher low. Its endpoint ratio is
+          (end-start)/(peak-start), accepted from 50% through 100%.
+          BUY requires a later candle CLOSE above both hook peaks.
 
-    M15 SHORT (the M1 correction is rising):
-      H1 -> L1 -> H2 -> L2, with H2 < H1.
-      SELL only when a later CLOSED M1 candle closes below min(L1, L2).
+    SHORT: H1-L1-H2-L2-H3. Each negative hook starts at a high, reaches an
+           internal trough, and ends at a lower high. Its endpoint ratio is
+           (start-end)/(start-trough), accepted from 50% through 100%.
+           SELL requires a later candle CLOSE below both hook troughs.
 
-    The stop is beyond the two hook lows/highs. The M15 86.4% target is
-    retained unchanged. Pivots are confirmed, and breakout is close-based,
-    never wick-only.
+    A wick beyond the second hook endpoint is allowed. A candle CLOSE beyond
+    that endpoint invalidates the pair and the scan continues for new hooks.
     """
     if setup is None or m1 is None or m1.empty:
         return None
@@ -699,44 +715,52 @@ def detect_flag123(m1, setup):
     nodes = ordered_nodes(df, highs, lows)
     correction_time = pd.Timestamp(setup["c_time"])
     nodes = [n for n in nodes if pd.Timestamp(df.loc[n[0], "time"]) >= correction_time]
-    if len(nodes) < 4:
+    if len(nodes) < 5:
         return None
 
     direction = setup["direction"]
     cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=SIGNAL_LOOKBACK_MINUTES)
-    candidates = []
-    waiting = []
+    candidates, waiting = [], []
 
-    for k in range(len(nodes) - 3):
-        seq = nodes[k:k+4]
+    for k in range(len(nodes) - 4):
+        seq = nodes[k:k+5]
         idxs = [int(n[0]) for n in seq]
         types = [n[1] for n in seq]
         prices = [float(n[2]) for n in seq]
-        if any(idxs[j] >= idxs[j+1] for j in range(3)):
+        if any(idxs[j] >= idxs[j+1] for j in range(4)):
             continue
 
         if direction == "LONG":
-            # Two higher lows, each followed by its hook high.
-            if types != ["L", "H", "L", "H"]:
+            if types != ["L", "H", "L", "H", "L"]:
                 continue
-            low1, high1, low2, high2 = prices
-            if not low2 > low1:
+            low1, peak1, low2, peak2, low3 = prices
+            if not (low2 > low1 and low3 > low2):
                 continue
-            break_level = max(high1, high2)
-            stop = min(low1, low2)
-            hook_labels = ["HOOK 1 LOW", "HOOK 1 HIGH", "HOOK 2 LOW", "HOOK 2 HIGH"]
+            hook1_ratio = (low2-low1)/(peak1-low1) if peak1 > low1 else 0.0
+            hook2_ratio = (low3-low2)/(peak2-low2) if peak2 > low2 else 0.0
             trade_direction = "LONG"
+            break_level = max(peak1, peak2)
+            stop = min(low1, low2, low3)
+            hook_labels = ["HOOK 1 START", "HOOK 1 PEAK", "HOOK 1 END / HOOK 2 START",
+                           "HOOK 2 PEAK", "HOOK 2 END"]
+            second_hook_endpoint = low3
         else:
-            # Two lower highs, each followed by its hook low.
-            if types != ["H", "L", "H", "L"]:
+            if types != ["H", "L", "H", "L", "H"]:
                 continue
-            high1, low1, high2, low2 = prices
-            if not high2 < high1:
+            high1, trough1, high2, trough2, high3 = prices
+            if not (high2 < high1 and high3 < high2):
                 continue
-            break_level = min(low1, low2)
-            stop = max(high1, high2)
-            hook_labels = ["HOOK 1 HIGH", "HOOK 1 LOW", "HOOK 2 HIGH", "HOOK 2 LOW"]
+            hook1_ratio = (high1-high2)/(high1-trough1) if high1 > trough1 else 0.0
+            hook2_ratio = (high2-high3)/(high2-trough2) if high2 > trough2 else 0.0
             trade_direction = "SHORT"
+            break_level = min(trough1, trough2)
+            stop = max(high1, high2, high3)
+            hook_labels = ["HOOK 1 START", "HOOK 1 TROUGH", "HOOK 1 END / HOOK 2 START",
+                           "HOOK 2 TROUGH", "HOOK 2 END"]
+            second_hook_endpoint = high3
+
+        if not (0.50 <= hook1_ratio <= 1.00 and 0.50 <= hook2_ratio <= 1.00):
+            continue
 
         pattern = {
             "direction": trade_direction,
@@ -744,15 +768,15 @@ def detect_flag123(m1, setup):
             "node_indices": idxs,
             "node_prices": prices,
             "node_types": types,
-            "n1_idx": idxs[0], "n2_idx": idxs[1],
-            "n3_idx": idxs[2], "n4_idx": idxs[3],
-            "n1": prices[0], "n2": prices[1],
-            "n3": prices[2], "n4": prices[3],
+            "hook_ratios": [hook1_ratio*100, hook2_ratio*100],
+            "n1_idx": idxs[0], "n2_idx": idxs[1], "n3_idx": idxs[2],
+            "n4_idx": idxs[3], "n5_idx": idxs[4],
+            "n1": prices[0], "n2": prices[1], "n3": prices[2],
+            "n4": prices[3], "n5": prices[4],
             "hook1_price": prices[0], "hook2_price": prices[2],
-            "trigger_idx": idxs[3],
+            "trigger_idx": idxs[4],
             "trigger_level": float(break_level),
-            "sl": float(stop),
-            "tp": float(setup["target"]),
+            "sl": float(stop), "tp": float(setup["target"]),
             "setup_key": setup.get("key") or (
                 f"{direction}|{pd.Timestamp(setup['a_time']).isoformat()}|"
                 f"{pd.Timestamp(setup['b_time']).isoformat()}|"
@@ -761,15 +785,9 @@ def detect_flag123(m1, setup):
             "status": "WAIT_BREAKOUT",
         }
 
-        # Invalidate the entire two-hook structure only on a candle CLOSE
-        # beyond the endpoint of hook 2. Wick-only penetration is allowed.
-        # LONG: L2 is the third node; SHORT: H2 is the third node.
-        second_hook_endpoint = float(prices[2])
+        # Endpoint invalidation is close-only. Wick penetration is permitted.
         invalidated = False
-
-        # Only candles after the second hook's endpoint are evaluated.
-        # A wick through L2/H2 is deliberately ignored; CLOSE is decisive.
-        for j in range(idxs[3] + 1, len(df)):
+        for j in range(idxs[4] + 1, len(df)):
             close = float(df.loc[j, "close"])
             if trade_direction == "LONG" and close < second_hook_endpoint:
                 invalidated = True
@@ -777,21 +795,14 @@ def detect_flag123(m1, setup):
             if trade_direction == "SHORT" and close > second_hook_endpoint:
                 invalidated = True
                 break
-
-            # Once the breakout candle has CLOSED, the pre-breakout
-            # invalidation window is over. Later pullbacks do not erase it.
             broke_out = (close > break_level if trade_direction == "LONG"
                          else close < break_level)
             if broke_out:
                 break
-
         if invalidated:
-            # Do not keep this pair in waiting/candidates. The outer scan
-            # continues and looks for a completely new two-hook sequence.
             continue
 
-        # Only a candle AFTER the second hook's opposite node may trigger.
-        for j in range(idxs[3] + 1, len(df)):
+        for j in range(idxs[4] + 1, len(df)):
             candle_time = pd.Timestamp(df.loc[j, "time"])
             if candle_time < cutoff:
                 continue
@@ -799,26 +810,24 @@ def detect_flag123(m1, setup):
             triggered = close > break_level if trade_direction == "LONG" else close < break_level
             if not triggered:
                 continue
-
             entry = close
             target = float(setup["target"])
             if trade_direction == "LONG":
                 if not (stop < entry < target):
                     continue
-                risk, reward = entry - stop, target - entry
+                risk, reward = entry-stop, target-entry
             else:
                 if not (target < entry < stop):
                     continue
-                risk, reward = stop - entry, entry - target
-            rr = reward / risk if risk > 0 else 0.0
+                risk, reward = stop-entry, entry-target
+            rr = reward/risk if risk > 0 else 0.0
             if rr < MIN_RR:
                 continue
-
             confirmed = dict(pattern)
             confirmed.update({
                 "entry": entry, "sl": stop, "tp": target, "rr": rr,
-                "signal_time": df.loc[j, "time"],
-                "signal_idx": j, "breakout_idx": j, "status": trade_direction,
+                "signal_time": df.loc[j, "time"], "signal_idx": j,
+                "breakout_idx": j, "status": trade_direction,
             })
             candidates.append(confirmed)
             break
@@ -827,7 +836,7 @@ def detect_flag123(m1, setup):
 
     if candidates:
         return max(candidates, key=lambda x: x["signal_idx"])
-    return max(waiting, key=lambda x: x["n4_idx"]) if waiting else None
+    return max(waiting, key=lambda x: x["n5_idx"]) if waiting else None
 
 
 # ============================================================
@@ -1098,9 +1107,9 @@ def make_m1_chart(name, m1, setup=None, pattern=None, trade=None):
         arc_color = "#16a34a" if pattern.get("direction") == "LONG" else "#dc2626"
 
         if len(hook_x) >= 4 and len(prices) >= 4 and all(-1 <= x < len(df) for x in hook_x):
-            # Two separate arcs: one for each hook. Their bounding boxes are
-            # based on the actual candle-price range in each hook segment.
-            for left_i, right_i in ((0, 1), (2, 3)):
+            # Two arcs span L1-to-L2 and L2-to-L3 (or H1-to-H2-to-H3).
+            # The intermediate pivot is the measured apex/trough.
+            for left_i, right_i, apex_i in ((0, 2, 1), (2, 4, 3)):
                 x1, x2 = hook_x[left_i], hook_x[right_i]
                 if x1 < 0 or x2 >= len(df) or x2 <= x1:
                     continue
@@ -1111,22 +1120,24 @@ def make_m1_chart(name, m1, setup=None, pattern=None, trade=None):
                 center_x = (x1 + x2) / 2.0
                 width = max(x2 - x1, 1.0)
                 height = span * 1.25
+                apex_y = float(prices[apex_i])
+                # Keep the visual arch anchored to the detected price apex.
                 if pattern.get("direction") == "LONG":
-                    center_y = seg_low + height * 0.36
+                    center_y = apex_y - height * 0.48
                     theta1, theta2 = 0, 180
                 else:
-                    center_y = seg_high - height * 0.36
+                    center_y = apex_y + height * 0.48
                     theta1, theta2 = 180, 360
                 arc = Arc((center_x, center_y), width=width, height=height,
                           angle=0, theta1=theta1, theta2=theta2,
-                          color=arc_color, linewidth=3.0, alpha=0.62,
-                          zorder=5)
+                          color=arc_color, linewidth=2.5, alpha=0.42,
+                          zorder=2.5)
                 ax.add_patch(arc)
 
             # Keep a light connector between the four confirmed pivot nodes.
             ax.plot(hook_x, [float(v) for v in prices], color=arc_color,
-                    linewidth=1.15, linestyle="--", marker="o", markersize=3.5,
-                    alpha=0.48, zorder=5, label="Two-hook nodes")
+                    linewidth=1.0, linestyle="--", marker="o", markersize=3.0,
+                    alpha=0.38, zorder=2.6, label="Two-hook nodes")
 
         for label, raw_idx, price, node_type in zip(labels, indices, prices, node_types):
             x = int(raw_idx) - offset
@@ -1168,7 +1179,7 @@ def make_m1_chart(name, m1, setup=None, pattern=None, trade=None):
     # excluded from the y-axis scaling so the M15 candles do not flatten.
     visible_prices = [float(df["ha_low"].min()), float(df["ha_high"].max())]
     if pattern:
-        visible_prices += [float(pattern[k]) for k in ("n1", "n2", "n3", "n4", "trigger_level")
+        visible_prices += [float(pattern[k]) for k in ("n1", "n2", "n3", "n4", "n5", "trigger_level")
                            if pattern.get(k) is not None]
     if trade:
         for key, label, color in [
@@ -1330,6 +1341,7 @@ def analyze_symbol(con, name, market):
             m1_text=(
                 f"M1: <b>TWO-HOOK SETUP WAITING</b> ({pattern['direction']})\n"
                 f"{nodes_text}\n"
+                f"Hook ratios: {pattern['hook_ratios'][0]:.1f}% / {pattern['hook_ratios'][1]:.1f}%\n"
                 f"Break level: {fmt(pattern['trigger_level'])}\n"
                 f"Waiting for an M1 candle to close beyond the hook boundary."
             )
@@ -1337,6 +1349,7 @@ def analyze_symbol(con, name, market):
             m1_text=(
                 f"M1: <b>{pattern['direction']} TWO-HOOK CONFIRMED</b>\n"
                 f"{nodes_text}\n"
+                f"Hook ratios: {pattern['hook_ratios'][0]:.1f}% / {pattern['hook_ratios'][1]:.1f}%\n"
                 f"Break level: {fmt(pattern['trigger_level'])}\n"
                 f"Entry {fmt(pattern['entry'])} | RR {pattern['rr']:.2f}\n"
                 f"M15 target: {fmt(pattern['tp'])}"
@@ -1344,8 +1357,9 @@ def analyze_symbol(con, name, market):
     else:
         if setup:
             m1_text=(
-                "M1: Waiting for two higher lows + hook-high breakout (BUY), "
-                "or two lower highs + hook-low breakdown (SELL)."
+                "M1: Waiting for two geometric semicircle hooks. "
+                "Each endpoint must be 50%-100% of its start-to-apex range; "
+                "entry requires a closed-candle breakout."
             )
         else:
             m1_text="M1: Waiting for a valid M15 A-B-C setup first."
