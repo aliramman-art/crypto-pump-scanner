@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-NDS DOUBLE HOOK MTF - H1 MAIN STRUCTURE + M5 TWO-HOOK ENTRY
+NDS FLAG-HOOK MTF - H1 FLAG-HOOK + M5 SEMICIRCULAR CONFIRMATION
 
 Filename and workflow contract preserved:
   nds_double_hook_mtf.py
@@ -9,13 +9,11 @@ Filename and workflow contract preserved:
   DB: nds_double_hook.sqlite3
 
 Strategy:
-  H1: identify the main swing structure from Heikin Ashi candles; calculate
-       A/B/C levels, retracements, targets and invalidation from real OHLC.
-  M5: detect a two-hook reversal after the H1 correction.
-      H1 LONG: two successively higher M5 lows, then a closed candle above
-                the highs of both hooks confirms BUY.
-      H1 SHORT: two successively lower M5 highs, then a closed candle below
-                 the lows of both hooks confirms SELL.
+  H1: select the newest positive or negative flag-hook and display START,
+      N1, 1, N2 and N3. Completed hooks are valid only from 86.4% to <100%.
+  M5: continuously detect ordinary semicircular two-hook patterns in both
+      directions. A closed M5 candle beyond the hook boundary confirms entry
+      only when direction matches a valid H1 hook.
   Execution: paper trading only. No private exchange keys and no live orders.
 """
 
@@ -69,17 +67,6 @@ M5_HISTORY = 700        # M5 entry / trade-management history
 M5_CHART_CANDLES = 150  # Last 150 M5 candles
 H1_CHART_CANDLES = 700 # Full available H1 structure history
 
-# H1 impulse and correction filters
-MIN_IMPULSE_ATR = 2.0
-MIN_CORRECTION_ATR = 0.8
-MIN_BEAR_CORRECTION_ATR = MIN_CORRECTION_ATR
-# GOLD has a different volatility/price scale and was being filtered too
-# aggressively by BTC's fixed ATR thresholds. These are independent filters.
-GOLD_MIN_IMPULSE_ATR = float(os.getenv("GOLD_MIN_IMPULSE_ATR", "1.20"))
-GOLD_MIN_CORRECTION_ATR = float(os.getenv("GOLD_MIN_CORRECTION_ATR", "0.40"))
-RETRACE_MIN = 0.864
-RETRACE_MAX = 1.0
-
 # M5 hook detection uses two confirmed swing lows/highs.
 # Pivots use PIVOT_LEFT/PIVOT_RIGHT closed candles for confirmation.
 SIGNAL_LOOKBACK_MINUTES = 30
@@ -126,19 +113,6 @@ def db_connect():
         CREATE TABLE IF NOT EXISTS signals (
             symbol TEXT PRIMARY KEY,
             last_signal_key TEXT
-        )
-    """)
-    # Permanent blacklist survives history-window rollover and restarts.
-    con.execute("""
-        CREATE TABLE IF NOT EXISTS invalidated_h1_legs (
-            symbol TEXT NOT NULL,
-            direction TEXT NOT NULL,
-            a_time TEXT NOT NULL,
-            b_time TEXT NOT NULL,
-            a_price REAL NOT NULL,
-            b_price REAL NOT NULL,
-            invalidated_at TEXT NOT NULL,
-            PRIMARY KEY (symbol, direction, a_time, b_time)
         )
     """)
     con.commit()
@@ -345,7 +319,7 @@ def ordered_nodes(df, highs, lows):
 
 
 # ============================================================
-# H1: NEW FLAG-HOOK STRUCTURE (NO A/B/C)
+# H1: NEW FLAG-HOOK STRUCTURE
 # ============================================================
 
 def detect_h1_lawful_hook(h1):
@@ -463,9 +437,8 @@ def detect_flag123(m5, setup=None):
     df = m5.reset_index(drop=True).copy()
     highs, lows = find_pivots(df)
     nodes = ordered_nodes(df, highs, lows)
-    # M5 monitoring is independent of H1: never hide hooks merely because
-    # their pivots began before the current H1 correction point. For safety,
-    # only a hook pair formed after H1 C may authorize a trade (checked below).
+    # M5 monitoring is independent of H1. Only a pattern formed after the
+    # completed H1 hook can authorize a trade.
     visible_start = max(0, len(df) - M5_CHART_CANDLES)
     nodes = [n for n in nodes if int(n[0]) >= visible_start]
 
@@ -496,7 +469,7 @@ def detect_flag123(m5, setup=None):
                 "hook_ratio": ratio * 100.0
             })
 
-    correction_time = pd.Timestamp(setup["c_time"]) if setup is not None else None
+    h1_hook_time = pd.Timestamp(setup["hook_time"]) if setup is not None else None
     # Always monitor both hook directions. A breakout can authorize an entry
     # only when its direction agrees with the active H1 setup.
     directions = ["LONG", "SHORT"]
@@ -564,17 +537,13 @@ def detect_flag123(m5, setup=None):
                 "hook1_price": prices[0], "hook2_price": prices[2],
                 "trigger_idx": idxs[4], "trigger_level": float(break_level),
                 "sl": float(stop), "tp": target, "status": "WAIT_BREAKOUT",
-                "formed_after_h1_c": (
-                    correction_time is None or
-                    pd.Timestamp(df.loc[idxs[0], "time"]) >= correction_time
+                "formed_after_h1_hook": (
+                    h1_hook_time is None or
+                    pd.Timestamp(df.loc[idxs[0], "time"]) >= h1_hook_time
                 ),
             }
             if setup is not None:
-                pattern["setup_key"] = setup.get("key") or (
-                    f"{direction}|{pd.Timestamp(setup['a_time']).isoformat()}|"
-                    f"{pd.Timestamp(setup['b_time']).isoformat()}|"
-                    f"{pd.Timestamp(setup['c_time']).isoformat()}"
-                )
+                pattern["setup_key"] = setup["key"]
 
             # The second hook endpoint is node 5. Only closes after that node
             # invalidate it; wick penetration alone is deliberately ignored.
@@ -1122,7 +1091,7 @@ def make_m5_chart(name, m5, setup=None, pattern=None, trade=None):
     style_time_axis(ax, df, tick_count=16)
     direction = setup.get("direction", "NO H1 SETUP") if setup else "M5 HOOK MONITORING / NO H1 ENTRY"
     ax.set_title(
-        f"NDS DOUBLE HOOK MTF | {name} | M5 | HEIKIN ASHI | LAST 150 | {direction}",
+        f"NDS FLAG-HOOK MTF | {name} | M5 | HEIKIN ASHI | LAST 150 | {direction}",
         fontsize=17, fontweight="bold", pad=15
     )
     ax.set_ylabel("Heikin Ashi price", fontsize=12)
@@ -1190,7 +1159,7 @@ def analyze_symbol(con, name, market):
         h1_setup = {
             "direction": h1_hook["direction"],
             "target": float(h1_hook["target"]),
-            "c_time": pd.Timestamp(h1_hook["n3_time"]),
+            "hook_time": pd.Timestamp(h1_hook["n3_time"]),
             "key": h1_hook["key"],
         }
 
