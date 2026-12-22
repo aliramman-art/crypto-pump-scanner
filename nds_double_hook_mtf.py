@@ -1299,11 +1299,11 @@ def main():
                 for chart in charts:
                     if chart:
                         timeframe = (
-                            "H1 | Heikin Ashi | structure"
+                            "H1 | Heikin Ashi | flag-hook nodes"
                             if "_h1." in str(chart)
                             else "M5 | Heikin Ashi | last 150 candles"
                         )
-                        telegram_send_photo(chart,f"NDS Double Hook MTF | {name} | {timeframe}")
+                        telegram_send_photo(chart,f"NDS Flag-Hook MTF | {name} | {timeframe}")
                 if signal:
                     log.info("%s",signal)
                     telegram_send_message(f"<b>{name} SIGNAL UPDATE</b>\n{signal}")
