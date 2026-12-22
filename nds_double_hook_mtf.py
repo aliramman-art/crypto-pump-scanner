@@ -498,9 +498,8 @@ def detect_m15_setup(m15, con=None, symbol=None):  # M15 main structure
                 continue
             if pd.isna(atr_c) or atr_c <= 0 or (pb-pc)/atr_c < MIN_CORRECTION_ATR:
                 continue
-            # Keep a correction that is still active anywhere in the month scan.
-            if len(df) - 1 - c > M15_CHART_CANDLES:
-                continue
+            # Search the entire fetched M15 history. A valid older setup must
+            # remain selectable when no newer correction has reached 86.4%.
             candidates.append({
                 "direction": "LONG", "a_idx": a, "b_idx": b, "c_idx": c,
                 "a": pa, "b": pb, "c": pc,
@@ -554,8 +553,8 @@ def detect_m15_setup(m15, con=None, symbol=None):  # M15 main structure
                 continue
             if pd.isna(atr_c) or atr_c <= 0 or (pc-pb)/atr_c < MIN_BEAR_CORRECTION_ATR:
                 continue
-            if len(df) - 1 - c > M15_CHART_CANDLES:
-                continue
+            # Do not discard an older eligible correction merely because it
+            # is not among the newest chart candles.
             candidates.append({
                 "direction": "SHORT", "a_idx": a, "b_idx": b, "c_idx": c,
                 "a": pa, "b": pb, "c": pc,
@@ -569,14 +568,10 @@ def detect_m15_setup(m15, con=None, symbol=None):  # M15 main structure
 
     if not candidates:
         return None
-    # Selection rule (updated): freshness has priority over impulse size.
-    # Among all non-invalidated setups whose correction has reached 86.4%
-    # but remains strictly below 100%, select the most recent correction C.
-    # Older/larger impulses must not outrank a newer eligible structure.
-    return max(
-        candidates,
-        key=lambda x: (x["c_idx"], x["b_idx"], x["a_idx"]),
-    )
+    # Scan the complete available M15 history. If no very recent leg is
+    # eligible, older eligible legs remain in this list and are fallback
+    # candidates. Freshness wins among ALL eligible legs, never leg size.
+    return max(candidates, key=lambda x: (x["c_idx"], x["b_idx"], x["a_idx"]))
 
 
 def detect_m15_candidate(m15, con=None, symbol=None):
@@ -1072,15 +1067,18 @@ def make_m1_chart(name, m1, setup=None, pattern=None, trade=None):
                 t = np.linspace(0.0, 1.0, 80)
                 arc_x = x0 + (x1 - x0) * t
                 base_y = y0 + (y1 - y0) * t
-                height = max(abs(y1-y0), float(df["ha_high"].max()-df["ha_low"].min())*0.025)
-                bulge = height * 0.72 * np.sin(np.pi*t)
+                visible_range = float(df["ha_high"].max()-df["ha_low"].min())
+                height = max(abs(y1-y0), visible_range * 0.055)
+                # A pronounced smooth half-arch between the two confirmed
+                # hook pivots; purely visual, not used by the detector.
+                bulge = height * 1.05 * np.sin(np.pi*t)
                 arc_y = base_y + bulge if pattern.get("direction") == "LONG" else base_y - bulge
-                ax.plot(arc_x, arc_y, color=arc_color, linewidth=3.0,
+                ax.plot(arc_x, arc_y, color=arc_color, linewidth=4.2,
                         solid_capstyle="round", alpha=0.95, zorder=6,
                         label="Schematic hook semicircles" if arc_no == 1 else "_nolegend_")
                 mid = len(t)//2
                 ax.annotate(f"H{arc_no}", (arc_x[mid], arc_y[mid]),
-                            xytext=(0, 8 if pattern.get("direction") == "LONG" else -12),
+                            xytext=(0, 13 if pattern.get("direction") == "LONG" else -17),
                             textcoords="offset points", ha="center", fontsize=10,
                             fontweight="bold", color=arc_color, zorder=9)
         for label, raw_idx, price, node_type in zip(labels, indices, prices, node_types):
