@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-NDS DOUBLE HOOK MTF - NEWEST VALID M15 LEG + M1 SEMICIRCLE HOOKS
+NDS DOUBLE HOOK MTF - M15 MAIN STRUCTURE + M1 TWO-HOOK ENTRY
 
 Filename and workflow contract preserved:
   nds_double_hook_mtf.py
@@ -80,7 +80,7 @@ SIGNAL_LOOKBACK_MINUTES = 15
 PAPER_QUANTITY = 1.0
 MIN_RR = float(os.getenv("MIN_RR", "0"))
 REQUEST_TIMEOUT = 25
-USER_AGENT = "NDS-Double-Hook-MTF/2.3-NEWEST-LEG-SEMICIRCLE"
+USER_AGENT = "NDS-Double-Hook-MTF/2.2-M15-M1"
 
 
 logging.basicConfig(
@@ -498,8 +498,9 @@ def detect_m15_setup(m15, con=None, symbol=None):  # M15 main structure
                 continue
             if pd.isna(atr_c) or atr_c <= 0 or (pb-pc)/atr_c < MIN_CORRECTION_ATR:
                 continue
-            # Search the entire fetched M15 history. A valid older setup must
-            # remain selectable when no newer correction has reached 86.4%.
+            # Keep a correction that is still active anywhere in the month scan.
+            if len(df) - 1 - c > M15_CHART_CANDLES:
+                continue
             candidates.append({
                 "direction": "LONG", "a_idx": a, "b_idx": b, "c_idx": c,
                 "a": pa, "b": pb, "c": pc,
@@ -553,8 +554,8 @@ def detect_m15_setup(m15, con=None, symbol=None):  # M15 main structure
                 continue
             if pd.isna(atr_c) or atr_c <= 0 or (pc-pb)/atr_c < MIN_BEAR_CORRECTION_ATR:
                 continue
-            # Do not discard an older eligible correction merely because it
-            # is not among the newest chart candles.
+            if len(df) - 1 - c > M15_CHART_CANDLES:
+                continue
             candidates.append({
                 "direction": "SHORT", "a_idx": a, "b_idx": b, "c_idx": c,
                 "a": pa, "b": pb, "c": pc,
@@ -568,10 +569,16 @@ def detect_m15_setup(m15, con=None, symbol=None):  # M15 main structure
 
     if not candidates:
         return None
-    # Scan the complete available M15 history. If no very recent leg is
-    # eligible, older eligible legs remain in this list and are fallback
-    # candidates. Freshness wins among ALL eligible legs, never leg size.
-    return max(candidates, key=lambda x: (x["c_idx"], x["b_idx"], x["a_idx"]))
+    # Main-leg priority: larger ATR-normalized impulse first, then correction
+    # closest to 86.4%, then the more recent C if the first two tie.
+    return max(
+        candidates,
+        key=lambda x: (
+            x["leg_atr_ratio"],
+            -abs(x["retracement"] - RETRACE_MIN * 100),
+            x["c_idx"],
+        ),
+    )
 
 
 def detect_m15_candidate(m15, con=None, symbol=None):
@@ -653,18 +660,14 @@ def detect_m15_candidate(m15, con=None, symbol=None):
                     "retracement": retr*100,
                     "target": target, "a_time": df.loc[a,"time"],
                     "b_time": df.loc[b,"time"], "c_time": df.loc[c,"time"],
-                    # detect_flag123() uses this stable key even for chart-only
-                    # candidates. Without it, diagnostic chart generation raises
-                    # KeyError and prevents the charts from being sent.
-                    "key": f"{direction[0]}|{df.loc[a,'time'].isoformat()}|{df.loc[b,'time'].isoformat()}|{df.loc[c,'time'].isoformat()}",
                 })
-    # Prefer the newest eligible (86.4% <= correction < 100%) candidate.
-    # If none has reached 86.4%, show the newest diagnostic candidate only.
     return max(
         candidates,
         key=lambda x: (
-            1 if RETRACE_MIN * 100 <= x["retracement"] < RETRACE_MAX * 100 else 0,
-            x["c_idx"], x["b_idx"], x["a_idx"],
+            0 if RETRACE_MIN * 100 <= x["retracement"] < RETRACE_MAX * 100 else 1,
+            x.get("leg_atr_ratio", 0.0),
+            -abs(x["retracement"] - RETRACE_MIN * 100),
+            x["c_idx"],
         ),
     ) if candidates else None
 
@@ -673,7 +676,7 @@ def detect_m15_candidate(m15, con=None, symbol=None):
 # M1: TWO-HOOK COUNTER-TREND REVERSAL
 # ============================================================
 
-def detect_flag123(m1, setup, chart_mode=False):
+def detect_flag123(m1, setup):
     """Detect the requested two-hook reversal on closed M1 candles.
 
     M15 LONG (the M1 correction is falling):
@@ -695,15 +698,7 @@ def detect_flag123(m1, setup, chart_mode=False):
     highs, lows = find_pivots(df)
     nodes = ordered_nodes(df, highs, lows)
     correction_time = pd.Timestamp(setup["c_time"])
-    if chart_mode:
-        # Chart-only hooks must be visible in the actual last-150-candle chart.
-        # An old M15 fallback candidate can predate the fetched M1 window, so
-        # applying its C timestamp here would suppress every visible hook.
-        chart_start = max(0, len(df) - M1_CHART_CANDLES)
-        nodes = [n for n in nodes if int(n[0]) >= chart_start]
-    else:
-        # Trading hooks remain strictly after the M15 correction point.
-        nodes = [n for n in nodes if pd.Timestamp(df.loc[n[0], "time"]) >= correction_time]
+    nodes = [n for n in nodes if pd.Timestamp(df.loc[n[0], "time"]) >= correction_time]
     if len(nodes) < 4:
         return None
 
@@ -758,9 +753,42 @@ def detect_flag123(m1, setup, chart_mode=False):
             "trigger_level": float(break_level),
             "sl": float(stop),
             "tp": float(setup["target"]),
-            "setup_key": setup["key"],
+            "setup_key": setup.get("key") or (
+                f"{direction}|{pd.Timestamp(setup['a_time']).isoformat()}|"
+                f"{pd.Timestamp(setup['b_time']).isoformat()}|"
+                f"{pd.Timestamp(setup['c_time']).isoformat()}"
+            ),
             "status": "WAIT_BREAKOUT",
         }
+
+        # Invalidate the entire two-hook structure only on a candle CLOSE
+        # beyond the endpoint of hook 2. Wick-only penetration is allowed.
+        # LONG: L2 is the third node; SHORT: H2 is the third node.
+        second_hook_endpoint = float(prices[2])
+        invalidated = False
+
+        # Only candles after the second hook's endpoint are evaluated.
+        # A wick through L2/H2 is deliberately ignored; CLOSE is decisive.
+        for j in range(idxs[3] + 1, len(df)):
+            close = float(df.loc[j, "close"])
+            if trade_direction == "LONG" and close < second_hook_endpoint:
+                invalidated = True
+                break
+            if trade_direction == "SHORT" and close > second_hook_endpoint:
+                invalidated = True
+                break
+
+            # Once the breakout candle has CLOSED, the pre-breakout
+            # invalidation window is over. Later pullbacks do not erase it.
+            broke_out = (close > break_level if trade_direction == "LONG"
+                         else close < break_level)
+            if broke_out:
+                break
+
+        if invalidated:
+            # Do not keep this pair in waiting/candidates. The outer scan
+            # continues and looks for a completely new two-hook sequence.
+            continue
 
         # Only a candle AFTER the second hook's opposite node may trigger.
         for j in range(idxs[3] + 1, len(df)):
@@ -1057,57 +1085,64 @@ def make_m1_chart(name, m1, setup=None, pattern=None, trade=None):
         close_col="ha_close", width=0.90, wick_width=2.0
     )
 
-    # Mark both hooks and their breakout boundary on the M1 chart.
+    # Draw the two hook semicircles directly over the candle chart.
+    # The arcs are translucent and sit behind node labels so candle bodies
+    # and wicks remain clearly visible.
     if pattern:
+        from matplotlib.patches import Arc
         labels = pattern.get("node_labels", [])
         indices = pattern.get("node_indices", [])
         prices = pattern.get("node_prices", [])
         node_types = pattern.get("node_types", [])
         hook_x = [int(i) - offset for i in indices]
-        if len(hook_x) >= 4 and all(-1 <= x < len(df) for x in hook_x):
-            # Keep the real pivot markers, but draw each hook as a smooth,
-            # schematic semicircle-like arc rather than a zig-zag connector.
-            # These curves are visual guides only; detection and levels still
-            # use confirmed pivots and real OHLC values.
-            arc_color = "#16a34a" if pattern.get("direction") == "LONG" else "#dc2626"
-            for arc_no, pair in enumerate(((0, 1), (2, 3)), start=1):
-                i0, i1 = pair
-                x0, x1 = float(hook_x[i0]), float(hook_x[i1])
-                y0, y1 = float(prices[i0]), float(prices[i1])
-                if x1 <= x0:
+        arc_color = "#16a34a" if pattern.get("direction") == "LONG" else "#dc2626"
+
+        if len(hook_x) >= 4 and len(prices) >= 4 and all(-1 <= x < len(df) for x in hook_x):
+            # Two separate arcs: one for each hook. Their bounding boxes are
+            # based on the actual candle-price range in each hook segment.
+            for left_i, right_i in ((0, 1), (2, 3)):
+                x1, x2 = hook_x[left_i], hook_x[right_i]
+                if x1 < 0 or x2 >= len(df) or x2 <= x1:
                     continue
-                t = np.linspace(0.0, 1.0, 80)
-                arc_x = x0 + (x1 - x0) * t
-                base_y = y0 + (y1 - y0) * t
-                visible_range = float(df["ha_high"].max()-df["ha_low"].min())
-                height = max(abs(y1-y0), visible_range * 0.055)
-                # A pronounced smooth half-arch between the two confirmed
-                # hook pivots; purely visual, not used by the detector.
-                bulge = height * 1.05 * np.sin(np.pi*t)
-                arc_y = base_y + bulge if pattern.get("direction") == "LONG" else base_y - bulge
-                ax.plot(arc_x, arc_y, color=arc_color, linewidth=4.2,
-                        solid_capstyle="round", alpha=0.95, zorder=6,
-                        label="Schematic hook semicircles" if arc_no == 1 else "_nolegend_")
-                mid = len(t)//2
-                ax.annotate(f"H{arc_no}", (arc_x[mid], arc_y[mid]),
-                            xytext=(0, 13 if pattern.get("direction") == "LONG" else -17),
-                            textcoords="offset points", ha="center", fontsize=10,
-                            fontweight="bold", color=arc_color, zorder=9)
+                segment = df.iloc[x1:x2 + 1]
+                seg_low = float(segment["ha_low"].min())
+                seg_high = float(segment["ha_high"].max())
+                span = max(seg_high - seg_low, float(df["ha_high"].max() - df["ha_low"].min()) * 0.035, 1e-8)
+                center_x = (x1 + x2) / 2.0
+                width = max(x2 - x1, 1.0)
+                height = span * 1.25
+                if pattern.get("direction") == "LONG":
+                    center_y = seg_low + height * 0.36
+                    theta1, theta2 = 0, 180
+                else:
+                    center_y = seg_high - height * 0.36
+                    theta1, theta2 = 180, 360
+                arc = Arc((center_x, center_y), width=width, height=height,
+                          angle=0, theta1=theta1, theta2=theta2,
+                          color=arc_color, linewidth=3.0, alpha=0.62,
+                          zorder=5)
+                ax.add_patch(arc)
+
+            # Keep a light connector between the four confirmed pivot nodes.
+            ax.plot(hook_x, [float(v) for v in prices], color=arc_color,
+                    linewidth=1.15, linestyle="--", marker="o", markersize=3.5,
+                    alpha=0.48, zorder=5, label="Two-hook nodes")
+
         for label, raw_idx, price, node_type in zip(labels, indices, prices, node_types):
             x = int(raw_idx) - offset
             if 0 <= x < len(df):
                 is_high = node_type == "H"
                 marker_y = float(df.loc[x, "ha_high"] if is_high else df.loc[x, "ha_low"])
                 color = "#b91c1c" if is_high else "#047857"
-                ax.scatter([x], [marker_y], s=125, color=color,
-                           edgecolors="white", linewidths=1.8, zorder=8)
+                ax.scatter([x], [marker_y], s=78, color=color,
+                           edgecolors="white", linewidths=1.2, zorder=7)
                 ax.annotate(
                     f"{label}\n{float(price):,.2f}", (x, marker_y),
-                    xytext=(0, 22 if is_high else -28),
+                    xytext=(0, 17 if is_high else -22),
                     textcoords="offset points", ha="center", va="center",
-                    fontsize=9.5, fontweight="bold",
-                    bbox={"boxstyle":"round,pad=0.30", "fc":"white",
-                          "ec":color, "lw":1.35, "alpha":0.98}, zorder=9
+                    fontsize=8.5, fontweight="bold",
+                    bbox={"boxstyle":"round,pad=0.24", "fc":"white",
+                          "ec":color, "lw":1.0, "alpha":0.92}, zorder=8
                 )
 
         trigger_idx = pattern.get("breakout_idx", pattern.get("trigger_idx"))
@@ -1245,25 +1280,12 @@ def analyze_symbol(con, name, market):
         if trade_status and trade_status["closed"]:
             signal_text=f"TRADE CLOSED {trade_status['result']} @ {fmt(trade_status['exit'])}"
 
-    # Trading pattern is evaluated ONLY against a qualified M15 setup.
-    # For charting, also evaluate the diagnostic M15 candidate so the M1
-    # hook arcs remain visible while waiting for the 86.4% correction zone.
-    pattern = detect_flag123(m1, setup) if setup else None
-    chart_reference = setup if setup is not None else candidate
-    # Chart-only pattern detection is independent of the old M15 C timestamp;
-    # it scans the displayed M1 window. It can draw hooks but cannot trade.
-    chart_pattern = detect_flag123(m1, chart_reference, chart_mode=True) if chart_reference else None
-    if setup is None and chart_pattern is not None:
-        # A diagnostic candidate may illustrate hooks, but must never display
-        # or imply a tradable breakout before the M15 setup qualifies.
-        chart_pattern = dict(chart_pattern)
-        chart_pattern["status"] = "WAIT_BREAKOUT"
-        chart_pattern.pop("breakout_idx", None)
-        chart_pattern.pop("signal_idx", None)
-        chart_pattern.pop("signal_time", None)
-        chart_pattern.pop("entry", None)
+    chart_setup = setup if setup is not None else candidate
+    pattern = detect_flag123(m1, chart_setup) if chart_setup else None
 
-    if pattern and pattern.get("status") in ("LONG","SHORT") and not get_open_trade(con,name):
+    # A diagnostic M15 candidate may display M1 hooks, but it must never
+    # authorize a paper entry. Only an active valid M15 setup can trade.
+    if setup and pattern and pattern.get("status") in ("LONG","SHORT") and not get_open_trade(con,name):
         key=f"{setup['key']}|{pattern['signal_time'].isoformat()}|{pattern['direction']}"
         if key != get_last_signal_key(con,name):
             open_paper_trade(con,name,pattern)
@@ -1325,12 +1347,6 @@ def analyze_symbol(con, name, market):
                 "M1: Waiting for two higher lows + hook-high breakout (BUY), "
                 "or two lower highs + hook-low breakdown (SELL)."
             )
-        elif candidate:
-            m1_text=(
-                "M1: Diagnostic only. Showing two-hook structure against the "
-                "older/current M15 candidate; no entry is allowed until the "
-                "M15 correction reaches 86.4%."
-            )
         else:
             m1_text="M1: Waiting for a valid M15 A-B-C setup first."
 
@@ -1363,7 +1379,7 @@ def analyze_symbol(con, name, market):
         f"<i>Paper trading only. No live orders.</i>"
     )
 
-    charts=make_charts(name,m1,m15,setup,chart_pattern,chart_trade,candidate)
+    charts=make_charts(name,m1,m15,setup,pattern,chart_trade,candidate)
     return report,charts,signal_text
 
 
