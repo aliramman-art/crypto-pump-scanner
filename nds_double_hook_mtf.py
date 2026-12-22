@@ -873,18 +873,35 @@ def detect_flag123(m1, setup=None):
 
             waiting.append(pattern)
 
+    # Preserve every detected M1 pattern for charting; this does not change
+    # which single pattern is selected for signal/status reporting.
+    all_by_key = {}
+    for item in waiting + diagnostic_breakouts:
+        key = (item.get("direction"), tuple(item.get("node_indices", [])))
+        all_by_key[key] = item
+    for item in candidates:
+        key = (item.get("direction"), tuple(item.get("node_indices", [])))
+        all_by_key[key] = item
+    all_patterns = list(all_by_key.values())
+
+    def with_all_patterns(selected):
+        if selected is not None:
+            selected = dict(selected)
+            selected["all_patterns"] = all_patterns
+        return selected
+
     if candidates:
-        return max(candidates, key=lambda x: x["signal_idx"])
+        return with_all_patterns(max(candidates, key=lambda x: x["signal_idx"]))
     # With an active M15 setup, keep showing the matching-direction hook
     # structure rather than letting an opposite-direction diagnostic event
     # hide it on the chart.
     if setup is not None and waiting:
         matching = [x for x in waiting if x["direction"] == setup["direction"]]
         if matching:
-            return max(matching, key=lambda x: x["n5_idx"])
+            return with_all_patterns(max(matching, key=lambda x: x["n5_idx"]))
     if diagnostic_breakouts:
-        return max(diagnostic_breakouts, key=lambda x: x["breakout_idx"])
-    return max(waiting, key=lambda x: x["n5_idx"]) if waiting else None
+        return with_all_patterns(max(diagnostic_breakouts, key=lambda x: x["breakout_idx"]))
+    return with_all_patterns(max(waiting, key=lambda x: x["n5_idx"])) if waiting else None
 
 
 # ============================================================
@@ -1142,7 +1159,48 @@ def make_m1_chart(name, m1, setup=None, pattern=None, trade=None):
         close_col="ha_close", width=0.90, wick_width=2.0
     )
 
-    # Draw the two hook semicircles directly over the candle chart.
+    # Draw ALL detected positive and negative M1 hook patterns first.
+    # The selected pattern is drawn again below with stronger styling.
+    if pattern:
+        from matplotlib.patches import Arc
+        for item in pattern.get("all_patterns", [pattern]):
+            idxs = item.get("node_indices", [])
+            prices_all = item.get("node_prices", [])
+            if len(idxs) != 5 or len(prices_all) != 5:
+                continue
+            xs = [int(i) - offset for i in idxs]
+            if not all(0 <= x < len(df) for x in xs):
+                continue
+            is_long = item.get("direction") == "LONG"
+            color_all = "#16a34a" if is_long else "#dc2626"
+            for left_i, right_i, apex_i in ((0, 2, 1), (2, 4, 3)):
+                x1, x2 = xs[left_i], xs[right_i]
+                if x2 <= x1:
+                    continue
+                segment = df.iloc[x1:x2 + 1]
+                seg_low = float(segment["ha_low"].min())
+                seg_high = float(segment["ha_high"].max())
+                span_all = max(seg_high-seg_low,
+                               float(df["ha_high"].max()-df["ha_low"].min())*0.025, 1e-8)
+                height_all = span_all * 1.05
+                apex_y_all = float(prices_all[apex_i])
+                if is_long:
+                    center_y_all = apex_y_all - height_all * 0.48
+                    theta1_all, theta2_all = 0, 180
+                else:
+                    center_y_all = apex_y_all + height_all * 0.48
+                    theta1_all, theta2_all = 180, 360
+                ax.add_patch(Arc(
+                    ((x1+x2)/2.0, center_y_all),
+                    width=max(x2-x1, 1.0), height=height_all,
+                    angle=0, theta1=theta1_all, theta2=theta2_all,
+                    color=color_all, linewidth=1.35, alpha=0.22, zorder=2.2
+                ))
+            ax.plot(xs, [float(v) for v in prices_all],
+                    color=color_all, linewidth=0.75, linestyle=":",
+                    marker=".", markersize=2.0, alpha=0.25, zorder=2.3)
+
+    # Draw the selected hook pattern with stronger styling and labels.
     # The arcs are translucent and sit behind node labels so candle bodies
     # and wicks remain clearly visible.
     if pattern:
