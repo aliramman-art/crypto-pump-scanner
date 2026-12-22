@@ -7,3 +7,5 @@ M1 hook display verification after commit 032f0e7 2026-12-22T19:35:54.970Z
 Verify complete M1 hook chart patch 807f866 2026-12-22T19:36:15.835Z
 
 Verify M1 hook retracement percentage calculation after commit bef1688
+
+Run H1 flag-hook and M5 confirmation system after commit 41c0337.
