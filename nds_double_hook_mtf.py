@@ -724,6 +724,47 @@ def detect_m15_candidate(m15, con=None, symbol=None):
     ) if candidates else None
 
 
+def detect_m15_lawful_hook(m15, structure):
+    """Detect the M15 return-flag node sequence relative to N1."""
+    if not structure:
+        return None
+    df = m15.reset_index(drop=True).copy()
+    ha = to_heikin_ashi(df)
+    pivot_df = df.copy()
+    pivot_df["high"] = ha["ha_high"].to_numpy(dtype=float)
+    pivot_df["low"] = ha["ha_low"].to_numpy(dtype=float)
+    highs, lows = find_pivots(pivot_df)
+    direction = structure["direction"]
+    n1_idx, n1 = int(structure["c_idx"]), float(structure["c"])
+    nodes = lows if direction == "LONG" else highs
+    col = "low" if direction == "LONG" else "high"
+    later = [(int(i), float(df.loc[i, col])) for i in nodes if int(i) > n1_idx]
+    sequences = []
+    for p1, (i1, v1) in enumerate(later):
+        if not (v1 > n1 if direction == "LONG" else v1 < n1):
+            continue
+        for p2 in range(p1 + 1, len(later)):
+            i2, v2 = later[p2]
+            if not (v2 < n1 if direction == "LONG" else v2 > n1):
+                continue
+            for p3 in range(p2 + 1, len(later)):
+                i3, v3 = later[p3]
+                if (v3 < n1 if direction == "LONG" else v3 > n1):
+                    sequences.append((i1, v1, i2, v2, i3, v3))
+    if not sequences:
+        return {"direction": direction, "n1_idx": n1_idx, "n1": n1,
+                "status": "WAITING", "ratio": None}
+    i1, v1, i2, v2, i3, v3 = max(sequences, key=lambda x: x[4])
+    impulse = abs(float(structure["b"]) - float(structure["a"]))
+    ratio = abs(v1 - v3) / impulse * 100.0 if impulse else 0.0
+    return {
+        "direction": direction, "n1_idx": n1_idx, "n1": n1,
+        "node1_idx": i1, "node1": v1, "n2_idx": i2, "n2": v2,
+        "n3_idx": i3, "n3": v3, "ratio": ratio,
+        "status": "VALID" if 86.4 <= ratio < 100.0 else "OUT_OF_RANGE",
+    }
+
+
 # ============================================================
 # M1: TWO-HOOK COUNTER-TREND REVERSAL
 # ============================================================
@@ -1090,7 +1131,7 @@ def style_time_axis(ax, df, tick_count=12):
     ax.margins(x=0.015)
 
 
-def make_m15_chart(name, m15, setup=None, candidate=None):
+def make_m15_chart(name, m15, setup=None, candidate=None, lawful_hook=None):
     """M15 Heikin Ashi structure chart with A/B/C and correction levels."""
     if m15.empty:
         return None
@@ -1148,6 +1189,36 @@ def make_m15_chart(name, m15, setup=None, candidate=None):
                    label=f"86.4% main-leg correction threshold  {threshold_864:,.2f}")
         ax.axhline(a_price, color="#dc2626", linestyle="-", linewidth=1.35, alpha=0.85,
                    label=f"100% invalidation (A)  {a_price:,.2f}")
+        if lawful_hook:
+            hook_points = [
+                ("N1", lawful_hook.get("n1_idx"), lawful_hook.get("n1")),
+                ("1", lawful_hook.get("node1_idx"), lawful_hook.get("node1")),
+                ("N2", lawful_hook.get("n2_idx"), lawful_hook.get("n2")),
+                ("N3", lawful_hook.get("n3_idx"), lawful_hook.get("n3")),
+            ]
+            for label, raw_idx, price in hook_points:
+                if raw_idx is None or price is None:
+                    continue
+                x = int(raw_idx) - left
+                if 0 <= x < len(df):
+                    color = "#16a34a" if label in ("N1", "1") else "#dc2626"
+                    ax.scatter([x], [float(price)], s=125, marker="D",
+                               color=color, edgecolors="white", linewidths=1.4, zorder=10)
+                    ax.annotate(f"{label}\\n{float(price):,.2f}", (x, float(price)),
+                                xytext=(0, 18 if label in ("N1", "N2") else -25),
+                                textcoords="offset points", ha="center", fontsize=11,
+                                fontweight="bold",
+                                bbox={"boxstyle":"round,pad=0.25", "fc":"white",
+                                      "ec":color, "lw":1.2}, zorder=11)
+            ratio_text = (f"{lawful_hook['ratio']:.2f}%" if lawful_hook.get("ratio") is not None
+                          else "waiting for nodes")
+            ax.text(0.01, 0.97, f"M15 LAWFUL HOOK | {lawful_hook['status']} | "
+                    f"Return flag / impulse: {ratio_text}",
+                    transform=ax.transAxes, ha="left", va="top", fontsize=12,
+                    fontweight="bold",
+                    bbox={"boxstyle":"round,pad=0.35", "fc":"white",
+                          "ec":"#16a34a" if lawful_hook["status"] == "VALID" else "#d97706",
+                          "alpha":0.96}, zorder=12)
         status = "VALID SETUP" if setup else "CANDIDATE ONLY - NOT VALID FOR ENTRY"
         ax.set_title(f"NDS DOUBLE HOOK MTF | {name} | M15 | HEIKIN ASHI | {direction} | {status}",
                      fontsize=19, fontweight="bold", pad=18)
@@ -1437,10 +1508,10 @@ def make_m1_chart(name, m1, setup=None, pattern=None, trade=None):
     return path
 
 
-def make_charts(name, m1, m15, setup=None, pattern=None, trade=None, candidate=None):
+def make_charts(name, m1, m15, setup=None, pattern=None, trade=None, candidate=None, lawful_hook=None):
     """Return the M15 structure chart followed by the M1 entry chart."""
     return (
-        make_m15_chart(name, m15, setup, candidate),
+        make_m15_chart(name, m15, setup, candidate, lawful_hook),
         make_m1_chart(name, m1, setup, pattern, trade),
     )
 
@@ -1496,6 +1567,7 @@ def analyze_symbol(con, name, market):
             signal_text=f"TRADE CLOSED {trade_status['result']} @ {fmt(trade_status['exit'])}"
 
     chart_setup = setup if setup is not None else candidate
+    lawful_hook = detect_m15_lawful_hook(m15, chart_setup)
     pattern = detect_flag123(m1, setup)
 
     # A diagnostic M15 candidate may display M1 hooks, but it must never
@@ -1524,6 +1596,13 @@ def analyze_symbol(con, name, market):
             f"Correction: {setup['retracement']:.2f}%\n"
             f"86.4% target: {fmt(setup['target'])}"
         )
+        if lawful_hook:
+            hook_ratio = (f"{lawful_hook['ratio']:.2f}%"
+                          if lawful_hook.get("ratio") is not None else "waiting for nodes")
+            m15_text += (
+                f"\nLawful M15 hook: {lawful_hook['status']}"
+                f" | Return flag / impulse: {hook_ratio}"
+            )
     else:
         if candidate:
             m15_text=(
@@ -1532,6 +1611,13 @@ def analyze_symbol(con, name, market):
                 f"Correction: {candidate['retracement']:.2f}% (valid zone starts at 86.4%)\n"
                 f"Projected 86.4% level: {fmt(candidate['target'])}"
             )
+            if lawful_hook:
+                hook_ratio = (f"{lawful_hook['ratio']:.2f}%"
+                              if lawful_hook.get("ratio") is not None else "waiting for nodes")
+                m15_text += (
+                    f"\nLawful M15 hook: {lawful_hook['status']}"
+                    f" | Return flag / impulse: {hook_ratio}"
+                )
         else:
             m15_text="M15: <b>NO VALID SETUP OR CANDIDATE FOUND</b>"
 
@@ -1623,7 +1709,7 @@ def analyze_symbol(con, name, market):
     (report_dir / f"nds_{name.lower()}_report.txt").write_text(clean_report, encoding="utf-8")
     log.info("TELEGRAM REPORT | %s\\n%s", name, clean_report)
 
-    charts=make_charts(name,m1,m15,setup,pattern,chart_trade,candidate)
+    charts=make_charts(name,m1,m15,setup,pattern,chart_trade,candidate,lawful_hook)
     return report,charts,signal_text
 
 
