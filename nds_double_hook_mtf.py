@@ -1281,7 +1281,7 @@ def make_m15_chart(name, m15, setup=None, candidate=None, lawful_hook=None):
                 hook_y.append(float(price))
                 ax.scatter([x], [float(price)], s=145, marker="D",
                            color=hook_color, edgecolors="white", linewidths=1.5, zorder=10)
-                ax.annotate(f"{label}\\n{float(price):,.2f}", (x, float(price)),
+                ax.annotate(f"{label}\n{float(price):,.2f}", (x, float(price)),
                             xytext=(0, 20 if label in ("N1", "N2") else -25),
                             textcoords="offset points", ha="center", fontsize=11,
                             fontweight="bold",
@@ -1662,13 +1662,6 @@ def analyze_symbol(con, name, market):
             f"Correction: {setup['retracement']:.2f}%\n"
             f"86.4% target: {fmt(setup['target'])}"
         )
-        if lawful_hook:
-            hook_ratio = (f"{lawful_hook['ratio']:.2f}%"
-                          if lawful_hook.get("ratio") is not None else "waiting for nodes")
-            m15_text += (
-                f"\nLawful M15 hook: {lawful_hook['status']}"
-                f" | Return flag / impulse: {hook_ratio}"
-            )
     else:
         if candidate:
             m15_text=(
@@ -1691,15 +1684,15 @@ def analyze_symbol(con, name, market):
         ratio_text = (f"{lawful_hook['ratio']:.2f}%"
                       if lawful_hook.get("ratio") is not None else "forming")
         m15_text += (
-            f"\\n\\n<b>Newest M15 {lawful_hook['direction']} hook: "
-            f"{lawful_hook['status']}</b>\\n"
+            f"\n\n<b>Newest M15 {lawful_hook['direction']} hook: "
+            f"{lawful_hook['status']}</b>\n"
             f"N1: {fmt(lawful_hook['n1'])}"
         )
         for label, key in (("1", "node1"), ("N2", "n2"), ("N3", "n3")):
             value = lawful_hook.get(key)
             if value is not None:
                 m15_text += f" | {label}: {fmt(value)}"
-        m15_text += f"\\nReturn ratio: {ratio_text}"
+        m15_text += f"\nReturn ratio: {ratio_text}"
 
     if pattern and pattern.get("status") == "MONITORING":
         hook_counts = pattern.get("all_hooks", [])
