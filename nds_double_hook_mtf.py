@@ -26,6 +26,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 import pandas as pd
 import numpy as np
 
@@ -84,6 +86,8 @@ SIGNAL_LOOKBACK_MINUTES = 15
 PAPER_QUANTITY = 1.0
 MIN_RR = float(os.getenv("MIN_RR", "0"))
 REQUEST_TIMEOUT = 25
+HTTP_MAX_RETRIES = 4
+HTTP_BACKOFF_FACTOR = 1.0
 USER_AGENT = "NDS-Double-Hook-MTF/2.2-M15-M1"
 
 
@@ -170,13 +174,44 @@ def set_last_signal_key(con, symbol, key):
 # MARKET DATA
 # ============================================================
 
-def http_get(url, params=None):
-    response = requests.get(
-        url, params=params, timeout=REQUEST_TIMEOUT,
-        headers={"User-Agent": USER_AGENT}
+def build_http_session():
+    """GET-only retry policy for transient exchange/network failures."""
+    retry = Retry(
+        total=HTTP_MAX_RETRIES,
+        connect=HTTP_MAX_RETRIES,
+        read=HTTP_MAX_RETRIES,
+        status=HTTP_MAX_RETRIES,
+        backoff_factor=HTTP_BACKOFF_FACTOR,
+        status_forcelist=(408, 425, 429, 500, 502, 503, 504),
+        allowed_methods=frozenset(["GET"]),
+        respect_retry_after_header=True,
+        raise_on_status=False,
     )
-    response.raise_for_status()
-    return response.json()
+    adapter = HTTPAdapter(max_retries=retry, pool_connections=4, pool_maxsize=4)
+    session = requests.Session()
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    session.headers.update({"User-Agent": USER_AGENT})
+    return session
+
+
+HTTP_SESSION = build_http_session()
+
+
+def http_get(url, params=None):
+    """Fetch market data with bounded retries; never return partial JSON."""
+    try:
+        response = HTTP_SESSION.get(
+            url, params=params, timeout=(10, REQUEST_TIMEOUT)
+        )
+        response.raise_for_status()
+        return response.json()
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            f"Market-data request failed after retry policy: {type(exc).__name__}: {exc}"
+        ) from exc
+    except ValueError as exc:
+        raise RuntimeError(f"Market-data API returned invalid JSON: {exc}") from exc
 
 
 def clean_closed_candles(df, interval_minutes):
@@ -712,9 +747,12 @@ def detect_flag123(m1, setup=None):
     df = m1.reset_index(drop=True).copy()
     highs, lows = find_pivots(df)
     nodes = ordered_nodes(df, highs, lows)
-    if setup is not None:
-        correction_time = pd.Timestamp(setup["c_time"])
-        nodes = [n for n in nodes if pd.Timestamp(df.loc[n[0], "time"]) >= correction_time]
+    # M1 monitoring is independent of M15: never hide hooks merely because
+    # their pivots began before the current M15 correction point. For safety,
+    # only a hook pair formed after M15 C may authorize a trade (checked below).
+    visible_start = max(0, len(df) - M1_CHART_CANDLES)
+    nodes = [n for n in nodes if int(n[0]) >= visible_start]
+    correction_time = pd.Timestamp(setup["c_time"]) if setup is not None else None
     # Always monitor both hook directions. A breakout can authorize an entry
     # only when its direction agrees with the active M15 setup.
     directions = ["LONG", "SHORT"]
@@ -775,6 +813,10 @@ def detect_flag123(m1, setup=None):
                 "hook1_price": prices[0], "hook2_price": prices[2],
                 "trigger_idx": idxs[4], "trigger_level": float(break_level),
                 "sl": float(stop), "tp": target, "status": "WAIT_BREAKOUT",
+                "formed_after_m15_c": (
+                    correction_time is None or
+                    pd.Timestamp(df.loc[idxs[0], "time"]) >= correction_time
+                ),
             }
             if setup is not None:
                 pattern["setup_key"] = setup.get("key") or (
@@ -811,7 +853,8 @@ def detect_flag123(m1, setup=None):
                                        "breakout_idx": breakout_row,
                                        "signal_time": df.loc[breakout_row, "time"]})
                     diagnostic_breakouts.append(diagnostic)
-                elif breakout_time >= cutoff:
+                elif (breakout_time >= cutoff and
+                      pattern.get("formed_after_m15_c", False)):
                     if direction == "LONG":
                         valid_levels = stop < entry < target
                         risk, reward = entry-stop, target-entry
@@ -1179,6 +1222,18 @@ def make_m1_chart(name, m1, setup=None, pattern=None, trade=None):
         ax.axhline(float(pattern["trigger_level"]), color="#0891b2",
                    linestyle="-.", linewidth=2.0,
                    label=f"HOOK BREAK  {float(pattern['trigger_level']):,.2f}")
+        ratio_values = pattern.get("hook_ratios", [0.0, 0.0])
+        hook_state = ("BREAKOUT CONFIRMED" if pattern.get("status") in ("LONG", "SHORT", "BREAKOUT_ONLY")
+                      else "WAITING FOR CLOSE BREAK")
+        ax.text(
+            0.99, 0.985,
+            f"{pattern.get('direction', 'M1')} | HOOK 1: {ratio_values[0]:.1f}% | "
+            f"HOOK 2: {ratio_values[1]:.1f}%\n{hook_state} | "
+            f"Break: {float(pattern['trigger_level']):,.2f}",
+            transform=ax.transAxes, ha="right", va="top", fontsize=10,
+            fontweight="bold", bbox={"boxstyle":"round,pad=0.4", "fc":"white",
+                                      "ec":"#0891b2", "alpha":0.95}, zorder=12
+        )
 
     # Keep nearby entry and stop visible. A distant M15 target is deliberately
     # excluded from the y-axis scaling so the M15 candles do not flatten.
