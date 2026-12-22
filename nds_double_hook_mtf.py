@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-NDS DOUBLE HOOK MTF - M15 MAIN STRUCTURE + M1 TWO-HOOK ENTRY
+NDS DOUBLE HOOK MTF - NEWEST VALID M15 LEG + M1 SEMICIRCLE HOOKS
 
 Filename and workflow contract preserved:
   nds_double_hook_mtf.py
@@ -80,7 +80,7 @@ SIGNAL_LOOKBACK_MINUTES = 15
 PAPER_QUANTITY = 1.0
 MIN_RR = float(os.getenv("MIN_RR", "0"))
 REQUEST_TIMEOUT = 25
-USER_AGENT = "NDS-Double-Hook-MTF/2.2-M15-M1"
+USER_AGENT = "NDS-Double-Hook-MTF/2.3-NEWEST-LEG-SEMICIRCLE"
 
 
 logging.basicConfig(
@@ -569,15 +569,13 @@ def detect_m15_setup(m15, con=None, symbol=None):  # M15 main structure
 
     if not candidates:
         return None
-    # Main-leg priority: larger ATR-normalized impulse first, then correction
-    # closest to 86.4%, then the more recent C if the first two tie.
+    # Selection rule (updated): freshness has priority over impulse size.
+    # Among all non-invalidated setups whose correction has reached 86.4%
+    # but remains strictly below 100%, select the most recent correction C.
+    # Older/larger impulses must not outrank a newer eligible structure.
     return max(
         candidates,
-        key=lambda x: (
-            x["leg_atr_ratio"],
-            -abs(x["retracement"] - RETRACE_MIN * 100),
-            x["c_idx"],
-        ),
+        key=lambda x: (x["c_idx"], x["b_idx"], x["a_idx"]),
     )
 
 
@@ -661,13 +659,13 @@ def detect_m15_candidate(m15, con=None, symbol=None):
                     "target": target, "a_time": df.loc[a,"time"],
                     "b_time": df.loc[b,"time"], "c_time": df.loc[c,"time"],
                 })
+    # Prefer the newest eligible (86.4% <= correction < 100%) candidate.
+    # If none has reached 86.4%, show the newest diagnostic candidate only.
     return max(
         candidates,
         key=lambda x: (
-            0 if RETRACE_MIN * 100 <= x["retracement"] < RETRACE_MAX * 100 else 1,
-            x.get("leg_atr_ratio", 0.0),
-            -abs(x["retracement"] - RETRACE_MIN * 100),
-            x["c_idx"],
+            1 if RETRACE_MIN * 100 <= x["retracement"] < RETRACE_MAX * 100 else 0,
+            x["c_idx"], x["b_idx"], x["a_idx"],
         ),
     ) if candidates else None
 
@@ -1060,9 +1058,31 @@ def make_m1_chart(name, m1, setup=None, pattern=None, trade=None):
         node_types = pattern.get("node_types", [])
         hook_x = [int(i) - offset for i in indices]
         if len(hook_x) >= 4 and all(-1 <= x < len(df) for x in hook_x):
-            ax.plot(hook_x, [float(v) for v in prices], color="#f59e0b",
-                    linewidth=2.2, linestyle="--", marker="o", markersize=5,
-                    alpha=0.9, zorder=6, label="Two-hook shape")
+            # Keep the real pivot markers, but draw each hook as a smooth,
+            # schematic semicircle-like arc rather than a zig-zag connector.
+            # These curves are visual guides only; detection and levels still
+            # use confirmed pivots and real OHLC values.
+            arc_color = "#16a34a" if pattern.get("direction") == "LONG" else "#dc2626"
+            for arc_no, pair in enumerate(((0, 1), (2, 3)), start=1):
+                i0, i1 = pair
+                x0, x1 = float(hook_x[i0]), float(hook_x[i1])
+                y0, y1 = float(prices[i0]), float(prices[i1])
+                if x1 <= x0:
+                    continue
+                t = np.linspace(0.0, 1.0, 80)
+                arc_x = x0 + (x1 - x0) * t
+                base_y = y0 + (y1 - y0) * t
+                height = max(abs(y1-y0), float(df["ha_high"].max()-df["ha_low"].min())*0.025)
+                bulge = height * 0.72 * np.sin(np.pi*t)
+                arc_y = base_y + bulge if pattern.get("direction") == "LONG" else base_y - bulge
+                ax.plot(arc_x, arc_y, color=arc_color, linewidth=3.0,
+                        solid_capstyle="round", alpha=0.95, zorder=6,
+                        label="Schematic hook semicircles" if arc_no == 1 else "_nolegend_")
+                mid = len(t)//2
+                ax.annotate(f"H{arc_no}", (arc_x[mid], arc_y[mid]),
+                            xytext=(0, 8 if pattern.get("direction") == "LONG" else -12),
+                            textcoords="offset points", ha="center", fontsize=10,
+                            fontweight="bold", color=arc_color, zorder=9)
         for label, raw_idx, price, node_type in zip(labels, indices, prices, node_types):
             x = int(raw_idx) - offset
             if 0 <= x < len(df):
