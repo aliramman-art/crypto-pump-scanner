@@ -785,7 +785,10 @@ def detect_flag123(m1, setup=None):
     # only when its direction agrees with the active M15 setup.
     directions = ["LONG", "SHORT"]
     if len(nodes) < 5:
-        return None
+        return {
+            "status": "MONITORING", "direction": "BOTH",
+            "all_patterns": [], "all_hooks": all_hooks
+        }
 
     cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=SIGNAL_LOOKBACK_MINUTES)
     waiting, diagnostic_breakouts, candidates = [], [], []
