@@ -7,8 +7,11 @@ NDS DOUBLE HOOK MTF - MULTI-STRUCTURE M15 + FOUR-NODE FLAG123
 M15:
   Heikin Ashi identifies swing nodes.
   Real OHLC calculates all prices and retracements.
-  Scan historical local impulse legs, not only the latest leg.
-  Prioritize correction between 86.4% and 100%.
+  Scan historical local impulse legs.
+  Priority:
+      1. Correction between 86.4% and 100%.
+      2. Larger main impulse leg.
+      3. Correction closer to 86.4% when leg sizes are equal.
   Permanently blacklist an impulse if its correction reaches 100%.
 
 M1:
@@ -95,7 +98,7 @@ PAPER_QUANTITY = 1.0
 MIN_RR = float(os.getenv("MIN_RR", "0"))
 
 REQUEST_TIMEOUT = 25
-USER_AGENT = "NDS-Double-Hook-MTF/2.1"
+USER_AGENT = "NDS-Double-Hook-MTF/2.2"
 
 
 logging.basicConfig(
@@ -698,6 +701,45 @@ def blacklist_m15_leg(
 
 
 # ============================================================
+# M15 STRUCTURE PRIORITY
+# ============================================================
+
+def m15_structure_priority(structure, valid_setup=True):
+    """
+    اولویت ساختار:
+
+    ستاپ معتبر:
+      1. اندازه بزرگ‌تر لگ اصلی
+      2. اصلاح نزدیک‌تر به 86.4 درصد
+      3. ساختار جدیدتر
+
+    کاندیدا:
+      1. اندازه بزرگ‌تر لگ اصلی
+      2. اصلاح نزدیک‌تر به محدوده 86.4 درصد
+      3. ساختار جدیدتر
+
+    نکته:
+      leg_size بر اساس اختلاف واقعی قیمت A و B است.
+      رتبه‌بندی برای هر نماد به‌صورت مستقل انجام می‌شود.
+    """
+
+    leg_size = float(structure["leg_size"])
+    retracement = float(structure["retracement"])
+
+    distance_from_864 = abs(
+        retracement - 86.4
+    )
+
+    c_idx = int(structure["c_idx"])
+
+    return (
+        leg_size,
+        -distance_from_864,
+        c_idx
+    )
+
+
+# ============================================================
 # M15 MULTI-STRUCTURE SCANNER
 # ============================================================
 
@@ -705,14 +747,15 @@ def scan_m15_structures(m15, con=None, symbol=None):
     """
     بررسی ساختارهای متعدد در تاریخچه M15.
 
-    نکات مهم:
-    - A دیگر لازم نیست اکستریم کل تاریخچه قبل از B باشد.
-    - ساختارهای محلی قبلی نیز بررسی می‌شوند.
+    قواعد:
+    - ساختارهای محلی تاریخی بررسی می‌شوند.
     - B باید اکستریم مسیر A تا B باشد.
     - شکستن B در جهت لگ، ساختار را نامعتبر می‌کند.
-    - شکستن A در جهت مخالف، ساختار را باطل می‌کند.
     - اصلاح 100 درصد یا بیشتر برای همیشه ثبت می‌شود.
-    - اصلاح 86.4 تا کمتر از 100 درصد اولویت اصلی دارد.
+    - اصلاح 86.4 تا کمتر از 100 درصد ستاپ معتبر است.
+    - از بین ستاپ‌های معتبر، لگ بزرگ‌تر اولویت دارد.
+    - در صورت برابر بودن اندازه لگ، اصلاح نزدیک‌تر به 86.4
+      اولویت می‌گیرد.
     """
 
     df = add_atr(m15).reset_index(drop=True)
@@ -738,10 +781,6 @@ def scan_m15_structures(m15, con=None, symbol=None):
     if len(nodes) < 3:
         return None, None
 
-    # --------------------------------------------------------
-    # بررسی هر لگ محلی و اصلاح پس از آن
-    # --------------------------------------------------------
-
     for i in range(len(nodes) - 1):
 
         a_idx, a_type, _ = nodes[i]
@@ -765,10 +804,6 @@ def scan_m15_structures(m15, con=None, symbol=None):
         else:
             continue
 
-        # ----------------------------------------------------
-        # بررسی اکستریم واقعی B در بازه A تا B
-        # ----------------------------------------------------
-
         if not m15_b_is_extreme_from_a_to_b(
             df,
             a_idx,
@@ -777,10 +812,6 @@ def scan_m15_structures(m15, con=None, symbol=None):
             direction
         ):
             continue
-
-        # ----------------------------------------------------
-        # اندازه لگ اصلی
-        # ----------------------------------------------------
 
         leg = (
             pb - pa
@@ -801,10 +832,6 @@ def scan_m15_structures(m15, con=None, symbol=None):
         a_time_key = df.loc[a_idx, "time"].isoformat()
         b_time_key = df.loc[b_idx, "time"].isoformat()
 
-        # ----------------------------------------------------
-        # بررسی ساختارهای قبلاً باطل‌شده
-        # ----------------------------------------------------
-
         if m15_leg_is_blacklisted(
             con,
             symbol,
@@ -814,11 +841,6 @@ def scan_m15_structures(m15, con=None, symbol=None):
         ):
             continue
 
-        # ----------------------------------------------------
-        # اگر B در جهت لگ شکسته شده باشد، این لگ دیگر
-        # ساختار جاری نیست.
-        # ----------------------------------------------------
-
         if not m15_b_is_final_impulse_extreme(
             df,
             b_idx,
@@ -827,16 +849,13 @@ def scan_m15_structures(m15, con=None, symbol=None):
         ):
             continue
 
-        # ----------------------------------------------------
-        # محاسبه C از تمام کندل‌های پس از B
-        # ----------------------------------------------------
-
         correction_window = df.loc[b_idx + 1:]
 
         if correction_window.empty:
             continue
 
         if direction == "LONG":
+
             c_idx = int(
                 correction_window["low"].astype(float).idxmin()
             )
@@ -850,6 +869,7 @@ def scan_m15_structures(m15, con=None, symbol=None):
             target = pc + 0.864 * correction_range
 
         else:
+
             c_idx = int(
                 correction_window["high"].astype(float).idxmax()
             )
@@ -862,11 +882,10 @@ def scan_m15_structures(m15, con=None, symbol=None):
 
             target = pc - 0.864 * correction_range
 
-        # ----------------------------------------------------
-        # باطل‌سازی دائمی در صورت رسیدن اصلاح به 100%
-        # ----------------------------------------------------
-
+        # اصلاح 100 درصد یا بیشتر:
+        # ثبت دائمی و حذف همیشگی این لگ.
         if retr >= RETRACE_MAX:
+
             blacklist_m15_leg(
                 con,
                 symbol,
@@ -882,10 +901,6 @@ def scan_m15_structures(m15, con=None, symbol=None):
         if retr <= 0:
             continue
 
-        # ----------------------------------------------------
-        # ATR اصلاح
-        # ----------------------------------------------------
-
         atr_c = df.loc[c_idx, "atr"]
 
         if (
@@ -895,16 +910,13 @@ def scan_m15_structures(m15, con=None, symbol=None):
         ):
             continue
 
-        # ----------------------------------------------------
-        # کنترل شکسته نشدن A
-        # ----------------------------------------------------
-
         if m15_setup_invalidated_after_b(
             df,
             b_idx,
             pa,
             direction
         ):
+
             blacklist_m15_leg(
                 con,
                 symbol,
@@ -948,10 +960,6 @@ def scan_m15_structures(m15, con=None, symbol=None):
             "correction_size": correction_range
         }
 
-        # ----------------------------------------------------
-        # دسته‌بندی ساختارها
-        # ----------------------------------------------------
-
         if RETRACE_MIN <= retr < RETRACE_MAX:
             setups.append(structure)
 
@@ -959,33 +967,35 @@ def scan_m15_structures(m15, con=None, symbol=None):
             candidates.append(structure)
 
     # --------------------------------------------------------
-    # اولویت انتخاب:
-    #
-    # 1. ستاپ معتبر 86.4 تا کمتر از 100 درصد
-    # 2. عمیق‌ترین اصلاح معتبر
-    # 3. در صورت برابری، C جدیدتر
-    #
-    # اگر هیچ ستاپ معتبری وجود نداشت، کاندیدای دارای
-    # بیشترین اصلاح نمایش داده می‌شود.
+    # اولویت ستاپ‌های معتبر:
+    # لگ بزرگ‌تر اولویت اول است.
+    # نزدیکی اصلاح به 86.4 فقط معیار دوم است.
     # --------------------------------------------------------
 
     if setups:
+
         best_setup = max(
             setups,
-            key=lambda x: (
-                x["retracement"],
-                x["c_idx"]
+            key=lambda x: m15_structure_priority(
+                x,
+                valid_setup=True
             )
         )
 
         return best_setup, None
 
+    # --------------------------------------------------------
+    # اگر ستاپ معتبر نداریم:
+    # از بین کاندیداها لگ بزرگ‌تر انتخاب می‌شود.
+    # --------------------------------------------------------
+
     if candidates:
+
         best_candidate = max(
             candidates,
-            key=lambda x: (
-                x["retracement"],
-                x["c_idx"]
+            key=lambda x: m15_structure_priority(
+                x,
+                valid_setup=False
             )
         )
 
@@ -1612,8 +1622,6 @@ def make_m15_chart(
         b_idx = int(structure["b_idx"])
         c_idx = int(structure["c_idx"])
 
-        # نمایش کل ساختار مادر حتی اگر طول آن
-        # بیشتر از 100 کندل باشد.
         left = max(
             0,
             min(a_idx, b_idx, c_idx) - 8
@@ -1841,6 +1849,7 @@ def make_m15_chart(
             (
                 f"Correction: "
                 f"{float(structure['retracement']):.2f}%"
+                f"\nMain leg: {float(structure['leg_size']):,.2f}"
             ),
             transform=ax.transAxes,
             ha="right",
@@ -2423,8 +2432,6 @@ def analyze_symbol(con, name, market):
         m1.iloc[-1]["close"]
     )
 
-    # هر دو تابع از یک اسکنر مشترک استفاده می‌کنند.
-    # ساختار انتخاب‌شده بین Setup و Candidate یکسان است.
     setup, candidate = scan_m15_structures(
         m15,
         con=con,
@@ -2522,6 +2529,7 @@ def analyze_symbol(con, name, market):
             f"A {fmt(setup['a'])} | "
             f"B {fmt(setup['b'])} | "
             f"C {fmt(setup['c'])}\n"
+            f"Main leg size: {fmt(setup['leg_size'])}\n"
             f"Correction: {setup['retracement']:.2f}%\n"
             f"86.4% target: {fmt(setup['target'])}"
         )
@@ -2533,6 +2541,7 @@ def analyze_symbol(con, name, market):
             f"A {fmt(candidate['a'])} | "
             f"B {fmt(candidate['b'])} | "
             f"C {fmt(candidate['c'])}\n"
+            f"Main leg size: {fmt(candidate['leg_size'])}\n"
             f"Correction: {candidate['retracement']:.2f}% "
             f"(valid zone starts at 86.4%)\n"
             f"Projected 86.4% level: {fmt(candidate['target'])}"
