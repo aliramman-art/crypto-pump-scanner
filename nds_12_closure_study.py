@@ -134,11 +134,11 @@ def exact_nd_events(df, market, tf):
             _,n1,n2=max(eligible_pairs,key=lambda x:x[0])
             # ND1 is the stop. If price has already crossed it after the ND1
             # pivot and before ND2 is confirmed, the setup never becomes valid.
-            between=df.iloc[nd1["i"]+1:nd2["i"]+1]
+            between=df.iloc[nd1["i"]+1:nd2["i"]+2]
             pre_entry_stop=(between["high"]>=nd1["price"]).any() if side=="SHORT" else (between["low"]<=nd1["price"]).any()
             if pre_entry_stop: continue
-            # Enter after ND2 pivot confirmation (one right-hand candle).
-            entry_i=nd2["i"]+1
+            # Enter after ND2 pivot confirmation candle has closed.
+            entry_i=nd2["i"]+2
             if entry_i>=len(df): continue
             post=df.iloc[entry_i:]
             if side=="SHORT":
