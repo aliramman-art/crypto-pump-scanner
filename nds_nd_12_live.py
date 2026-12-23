@@ -237,17 +237,8 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
         body_low = min(row["open"], row["close"])
         body_h = max(abs(row["close"]-row["open"]), (row["high"]-row["low"])*0.012, 0.01)
         ax.add_patch(Rectangle((i-width/2, body_low), width, body_h, facecolor=color, edgecolor=color, linewidth=.9, zorder=3))
-    # Plot latest confirmed swing nodes in the visible 150-bar window.
-    for side, pivs in (("H", highs), ("L", lows)):
-        for p in pivs:
-            x = p["idx"]-offset
-            if 0 <= x < len(view):
-                y = p["price"]
-                c = "#64748b"
-                ax.scatter([x],[y],s=28,color=c,zorder=5)
-                ax.annotate(side,(x,y),xytext=(0,8 if side=="H" else -10),
-                            textcoords="offset points",ha="center",fontsize=8,color=c,fontweight="bold",
-                            bbox={"boxstyle":"round,pad=.12","fc":"white","ec":"none","alpha":.72})
+    # Do not draw raw H/L pivot labels or markers; show only numbered 1-2
+    # structures and the explicitly labeled ND/target points below.
     # Draw each visible node independently. A node 1 outside the 150-candle
     # viewport must not hide a visible node 2 (and vice versa).
     for structures, color, label_name in (
