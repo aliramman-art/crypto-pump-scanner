@@ -38,6 +38,8 @@ def db_init():
         sl REAL NOT NULL, tp REAL NOT NULL, entry_time TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'OPEN', exit_price REAL, pnl_pct REAL,
         closed_at TEXT)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS market_price_state(
+        symbol TEXT PRIMARY KEY, candle_time TEXT NOT NULL, price REAL NOT NULL)""")
     con.commit()
     return con
 
@@ -259,30 +261,28 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
                 numbered.append(p)
                 last_numbered_price = current_price
 
+        # Only the unfinished cycle is visible. Once node 3 exists,
+        # labels 1 and 2 from that completed cycle disappear as well.
+        open_nodes = len(numbered) % 3
         visible_nodes = 0
-        hidden_completed_nodes = 0
-        for pivot_index, p in enumerate(numbered):
-            position_in_cycle = pivot_index % 3
-            # The third node closes the cycle, so hide all labels for that triplet.
-            if position_in_cycle == 2:
-                hidden_completed_nodes += 3
-                continue
-            label = str(position_in_cycle + 1)
-            x = p["idx"] - offset
-            if 0 <= x < len(view):
-                ax.scatter([x], [p["price"]], s=125, marker="D", color=color,
-                           edgecolors="white", linewidths=.9, zorder=8)
-                dy = 17 if is_high else -17
-                ax.annotate(label, (x, p["price"]), xytext=(0, dy),
-                            textcoords="offset points", ha="center",
-                            va="bottom" if dy > 0 else "top",
-                            fontsize=16, fontweight="bold", color=color,
-                            bbox={"boxstyle":"round,pad=.22","fc":"white","ec":color,"lw":1.2,"alpha":.96},
-                            zorder=12)
-                visible_nodes += 1
-        log.info("%s directional numbering: all_pivots=%s numbered=%s ignored=%s completed_cycles=%s hidden_completed_nodes=%s open_cycle_nodes=%s visible_nodes=%s",
+        if open_nodes:
+            for p in numbered[-open_nodes:]:
+                label = str(numbered.index(p) % 3 + 1)
+                x = p["idx"] - offset
+                if 0 <= x < len(view):
+                    ax.scatter([x], [p["price"]], s=125, marker="D", color=color,
+                               edgecolors="white", linewidths=.9, zorder=8)
+                    dy = 17 if is_high else -17
+                    ax.annotate(label, (x, p["price"]), xytext=(0, dy),
+                                textcoords="offset points", ha="center",
+                                va="bottom" if dy > 0 else "top",
+                                fontsize=16, fontweight="bold", color=color,
+                                bbox={"boxstyle":"round,pad=.22","fc":"white","ec":color,"lw":1.2,"alpha":.96},
+                                zorder=12)
+                    visible_nodes += 1
+        log.info("%s directional numbering: all_pivots=%s numbered=%s ignored=%s completed_cycles=%s open_cycle_nodes=%s visible_nodes=%s",
                  side_name, len(pivots), len(numbered), len(pivots)-len(numbered),
-                 len(numbered)//3, hidden_completed_nodes, len(numbered)%3, visible_nodes)
+                 len(numbered)//3, open_nodes, visible_nodes)
     # Show ONLY the exact pre-ND1 open 1-2 structure selected as this setup's target.
     # Do not draw the latest unrelated structure as if it were the trade target.
     if target:
@@ -350,6 +350,27 @@ def price(x): return f"{float(x):,.2f}"
 def trade_pnl_pct(direction, entry, mark):
     return ((entry - mark) / entry * 100.0) if direction == "SHORT" else ((mark - entry) / entry * 100.0)
 
+def stable_market_price(con, candles):
+    """Use only a newly completed trade candle; freeze the mark if candle time stalls."""
+    latest = candles.iloc[-1]
+    candle_time = latest["time"].isoformat()
+    latest_price = float(latest["close"])
+    row = con.execute("SELECT candle_time,price FROM market_price_state WHERE symbol=?",
+                      (SYMBOL,)).fetchone()
+    if row is None:
+        con.execute("INSERT INTO market_price_state(symbol,candle_time,price) VALUES(?,?,?)",
+                    (SYMBOL,candle_time,latest_price))
+        con.commit()
+        return latest_price
+    saved_time, saved_price = row
+    if pd.Timestamp(candle_time) > pd.Timestamp(saved_time):
+        con.execute("UPDATE market_price_state SET candle_time=?,price=? WHERE symbol=?",
+                    (candle_time,latest_price,SYMBOL))
+        con.commit()
+        return latest_price
+    # Same or older candle: do not let revised/stale API values move open PnL.
+    return float(saved_price)
+
 def risk_reward_pcts(direction, entry, sl, tp):
     if direction == "SHORT":
         return (sl - entry) / entry * 100.0, (entry - tp) / entry * 100.0
@@ -392,7 +413,7 @@ def main():
         highs,lows=find_pivots(structure_df,"H"),find_pivots(structure_df,"L")
         short_structures,long_structures=build_open_structures(highs,lows)
         setup=detect_nd(structure_df,highs,lows)
-        last=float(entry_df.iloc[-1]["close"])
+        last=stable_market_price(con,entry_df)
         signal=None
         target=None
         entry_waiting=False
