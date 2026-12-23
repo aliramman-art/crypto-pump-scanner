@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""NDS ND1/ND2 live monitor: M5 structure, M1 entry, 1/1 wick pivots, paper signals only."""
+"""NDS ND1/ND2 live monitor: M5-only structure, entry and paper trade management."""
 # Workflow validation update: Telegram credentials are read from Actions secrets.
 import os, sqlite3, logging
 from datetime import datetime, timezone
@@ -26,7 +26,7 @@ CHAT = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_CHAT", "")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 log = logging.getLogger("NDS-ND-LIVE")
 S = requests.Session()
-S.headers["User-Agent"] = "NDS-ND-12-Live-M5-M1/1.0"
+S.headers["User-Agent"] = "NDS-ND-12-Live-M5/2.0"
 
 def db_init():
     con = sqlite3.connect(DB)
@@ -43,8 +43,10 @@ def db_init():
     con.commit()
     return con
 
-def fetch_candles(timeframe="1m"):
-    bar_seconds = 300 if timeframe == "5m" else 60
+def fetch_candles(timeframe="5m"):
+    if timeframe != "5m":
+        raise ValueError("This monitor uses M5 candles only")
+    bar_seconds = 300
     now = int(datetime.now(timezone.utc).timestamp())
     start = now - HISTORY * bar_seconds
     r = S.get(f"{API_BASE}/{timeframe}", params={"from": start, "to": now, "count": HISTORY}, timeout=30)
@@ -358,13 +360,13 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
                             color=color,bbox={"boxstyle":"round,pad=.18","fc":"white","ec":color,"lw":1.0,"alpha":.85},
                             arrowprops={"arrowstyle":"-","color":color,"lw":1.0})
         ax.axhline(setup["nd2"]["price"],color="#dc2626",linestyle="--",alpha=.45,linewidth=1)
-    ax.set_title(f"NDS ND1 / ND2 LIVE | {SYMBOL} | M5 STRUCTURE / M1 ENTRY | PIVOT 1/1 | LAST {len(view)} CLOSED CANDLES",fontsize=19,fontweight="bold")
+    ax.set_title(f"NDS ND1 / ND2 LIVE | {SYMBOL} | M5 ONLY | PIVOT 1/1 | LAST {len(view)} CLOSED CANDLES",fontsize=19,fontweight="bold")
     ax.set_ylabel("Price"); ax.set_xlabel("UTC time")
     ticks=list(range(0,len(view),max(1,len(view)//12)))
     ax.set_xticks(ticks)
     ax.set_xticklabels([view.loc[i,"time"].strftime("%m-%d %H:%M") for i in ticks],rotation=35,ha="right")
     ax.grid(True,alpha=.18); ax.margins(x=.02); fig.tight_layout()
-    path=CHART_DIR/"nds_nd_12_m5_structure_m1_entry.png"
+    path=CHART_DIR/"nds_nd_12_m5_only.png"
     fig.savefig(path,dpi=240,bbox_inches="tight",facecolor="white",pil_kwargs={"compress_level":1}); plt.close(fig)
     return path
 
@@ -389,7 +391,7 @@ def tg_photo(path, caption):
     photo.seek(0)
     r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendPhoto",
                       data={"chat_id": CHAT, "caption": caption[:1000]},
-                      files={"photo": ("nds_nd_12_m5_structure_m1_entry.jpg", photo, "image/jpeg")},
+                      files={"photo": ("nds_nd_12_m5_only.jpg", photo, "image/jpeg")},
                       timeout=45)
     if not r.ok:
         log.error("Telegram sendPhoto rejected the chart: %s", r.text)
@@ -427,20 +429,30 @@ def risk_reward_pcts(direction, entry, sl, tp):
     return (entry - sl) / entry * 100.0, (tp - entry) / entry * 100.0
 
 def update_paper_trades(con, df):
+    """Manage positions only from completed M5 candles.
+
+    SHORT stops when an M5 close is above ND1 (stored as sl).
+    LONG stops when an M5 close is below ND1.
+    A wick through ND1 is not a stop. TP remains a touch-based target.
+    If stop and target are both touched in one M5 candle, stop takes priority.
+    """
     rows = con.execute("SELECT event_key,direction,entry,sl,tp,entry_time FROM paper_trades WHERE status='OPEN'").fetchall()
     for key, direction, entry, sl, tp, entry_time in rows:
         after = df[df["time"] > pd.Timestamp(entry_time)]
         for _, candle in after.iterrows():
-            hit_sl = candle["high"] >= sl if direction == "SHORT" else candle["low"] <= sl
+            hit_sl = candle["close"] > sl if direction == "SHORT" else candle["close"] < sl
             hit_tp = candle["low"] <= tp if direction == "SHORT" else candle["high"] >= tp
-            # If both levels are touched in one M1 candle, conservatively count the stop first.
             if hit_sl or hit_tp:
-                exit_price = sl if hit_sl else tp
-                pnl = trade_pnl_pct(direction, entry, exit_price)
+                # Close a stop at the actual M5 close beyond ND1; TP exits at its level.
+                exit_price = float(candle["close"]) if hit_sl else float(tp)
+                pnl = trade_pnl_pct(direction, float(entry), exit_price)
                 con.execute("""UPDATE paper_trades SET status=?,exit_price=?,pnl_pct=?,closed_at=?
                                WHERE event_key=?""",
                             ("LOSS" if hit_sl else "WIN", exit_price, pnl,
                              candle["time"].isoformat(), key))
+                log.info("PAPER TRADE CLOSED by M5 %s: %s close=%s exit=%s pnl=%+.2f%%",
+                         "ND1 CLOSE STOP" if hit_sl else "TP", key,
+                         price(candle["close"]), price(exit_price), pnl)
                 break
     con.commit()
 
@@ -473,13 +485,12 @@ def performance_summary(con, last_price):
 def main():
     con=db_init()
     try:
-        # M5 defines structure and ND nodes; M1 determines entry and manages paper trades.
+        # The complete strategy uses completed M5 candles only.
         structure_df=fetch_candles("5m")
-        entry_df=fetch_candles("1m")
         highs,lows=find_pivots(structure_df,"H"),find_pivots(structure_df,"L")
         short_structures,long_structures=build_open_structures(highs,lows)
         setup=detect_nd(structure_df,highs,lows)
-        last=stable_market_price(con,entry_df)
+        last=stable_market_price(con,structure_df)
         signal=None
         target=None
         entry_waiting=False
@@ -487,9 +498,9 @@ def main():
             structures=short_structures if setup["direction"]=="SHORT" else long_structures
             confirm_bar=structure_df.iloc[setup["nd2"]["confirm"]]
             confirm_close=confirm_bar["time"]+pd.Timedelta(minutes=5)
-            entry_candidates=entry_df[entry_df["time"]>=confirm_close]
+            entry_candidates=structure_df[structure_df["time"]>=confirm_close]
             if not entry_candidates.empty:
-                # Enter at the OPEN of the first M1 candle beginning at/after ND2 confirmation.
+                # Enter at the OPEN of the first M5 candle beginning at/after ND2 confirmation.
                 # Do not wait for a later breakout or apply an extra ND2 freshness gate.
                 entry_bar=entry_candidates.iloc[0]
                 entry=float(entry_bar["open"])
@@ -525,8 +536,8 @@ def main():
                     log.info("ND2 setup already processed; replacement/entry skipped: %s",key)
             else:
                 entry_waiting=True
-                log.info("ND2 confirmed; waiting for first closed M1 candle at/after %s",confirm_close.isoformat())
-        update_paper_trades(con,entry_df)
+                log.info("ND2 confirmed; waiting for first M5 candle at/after %s",confirm_close.isoformat())
+        update_paper_trades(con,structure_df)
         total_trades,closed_trades,win_rate,active_trade,current_pnl=performance_summary(con,last)
         chart=make_chart(structure_df,highs,lows,setup,short_structures,long_structures,target)
         if active_trade:
@@ -536,7 +547,7 @@ def main():
                     f"🔹 جهت: <b>{'LONG 🟢' if side=='LONG' else 'SHORT 🔴'}</b>\n"
                     f"🛑 حد ضرر: {price(sl)} ({sl_pct:.2f}%)\n"
                     f"🎯 حد سود: {price(tp)} ({tp_pct:.2f}%)\n"
-                    f"📍 نقطه ورود M1: {price(entry)}\n"
+                    f"📍 نقطه ورود M5: {price(entry)}\n"
                     f"💹 سود/زیان فعلی: <b>{current_pnl:+.2f}%</b>\n"
                     f"🔢 تعداد معاملات: {total_trades} (بسته‌شده: {closed_trades})\n"
                     f"🏆 وین‌ریت: <b>{win_rate:.1f}%</b>")
@@ -546,12 +557,12 @@ def main():
                     f"🔹 جهت: <b>{'LONG 🟢' if side=='LONG' else 'SHORT 🔴'}</b>\n"
                     f"🛑 حد ضرر: {price(setup['nd1']['price'])}\n"
                     f"🎯 حد سود: {price(target['p2']['price'])}\n"
-                    f"📍 ورود: اولین کندل بسته‌شده M1 پس از تأیید ND2\n"
+                    f"📍 ورود: اولین کندل M5 پس از تأیید ND2\n"
                     f"💹 سود/زیان فعلی: بدون معامله باز\n"
                     f"🔢 تعداد معاملات: {total_trades}\n"
                     f"🏆 وین‌ریت: <b>{win_rate:.1f}%</b>")
             if entry_waiting:
-                report+="\n⏳ در انتظار اولین کندل بسته‌شده M1 پس از تأیید ND2."
+                report+="\n⏳ در انتظار اولین کندل M5 پس از تأیید ND2."
         else:
             report=(f"📊 <b>NDS PERFORMANCE | {SYMBOL} | M5 STRUCTURE / M1 ENTRY</b>\n"
                     f"وضعیت: <b>بدون معامله باز</b>\n"
@@ -561,17 +572,17 @@ def main():
             if setup and not target:
                 report+="\n🚫 ستاپ رد شد: نود ۲ باز و معتبر در سمت هدف قیمت ورود پیدا نشد."
             else:
-                report+=f"\nآخرین قیمت M1: {price(last)}"
+                report+=f"\nآخرین قیمت M5: {price(last)}"
         if signal:
             report+="\n\n🚨 <b>سیگنال کاغذی جدید ثبت شد</b>"
         print("\n"+report.replace("<b>","").replace("</b>",""),flush=True)
         try:
             tg_message(report)
-            tg_photo(chart,f"NDS ND1/ND2 | M5 structure + M1 entry | {SYMBOL}")
+            tg_photo(chart,f"NDS ND1/ND2 | M5 only | {SYMBOL}")
         except Exception as exc:
             log.exception("Telegram delivery failed; scan and chart generation remain successful: %s",exc)
-        log.info("Scan complete: M5 candles=%s M1 candles=%s highs=%s lows=%s new_signal=%s",
-                 len(structure_df),len(entry_df),len(highs),len(lows),bool(signal))
+        log.info("Scan complete: M5 candles=%s highs=%s lows=%s new_signal=%s",
+                 len(structure_df),len(highs),len(lows),bool(signal))
     finally:
         con.close()
 
