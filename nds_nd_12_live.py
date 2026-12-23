@@ -543,7 +543,7 @@ def main():
         if active_trade:
             side,entry,sl,tp=active_trade
             sl_pct,tp_pct=risk_reward_pcts(side,entry,sl,tp)
-            report=(f"📊 <b>NDS PERFORMANCE | {SYMBOL} | M5 STRUCTURE / M1 ENTRY</b>\n"
+            report=(f"📊 <b>NDS PERFORMANCE | {SYMBOL} | M5 ONLY</b>\n"
                     f"🔹 جهت: <b>{'LONG 🟢' if side=='LONG' else 'SHORT 🔴'}</b>\n"
                     f"🛑 حد ضرر: {price(sl)} ({sl_pct:.2f}%)\n"
                     f"🎯 حد سود: {price(tp)} ({tp_pct:.2f}%)\n"
@@ -553,7 +553,7 @@ def main():
                     f"🏆 وین‌ریت: <b>{win_rate:.1f}%</b>")
         elif setup and target:
             side=setup["direction"]
-            report=(f"📊 <b>NDS SETUP | {SYMBOL} | M5 STRUCTURE / M1 ENTRY</b>\n"
+            report=(f"📊 <b>NDS SETUP | {SYMBOL} | M5 ONLY</b>\n"
                     f"🔹 جهت: <b>{'LONG 🟢' if side=='LONG' else 'SHORT 🔴'}</b>\n"
                     f"🛑 حد ضرر: {price(setup['nd1']['price'])}\n"
                     f"🎯 حد سود: {price(target['p2']['price'])}\n"
@@ -564,7 +564,7 @@ def main():
             if entry_waiting:
                 report+="\n⏳ در انتظار اولین کندل M5 پس از تأیید ND2."
         else:
-            report=(f"📊 <b>NDS PERFORMANCE | {SYMBOL} | M5 STRUCTURE / M1 ENTRY</b>\n"
+            report=(f"📊 <b>NDS PERFORMANCE | {SYMBOL} | M5 ONLY</b>\n"
                     f"وضعیت: <b>بدون معامله باز</b>\n"
                     f"💹 سود/زیان فعلی: --\n"
                     f"🔢 تعداد معاملات: {total_trades} (بسته‌شده: {closed_trades})\n"
