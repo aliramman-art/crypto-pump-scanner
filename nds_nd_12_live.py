@@ -249,15 +249,17 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
         (sorted(highs, key=lambda p: p["idx"]), "#16a34a", "HIGH", True),
     ):
         qualifying = []
-        previous_price = None
-        for p in pivots:
-            value = float(p["price"])
-            if previous_price is None:
+        # Compare each pivot only with the immediately preceding pivot of
+        # the same type, not with the last previously accepted pivot.
+        for pivot_index, p in enumerate(pivots):
+            if pivot_index == 0:
                 qualifying.append(p)
-                previous_price = value
-            elif (value > previous_price) if is_high else (value < previous_price):
+                continue
+            current_price = float(p["price"])
+            previous_pivot_price = float(pivots[pivot_index - 1]["price"])
+            is_directional = (current_price > previous_pivot_price) if is_high else (current_price < previous_pivot_price)
+            if is_directional:
                 qualifying.append(p)
-                previous_price = value
 
         completed_count = (len(qualifying) // 3) * 3
         visible_nodes = 0
