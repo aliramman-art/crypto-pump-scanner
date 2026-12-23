@@ -90,6 +90,7 @@ def analyze(label,interval,start,end):
                         event["p3_time"]=stamp(cs[p["idx"]]["time"])
                         event["p3_confirmed_time"]=stamp(cs[confirm]["time"])
                         event["p3_low"]=p["price"]
+                        event["p3_idx"]=p["idx"]
                         event["bars_from_nd_confirmation"]=confirm-event["nd_confirm_idx"]
                         event["minutes_from_nd_confirmation"]=(cs[confirm]["time"]-cs[event["nd_confirm_idx"]]["time"])//60
                         event["drop_from_confirmation_close_pct"]=round((event["confirmation_close"]-p["price"])/event["confirmation_close"]*100,4)
@@ -125,7 +126,10 @@ def analyze(label,interval,start,end):
                 if up:
                     match=bool(latest_before and any(a is latest_before for a in closed_now))
                     event={"pivot_time":stamp(cs[p["idx"]]["time"]), "confirmed_time":stamp(cs[confirm]["time"]),
-                           "nd_high":p["price"], "nd_confirm_idx":confirm, "confirmation_close":cs[confirm]["close"],
+                           "nd_high":p["price"], "prior_swing_high_sl":prev["price"],
+                           "nd_confirm_idx":confirm, "confirmation_close":cs[confirm]["close"],
+                           "entry_price":cs[confirm]["close"],
+                           "take_profit_p2":latest_before["p2"]["price"] if latest_before is not None else None,
                            "latest_open_12":latest_before is not None,
                            "latest_12_closed_same_confirmation":match,
                            "closed_12_count_same_confirmation":len(closed_now),
@@ -136,6 +140,7 @@ def analyze(label,interval,start,end):
                         event["p3_time"]=stamp(cs[cp["idx"]]["time"])
                         event["p3_confirmed_time"]=stamp(cs[confirm]["time"])
                         event["p3_low"]=cp["price"]
+                        event["p3_idx"]=cp["idx"]
                         event["bars_from_nd_confirmation"]=0
                         event["minutes_from_nd_confirmation"]=0
                         event["drop_from_confirmation_close_pct"]=round((cs[confirm]["close"]-cp["price"])/cs[confirm]["close"]*100,4)
@@ -145,6 +150,30 @@ def analyze(label,interval,start,end):
     total=len(nds)
     with_open=[x for x in nds if x["latest_open_12"]]
     resolved=[x for x in with_open if x["closed_confirm_idx"] is not None]
+    # Short: entry at ND confirmation close; SL=prior swing high; TP=latest open 1-2 point 2.
+    # Evaluate through point-3 pivot candle. If both barriers hit in one candle, count SL first.
+    for event in resolved:
+        entry=event["entry_price"]; sl=event["prior_swing_high_sl"]; tp=event["take_profit_p2"]
+        event["risk_pct"]=round((sl-entry)/entry*100,4) if entry and sl>entry else None
+        event["reward_pct"]=round((entry-tp)/entry*100,4) if entry and tp<entry else None
+        event["rr"]=round((entry-tp)/(sl-entry),3) if sl>entry>tp else None
+        outcome="NO_VALID_LEVELS"; hit_time=None
+        if sl>entry>tp:
+            outcome="NO_HIT"
+            for bar in cs[event["nd_confirm_idx"]+1:event["p3_idx"]+1]:
+                hit_sl=bar["high"]>=sl; hit_tp=bar["low"]<=tp
+                if hit_sl and hit_tp:
+                    outcome="LOSS_SAME_CANDLE"; hit_time=stamp(bar["time"]); break
+                if hit_sl:
+                    outcome="LOSS_SL"; hit_time=stamp(bar["time"]); break
+                if hit_tp:
+                    outcome="WIN_TP"; hit_time=stamp(bar["time"]); break
+        event["trade_outcome"]=outcome; event["trade_hit_time"]=hit_time
+    trade_counts=defaultdict(int)
+    for event in resolved: trade_counts[event.get("trade_outcome","UNKNOWN")]+=1
+    wins=trade_counts["WIN_TP"]
+    losses=trade_counts["LOSS_SL"]+trade_counts["LOSS_SAME_CANDLE"]
+    valid_trades=wins+losses
     for x in nds:
         x.pop("_target",None); x.pop("nd_confirm_idx",None); x.pop("closed_confirm_idx",None)
     same=sum(x["latest_12_closed_same_confirmation"] for x in nds)
@@ -161,6 +190,15 @@ def analyze(label,interval,start,end):
       "median_bars_to_close":sorted(lags)[len(lags)//2] if lags else None,
       "median_minutes_to_close":sorted([x["minutes_from_nd_confirmation"] for x in resolved])[len(resolved)//2] if resolved else None,
       "median_drop_from_confirmation_close_pct":round(sorted(drops)[len(drops)//2],4) if drops else None,
+      "trade_entry_rule":"ND confirmation candle close",
+      "trade_sl_rule":"previous confirmed swing high that ND made a lower high against",
+      "trade_tp_rule":"point 2 of the latest open low 1-2",
+      "trade_evaluation_window":"next candle through point-3 pivot candle",
+      "trade_wins":wins,"trade_losses":losses,"trade_valid_count":valid_trades,
+      "trade_win_rate_pct":round(100*wins/valid_trades,2) if valid_trades else None,
+      "trade_no_hit_or_invalid":len(resolved)-valid_trades,
+      "trade_outcome_counts":dict(trade_counts),
+      "median_rr":round(sorted([x["rr"] for x in resolved if x.get("rr") is not None])[len([x["rr"] for x in resolved if x.get("rr") is not None])//2],3) if any(x.get("rr") is not None for x in resolved) else None,
       "nd_events":nds}
 
 def main():
@@ -187,7 +225,15 @@ def main():
       "|---|---:|---:|---:|---:|---:|---:|"]
     for r in results:
         lines.append(f"| {r['timeframe']} | {r['nd_with_latest_12_open']} | {r['nd_with_open_12_later_closed']} | {r['nd_with_open_12_not_closed_by_end']} | {r['pct_open_12_closed_after_nd']}% | {r['median_bars_to_close']} | {r['median_drop_from_confirmation_close_pct']}% |")
-    lines += ["","## ND event details",""]
+    lines += ["","## Short trade test on cases where the latest 1-2 later closed","",
+      "- Entry: close of the ND confirmation candle.",
+      "- Stop loss: the previous confirmed swing high that the ND lower high was compared against.",
+      "- Take profit: point 2 of the latest open low 1-2.",
+      "- Evaluation: next candle through point-3 pivot candle; if both SL and TP are touched in one candle, count it as a loss.",
+      "", "| TF | Closed 1-2 cases | TP wins | SL losses | Win rate | No hit/invalid | Median R:R |",
+      "|---|---:|---:|---:|---:|---:|---:|",
+      *[f"| {r['timeframe']} | {r['nd_with_open_12_later_closed']} | {r['trade_wins']} | {r['trade_losses']} | {r['trade_win_rate_pct']}% | {r['trade_no_hit_or_invalid']} | {r['median_rr']} |" for r in results],
+      "","## ND event details",""]
     for r in results:
         lines += [f"### {r['timeframe']}",""]
         for e in r["nd_events"]:
