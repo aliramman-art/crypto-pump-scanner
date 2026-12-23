@@ -239,49 +239,31 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
         ax.add_patch(Rectangle((i-width/2, body_low), width, body_h, facecolor=color, edgecolor=color, linewidth=.9, zorder=3))
     # Do not draw raw H/L pivot labels or markers; show only numbered 1-2
     # structures and the explicitly labeled ND/target points below.
-    # Draw each visible node independently. A node 1 outside the 150-candle
-    # viewport must not hide a visible node 2 (and vice versa).
-    for structures, color, label_name in (
-        (short_structures, "#dc2626", "OPEN LOW 1-2"),
-        (long_structures, "#16a34a", "OPEN HIGH 1-2"),
+    # Number HIGH pivots and LOW pivots independently.
+    # Each side runs its own repeating 1-2-3 sequence. Once a third pivot
+    # exists, the entire completed triple is hidden; the next same-side
+    # pivot starts a fresh visible cycle at 1.
+    for pivots, color, side_name in (
+        (sorted(lows, key=lambda p: p["idx"]), "#dc2626", "LOW"),
+        (sorted(highs, key=lambda p: p["idx"]), "#16a34a", "HIGH"),
     ):
-        visible_structures = 0
+        remainder = len(pivots) % 3
+        open_cycle = pivots[-remainder:] if remainder else []
         visible_nodes = 0
-        for st in structures:
-            if st.get("p3") is not None:
-                continue
-            p1, p2 = st["p1"], st.get("p2")
-            x1 = p1["idx"] - offset
-            x2 = p2["idx"] - offset if p2 is not None else None
-            p1_visible = 0 <= x1 < len(view)
-            p2_visible = p2 is not None and 0 <= x2 < len(view)
-            if not (p1_visible or p2_visible):
-                continue
-            visible_structures += 1
-            shift = 17 + (visible_structures % 3) * 12
-            if p1_visible and p2_visible:
-                ax.plot([x1, x2], [p1["price"], p2["price"]],
-                        color=color, linestyle=":", linewidth=1.5, alpha=.72, zorder=6)
-            if p1_visible:
-                ax.scatter([x1], [p1["price"]], s=125, marker="D", color=color,
+        for number, p in enumerate(open_cycle, start=1):
+            x = p["idx"] - offset
+            if 0 <= x < len(view):
+                ax.scatter([x], [p["price"]], s=125, marker="D", color=color,
                            edgecolors="white", linewidths=.9, zorder=8)
-                ax.annotate("1", (x1, p1["price"]), xytext=(0, shift),
-                            textcoords="offset points", ha="center", va="bottom",
+                ax.annotate(str(number), (x, p["price"]), xytext=(0, 17 if number == 1 else -17),
+                            textcoords="offset points", ha="center",
+                            va="bottom" if number == 1 else "top",
                             fontsize=16, fontweight="bold", color=color,
                             bbox={"boxstyle":"round,pad=.22","fc":"white","ec":color,"lw":1.2,"alpha":.96},
                             zorder=12)
                 visible_nodes += 1
-            if p2_visible:
-                ax.scatter([x2], [p2["price"]], s=125, marker="D", color=color,
-                           edgecolors="white", linewidths=.9, zorder=8)
-                ax.annotate("2", (x2, p2["price"]), xytext=(0, -shift),
-                            textcoords="offset points", ha="center", va="top",
-                            fontsize=16, fontweight="bold", color=color,
-                            bbox={"boxstyle":"round,pad=.22","fc":"white","ec":color,"lw":1.2,"alpha":.96},
-                            zorder=12)
-                visible_nodes += 1
-        log.info("%s: open_structures=%s visible_structures=%s visible_nodes=%s",
-                 label_name, len(structures), visible_structures, visible_nodes)
+        log.info("%s pivot numbering: total=%s completed_triples=%s open_cycle_nodes=%s visible_nodes=%s",
+                 side_name, len(pivots), len(pivots)//3, remainder, visible_nodes)
     # Show ONLY the exact pre-ND1 open 1-2 structure selected as this setup's target.
     # Do not draw the latest unrelated structure as if it were the trade target.
     if target:
