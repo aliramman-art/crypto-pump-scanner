@@ -248,9 +248,12 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
         (sorted(highs, key=lambda p: p["idx"]), "#16a34a", "HIGH", True),
         (sorted(lows, key=lambda p: p["idx"]), "#dc2626", "LOW", False),
     ):
+        # Number only pivots inside the chart window. Older pivots outside the
+        # displayed 150 candles must not consume 1/2/3 slots or hide current labels.
+        chart_pivots = [p for p in pivots if offset <= p["idx"] < offset + len(view)]
         numbered = []
         last_numbered_price = None
-        for p in pivots:
+        for p in chart_pivots:
             current_price = float(p["price"])
             if last_numbered_price is None:
                 numbered.append(p)
@@ -261,27 +264,27 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
                 numbered.append(p)
                 last_numbered_price = current_price
 
-        # Only the unfinished cycle is visible. Once node 3 exists,
-        # labels 1 and 2 from that completed cycle disappear as well.
+        # Show only the currently open 1-2 cycle. When node 3 forms,
+        # all three labels disappear; the next qualifying pivot starts at 1.
         open_nodes = len(numbered) % 3
         visible_nodes = 0
         if open_nodes:
-            for p in numbered[-open_nodes:]:
-                label = str(numbered.index(p) % 3 + 1)
+            start_idx = len(numbered) - open_nodes
+            for pos, p in enumerate(numbered[start_idx:], start=start_idx):
+                label = str(pos % 3 + 1)
                 x = p["idx"] - offset
-                if 0 <= x < len(view):
-                    ax.scatter([x], [p["price"]], s=125, marker="D", color=color,
-                               edgecolors="white", linewidths=.9, zorder=8)
-                    dy = 17 if is_high else -17
-                    ax.annotate(label, (x, p["price"]), xytext=(0, dy),
-                                textcoords="offset points", ha="center",
-                                va="bottom" if dy > 0 else "top",
-                                fontsize=16, fontweight="bold", color=color,
-                                bbox={"boxstyle":"round,pad=.22","fc":"white","ec":color,"lw":1.2,"alpha":.96},
-                                zorder=12)
-                    visible_nodes += 1
-        log.info("%s directional numbering: all_pivots=%s numbered=%s ignored=%s completed_cycles=%s open_cycle_nodes=%s visible_nodes=%s",
-                 side_name, len(pivots), len(numbered), len(pivots)-len(numbered),
+                ax.scatter([x], [p["price"]], s=125, marker="D", color=color,
+                           edgecolors="white", linewidths=1.1, zorder=8)
+                dy = 22 if is_high else -22
+                ax.annotate(label, (x, p["price"]), xytext=(0, dy),
+                            textcoords="offset points", ha="center",
+                            va="bottom" if dy > 0 else "top",
+                            fontsize=19, fontweight="bold", color=color,
+                            bbox={"boxstyle":"round,pad=.28","fc":"white","ec":color,"lw":1.5,"alpha":.98},
+                            zorder=12)
+                visible_nodes += 1
+        log.info("%s directional numbering: chart_pivots=%s numbered=%s ignored=%s completed_cycles=%s open_cycle_nodes=%s visible_nodes=%s",
+                 side_name, len(chart_pivots), len(numbered), len(chart_pivots)-len(numbered),
                  len(numbered)//3, open_nodes, visible_nodes)
     # Show ONLY the exact pre-ND1 open 1-2 structure selected as this setup's target.
     # Do not draw the latest unrelated structure as if it were the trade target.
