@@ -104,7 +104,8 @@ def analyze(label,interval,start,end,left,right):
                 anchor=pending_long["anchor"]
                 if p["price"]>anchor["price"]:
                     nd1=pending_long["nd1"]
-                    target=max(active_long,key=lambda x:x["opened_confirm"]) if active_long else None
+                    if p["price"]>nd1["price"]:
+                        target=max(active_long,key=lambda x:x["opened_confirm"]) if active_long else None
                     events.append({"direction":"LONG",
                         "nd1_pivot_time":stamp(cs[nd1["idx"]]["time"]),
                         "nd1_confirmed_time":stamp(cs[nd1["confirm"]]["time"]),
@@ -122,7 +123,11 @@ def analyze(label,interval,start,end,left,right):
                         "target_p2_price":target["p2"]["price"] if target else None,
                         "target_opened_confirm_idx":target["opened_confirm"] if target else None,
                         "p3_idx":None,"p3_confirm_idx":None,"_target":target})
-                    pending_long=None
+                        pending_long=None
+                    else:
+                        # ND2 did not make a higher low than ND1; restart the pair
+                        # from this pivot while retaining the original downtrend anchor.
+                        pending_long={"nd1":p,"anchor":anchor}
                 else:
                     pending_long=None
             if pending_long is None and seen_l:
@@ -158,7 +163,8 @@ def analyze(label,interval,start,end,left,right):
                 anchor=pending_short["anchor"]
                 if p["price"]<anchor["price"]:
                     nd1=pending_short["nd1"]
-                    target=max(active_short,key=lambda x:x["opened_confirm"]) if active_short else None
+                    if p["price"]<nd1["price"]:
+                        target=max(active_short,key=lambda x:x["opened_confirm"]) if active_short else None
                     events.append({"direction":"SHORT",
                         "nd1_pivot_time":stamp(cs[nd1["idx"]]["time"]),
                         "nd1_confirmed_time":stamp(cs[nd1["confirm"]]["time"]),
@@ -176,7 +182,11 @@ def analyze(label,interval,start,end,left,right):
                         "target_p2_price":target["p2"]["price"] if target else None,
                         "target_opened_confirm_idx":target["opened_confirm"] if target else None,
                         "p3_idx":None,"p3_confirm_idx":None,"_target":target})
-                    pending_short=None
+                        pending_short=None
+                    else:
+                        # ND2 did not make a lower high than ND1; restart the pair
+                        # from this pivot while retaining the original uptrend anchor.
+                        pending_short={"nd1":p,"anchor":anchor}
                 else:
                     pending_short=None
             if pending_short is None and seen_h:
@@ -355,9 +365,9 @@ def main():
         all_configs.append({"pivot_left":left,"pivot_right":right,"results":results})
     obj={"symbol":SYMBOL,"source":"Kraken Futures trade candles",
          "start_utc":stamp(start),"end_utc":stamp(end),
-         "comparison":"1-left/1-right versus 2-left/2-right; pivots use candle shadows (high/low).",
-         "nd_pair_definition":{"SHORT":"Two consecutive confirmed lower swing highs, both below the same preceding swing-high anchor in an established HH+HL uptrend.",
-                               "LONG":"Two consecutive confirmed higher swing lows, both above the same preceding swing-low anchor in an established LL+LH downtrend."},
+         "comparison":"1-left/1-right versus 2-left/2-right; pivots use candle shadows (high/low). ND2 must be strictly lower than ND1 for SHORT and strictly higher than ND1 for LONG.",
+         "nd_pair_definition":{"SHORT":"Two consecutive confirmed lower swing highs below the same preceding swing-high anchor in an established HH+HL uptrend, with ND2 strictly below ND1.",
+                               "LONG":"Two consecutive confirmed higher swing lows above the same preceding swing-low anchor in an established LL+LH downtrend, with ND2 strictly above ND1."},
          "entry":"Close of ND2 confirmation candle",
          "sl":{"SHORT":"Higher of ND1 and ND2 swing-high prices","LONG":"Lower of ND1 and ND2 swing-low prices"},
          "tp":{"SHORT":"Point 2 of latest still-open low 1-2 structure","LONG":"Point 2 of latest still-open high 1-2 structure"},
