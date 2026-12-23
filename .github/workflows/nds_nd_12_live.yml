@@ -1,0 +1,60 @@
+name: NDS ND1 ND2 Live M1
+on:
+  schedule:
+    - cron: "*/3 * * * *"
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "nds_nd_12_live.py"
+      - ".github/workflows/nds_nd_12_live.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nds-nd-12-live-m1
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests pandas matplotlib
+      - name: Restore signal deduplication database
+        uses: actions/cache@v4
+        with:
+          path: nds_nd_12_live.sqlite3
+          key: nds-nd-12-live-${"{"}github.ref_name${"}"}-${"{"}github.run_id${"}"}
+          restore-keys: |
+            nds-nd-12-live-${"{"}github.ref_name${"}"}-
+      - name: Run M1 ND1 ND2 monitor
+        env:
+          TELEGRAM_BOT_TOKEN: ${"{"}secrets.TELEGRAM_BOT_TOKEN${"}"}
+          TELEGRAM_CHAT_ID: ${"{"}secrets.TELEGRAM_CHAT_ID${"}"}
+        run: python -u nds_nd_12_live.py
+      - name: Save signal deduplication database
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: nds_nd_12_live.sqlite3
+          key: nds-nd-12-live-${"{"}github.ref_name${"}"}-${"{"}github.run_id${"}"}
+      - name: Upload M1 chart
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nds-nd-12-live-m1-chart
+          path: nds_nd_12_live_charts/
+          if-no-files-found: warn
+          retention-days: 7
