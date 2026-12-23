@@ -248,54 +248,49 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
                 ax.annotate(side,(x,y),xytext=(0,8 if side=="H" else -10),
                             textcoords="offset points",ha="center",fontsize=8,color=c,fontweight="bold",
                             bbox={"boxstyle":"round,pad=.12","fc":"white","ec":"none","alpha":.72})
-    # Always display every currently open 1-2 structure, independent of ND detection.
-    # Low structures (SHORT targets): red 1/2 labels.
-    # High structures (LONG targets): green 1/2 labels.
+    # Draw each visible node independently. A node 1 outside the 150-candle
+    # viewport must not hide a visible node 2 (and vice versa).
     for structures, color, label_name in (
         (short_structures, "#dc2626", "OPEN LOW 1-2"),
         (long_structures, "#16a34a", "OPEN HIGH 1-2"),
     ):
-        visible_n = 0
+        visible_structures = 0
+        visible_nodes = 0
         for st in structures:
             if st.get("p3") is not None:
                 continue
             p1, p2 = st["p1"], st.get("p2")
             x1 = p1["idx"] - offset
-            if not (0 <= x1 < len(view)):
+            x2 = p2["idx"] - offset if p2 is not None else None
+            p1_visible = 0 <= x1 < len(view)
+            p2_visible = p2 is not None and 0 <= x2 < len(view)
+            if not (p1_visible or p2_visible):
                 continue
-            visible_n += 1
-            shift = 17 + (visible_n % 3) * 12
-            if p2 is None:
-                # A new cycle starts at node 1; show it immediately.
-                ax.scatter([x1], [p1["price"]], s=145, marker="D", color=color,
-                           edgecolors="white", linewidths=1.0, zorder=8)
+            visible_structures += 1
+            shift = 17 + (visible_structures % 3) * 12
+            if p1_visible and p2_visible:
+                ax.plot([x1, x2], [p1["price"], p2["price"]],
+                        color=color, linestyle=":", linewidth=1.5, alpha=.72, zorder=6)
+            if p1_visible:
+                ax.scatter([x1], [p1["price"]], s=125, marker="D", color=color,
+                           edgecolors="white", linewidths=.9, zorder=8)
                 ax.annotate("1", (x1, p1["price"]), xytext=(0, shift),
                             textcoords="offset points", ha="center", va="bottom",
                             fontsize=16, fontweight="bold", color=color,
                             bbox={"boxstyle":"round,pad=.22","fc":"white","ec":color,"lw":1.2,"alpha":.96},
                             zorder=12)
-                continue
-            x2 = p2["idx"] - offset
-            if not (0 <= x2 < len(view)):
-                continue
-            ax.plot([x1, x2], [p1["price"], p2["price"]],
-                    color=color, linestyle=":", linewidth=1.5, alpha=.72, zorder=6)
-            ax.scatter([x1, x2], [p1["price"], p2["price"]],
-                       s=115, marker="D", color=color, edgecolors="white",
-                       linewidths=.9, zorder=8)
-            ax.annotate("1", (x1, p1["price"]), xytext=(0, shift),
-                        textcoords="offset points", ha="center", va="bottom",
-                        fontsize=16, fontweight="bold", color=color,
-                        bbox={"boxstyle":"round,pad=.22","fc":"white","ec":color,"lw":1.2,"alpha":.96},
-                        zorder=12)
-            ax.annotate("2", (x2, p2["price"]), xytext=(0, -shift),
-                        textcoords="offset points", ha="center", va="top",
-                        fontsize=13, fontweight="bold", color=color,
-                        bbox={"boxstyle":"round,pad=.22","fc":"white","ec":color,"lw":1.2,"alpha":.96},
-                        zorder=12)
-        if visible_n:
-            log.info("%s structures visible on chart: %s", label_name, visible_n)
-
+                visible_nodes += 1
+            if p2_visible:
+                ax.scatter([x2], [p2["price"]], s=125, marker="D", color=color,
+                           edgecolors="white", linewidths=.9, zorder=8)
+                ax.annotate("2", (x2, p2["price"]), xytext=(0, -shift),
+                            textcoords="offset points", ha="center", va="top",
+                            fontsize=16, fontweight="bold", color=color,
+                            bbox={"boxstyle":"round,pad=.22","fc":"white","ec":color,"lw":1.2,"alpha":.96},
+                            zorder=12)
+                visible_nodes += 1
+        log.info("%s: open_structures=%s visible_structures=%s visible_nodes=%s",
+                 label_name, len(structures), visible_structures, visible_nodes)
     # Show ONLY the exact pre-ND1 open 1-2 structure selected as this setup's target.
     # Do not draw the latest unrelated structure as if it were the trade target.
     if target:
