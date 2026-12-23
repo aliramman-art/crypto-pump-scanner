@@ -111,9 +111,7 @@ def build_open_structures(highs, lows):
 def detect_nd(df, highs, lows):
     candidates = []
 
-    # Determine the CURRENT confirmed market structure first.
-    # This prevents an old downtrend's LONG pattern from being selected
-    # while the latest confirmed structure is still HH+HL (or vice versa).
+    # Current trend is determined from the latest two confirmed swing highs/lows.
     current_up = (len(highs) >= 2 and len(lows) >= 2
                   and highs[-1]["price"] > highs[-2]["price"]
                   and lows[-1]["price"] > lows[-2]["price"])
@@ -121,58 +119,53 @@ def detect_nd(df, highs, lows):
                     and highs[-1]["price"] < highs[-2]["price"]
                     and lows[-1]["price"] < lows[-2]["price"])
 
-    # SHORT in an uptrend: ND1 is the first confirmed lower-high pivot
-    # below the trend's anchor high. ND2 must be strictly LOWER than ND1.
+    # Uptrend SHORT: anchor is ONLY the latest confirmed trend high.
+    # ND1 is the first pivot high below that anchor; ND2 must be lower than ND1.
     if current_up:
-        for anchor in highs:
-            if not trend_up(highs, lows, anchor["confirm"]):
+        anchor = highs[-1]
+        nd1 = None
+        for p in highs:
+            if p["idx"] <= anchor["idx"] or p["confirm"] >= len(df):
                 continue
-            later = [p for p in highs
-                     if p["idx"] > anchor["idx"] and p["confirm"] < len(df)]
-            nd1 = None
-            for p in later:
-                if p["price"] >= anchor["price"]:
-                    # A new/equal trend high invalidates this anchor sequence.
-                    nd1 = None
-                elif nd1 is None:
-                    nd1 = p
-                elif p["price"] < nd1["price"]:
-                    candidates.append({"direction": "SHORT", "anchor": anchor,
-                                       "nd1": nd1, "nd2": p})
-                    nd1 = None
-                # A pivot between ND1 and the anchor is not ND2.
-                # Keep the original ND1; never promote a higher pivot to ND2.
+            if p["price"] >= anchor["price"]:
+                nd1 = None
+            elif nd1 is None:
+                nd1 = p
+            elif p["price"] < nd1["price"]:
+                candidates.append({"direction": "SHORT", "anchor": anchor,
+                                   "nd1": nd1, "nd2": p})
+                nd1 = None
+            # A higher pivot that remains below the anchor is not ND2.
+            # Keep the original ND1; ND2 is accepted only when strictly lower.
 
-    # LONG in a downtrend: exact inverse. ND2 must be strictly HIGHER than ND1.
+    # Downtrend LONG: anchor is ONLY the latest confirmed trend low.
+    # ND1 is the first pivot low above that anchor; ND2 must be higher than ND1.
     if current_down:
-        for anchor in lows:
-            if not trend_down(highs, lows, anchor["confirm"]):
+        anchor = lows[-1]
+        nd1 = None
+        for p in lows:
+            if p["idx"] <= anchor["idx"] or p["confirm"] >= len(df):
                 continue
-            later = [p for p in lows
-                     if p["idx"] > anchor["idx"] and p["confirm"] < len(df)]
-            nd1 = None
-            for p in later:
-                if p["price"] <= anchor["price"]:
-                    nd1 = None
-                elif nd1 is None:
-                    nd1 = p
-                elif p["price"] > nd1["price"]:
-                    candidates.append({"direction": "LONG", "anchor": anchor,
-                                       "nd1": nd1, "nd2": p})
-                    nd1 = None
-                # A pivot between ND1 and the anchor is not ND2.
-                # Keep the original ND1; never promote a lower pivot to ND2.
+            if p["price"] <= anchor["price"]:
+                nd1 = None
+            elif nd1 is None:
+                nd1 = p
+            elif p["price"] > nd1["price"]:
+                candidates.append({"direction": "LONG", "anchor": anchor,
+                                   "nd1": nd1, "nd2": p})
+                nd1 = None
+            # A lower pivot that remains above the anchor is not ND2.
+            # Keep the original ND1; ND2 is accepted only when strictly higher.
 
     if not candidates:
         return None
     candidates.sort(key=lambda x: (x["nd2"]["confirm"], x["nd2"]["idx"]))
     setup = candidates[-1]
 
-    # Final hard validation: a SHORT's ND2 cannot be above ND1;
-    # a LONG's ND2 cannot be below ND1.
-    if setup["direction"] == "SHORT" and not setup["nd2"]["price"] < setup["nd1"]["price"]:
+    # Hard validation prevents reversed ND ordering from reaching chart or signals.
+    if setup["direction"] == "SHORT" and setup["nd2"]["price"] >= setup["nd1"]["price"]:
         return None
-    if setup["direction"] == "LONG" and not setup["nd2"]["price"] > setup["nd1"]["price"]:
+    if setup["direction"] == "LONG" and setup["nd2"]["price"] <= setup["nd1"]["price"]:
         return None
     return setup
 
