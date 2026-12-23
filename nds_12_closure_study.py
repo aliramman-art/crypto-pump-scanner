@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""NDS 1-2 closure study with explicit ND1/ND2 sequencing.
+"""NDS 1-2 closure study with exhaustive ND1/ND2 events.
 
 Pivot rule: strict 1-left/1-right wick pivots.
-For a LOW_PAIR target (two consecutive swing lows, node2 < node1):
-  anchor = last swing high after node2 and before ND1;
-  ND1 = first later swing high below anchor;
-  ND2 = next swing high below ND1.
-For a HIGH_PAIR target, the logic is mirrored with swing lows.
-A target is eligible only if it was formed before ND1 and remains unclosed
-through ND2. After ND2, compare target-node2 touch against anchor invalidation.
-This is a research study, not a trading signal.
+SHORT: a LOW_PAIR (node2 below node1) must exist before ND1 and remain
+unclosed through ND2. Anchor is the latest swing high after target node2
+and before ND1. ND1 is the first later swing high below that anchor.
+ND2 is the next later swing high below ND1. Stop = ND1; target = target node2.
+LONG is the exact mirror using HIGH_PAIR and swing lows.
+All eligible ND sequences in the sample are recorded. Same-candle target/stop
+touches are classified as ambiguous. Research only; not a trading signal.
 """
 import os, time, json, logging
 from datetime import datetime, timezone
@@ -21,12 +20,13 @@ import pandas as pd
 BASE = "https://futures.kraken.com/api/charts/v1/trade"
 MARKETS = {"GOLD": "PF_XAUUSD", "BTC": "PF_XBTUSD"}
 TIMEFRAMES = {"M1": "1min", "M5": "5min", "M15": "15min", "H1": "1h"}
+MINUTES = {"M1": 1, "M5": 5, "M15": 15, "H1": 60}
 DAYS = int(os.getenv("LOOKBACK_DAYS", "30"))
 OUT = Path("nds_12_closure_study")
 OUT.mkdir(exist_ok=True)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 S = requests.Session()
-S.headers["User-Agent"] = "NDS-12-Closure-Study/2.0"
+S.headers["User-Agent"] = "NDS-12-Closure-Study/3.0"
 
 def fetch_m1(symbol):
     end = int(datetime.now(timezone.utc).timestamp())
@@ -79,9 +79,9 @@ def pct(a,b):
 def basic_pairs(df, market, tf):
     ps=pivots(df); result=[]
     highs=[p for p in ps if p["kind"]=="H"]; lows=[p for p in ps if p["kind"]=="L"]
-    for side, seq, opp, valid in [
-        ("LOW_PAIR",lows,highs,lambda a,b:b["price"]<a["price"]),
-        ("HIGH_PAIR",highs,lows,lambda a,b:b["price"]>a["price"])
+    for side, seq, valid in [
+        ("LOW_PAIR",lows,lambda a,b:b["price"]<a["price"]),
+        ("HIGH_PAIR",highs,lambda a,b:b["price"]>a["price"])
     ]:
         for j in range(1,len(seq)):
             a,b=seq[j-1],seq[j]
@@ -98,50 +98,69 @@ def basic_pairs(df, market, tf):
     return result
 
 def exact_nd_events(df, market, tf):
-    ps=pivots(df); highs=[p for p in ps if p["kind"]=="H"]; lows=[p for p in ps if p["kind"]=="L"]
+    ps=pivots(df)
+    highs=[p for p in ps if p["kind"]=="H"]
+    lows=[p for p in ps if p["kind"]=="L"]
     rows=[]
+    # Enumerate each possible ND1/ND2 pair from each anchor. Then attach the
+    # most recent eligible pre-ND1 target pair that was still open at ND2.
     for side, targets, anchors in [("SHORT",lows,highs),("LONG",highs,lows)]:
         pair_type="LOW_PAIR" if side=="SHORT" else "HIGH_PAIR"
         pair_ok=(lambda a,b:b["price"]<a["price"]) if side=="SHORT" else (lambda a,b:b["price"]>a["price"])
         nd_ok=(lambda a,b:b["price"]<a["price"]) if side=="SHORT" else (lambda a,b:b["price"]>a["price"])
-        # Linear scan of the opposing pivots avoids repeatedly rebuilding large suffixes.
-        for j in range(1,len(targets)):
-            n1,n2=targets[j-1],targets[j]
-            if not pair_ok(n1,n2): continue
-            after=[p for p in anchors if p["i"]>n2["i"]]
-            if len(after)<2: continue
-            anchor=nd1=nd2=None
-            for k in range(len(after)-1):
-                candidate, following=after[k],after[k+1]
-                if nd_ok(candidate,following):
-                    anchor,nd1=candidate,following
-                    nd2=next((p for p in after[k+2:] if nd_ok(nd1,p)),None)
-                    if nd2 is not None: break
-            if anchor is None or nd2 is None: continue
-            # The target structure must remain open until ND2 confirmation.
-            invalid=[p for p in targets if n2["i"]<p["i"]<=nd2["i"] and
-                (p["price"]<n2["price"] if side=="SHORT" else p["price"]>n2["price"])]
-            if invalid: continue
-            post=df.iloc[nd2["i"]+1:]
-            if post.empty: continue
+        seen=set()
+        for ai, anchor in enumerate(anchors):
+            later=[p for p in anchors[ai+1:]]
+            nd1=next((p for p in later if nd_ok(anchor,p)),None)
+            if nd1 is None: continue
+            nd2=next((p for p in anchors if p["i"]>nd1["i"] and nd_ok(nd1,p)),None)
+            if nd2 is None: continue
+            key=(anchor["i"],nd1["i"],nd2["i"])
+            if key in seen: continue
+            # Only the latest anchor preceding ND1 can define this sequence.
+            eligible_pairs=[]
+            for j in range(1,len(targets)):
+                n1,n2=targets[j-1],targets[j]
+                if not pair_ok(n1,n2) or not (n2["i"]<nd1["i"]): continue
+                intervening=[p for p in targets if n2["i"]<p["i"]<=nd2["i"] and
+                    (p["price"]<n2["price"] if side=="SHORT" else p["price"]>n2["price"])]
+                if intervening: continue
+                eligible_anchors=[p for p in anchors if n2["i"]<p["i"]<nd1["i"]]
+                if not eligible_anchors: continue
+                latest_anchor=max(eligible_anchors,key=lambda p:p["i"])
+                if latest_anchor["i"]!=anchor["i"]: continue
+                eligible_pairs.append((n2["i"],n1,n2))
+            if not eligible_pairs: continue
+            _,n1,n2=max(eligible_pairs,key=lambda x:x[0])
+            # ND1 is the stop. If price has already crossed it after the ND1
+            # pivot and before ND2 is confirmed, the setup never becomes valid.
+            between=df.iloc[nd1["i"]+1:nd2["i"]+1]
+            pre_entry_stop=(between["high"]>=nd1["price"]).any() if side=="SHORT" else (between["low"]<=nd1["price"]).any()
+            if pre_entry_stop: continue
+            # Enter after ND2 pivot confirmation (one right-hand candle).
+            entry_i=nd2["i"]+1
+            if entry_i>=len(df): continue
+            post=df.iloc[entry_i:]
             if side=="SHORT":
                 target_hits=post[post["low"]<=n2["price"]]
-                anchor_hits=post[post["high"]>anchor["price"]]
+                stop_hits=post[post["high"]>=nd1["price"]]
             else:
                 target_hits=post[post["high"]>=n2["price"]]
-                anchor_hits=post[post["low"]<anchor["price"]]
+                stop_hits=post[post["low"]<=nd1["price"]]
             th=target_hits.index[0] if len(target_hits) else None
-            ah=anchor_hits.index[0] if len(anchor_hits) else None
-            if th is not None and ah is not None and th==ah:
+            sh=stop_hits.index[0] if len(stop_hits) else None
+            if th is not None and sh is not None and th==sh:
                 outcome="AMBIGUOUS_SAME_CANDLE"; outcome_time=th
-            elif th is not None and (ah is None or th<ah):
-                outcome="TARGET_NODE2_REACHED_FIRST"; outcome_time=th
-            elif ah is not None:
-                outcome="ANCHOR_BROKEN_ND_FAILED_FIRST"; outcome_time=ah
+            elif th is not None and (sh is None or th<sh):
+                outcome="TARGET_NODE2_FIRST"; outcome_time=th
+            elif sh is not None:
+                outcome="STOP_ND1_FIRST"; outcome_time=sh
             else:
                 outcome="UNRESOLVED_AT_SAMPLE_END"; outcome_time=None
-            end_idx=df.index.get_loc(outcome_time) if outcome_time is not None else len(df)-1
-            bars_elapsed=end_idx-nd2["i"]
+            end_i=df.index.get_loc(outcome_time) if outcome_time is not None else len(df)-1
+            bars_elapsed=end_i-entry_i
+            stop_distance=abs(pct(nd2["price"],nd1["price"]))
+            target_distance=abs(pct(nd2["price"],n2["price"]))
             rows.append({
                 "market":market,"timeframe":tf,"direction":side,"target_structure":pair_type,
                 "target_node1_time":n1["time"].isoformat(),"target_node1":n1["price"],
@@ -149,15 +168,31 @@ def exact_nd_events(df, market, tf):
                 "anchor_time":anchor["time"].isoformat(),"anchor_price":anchor["price"],
                 "nd1_time":nd1["time"].isoformat(),"nd1_price":nd1["price"],
                 "nd2_time":nd2["time"].isoformat(),"nd2_price":nd2["price"],
+                "entry_confirmation_time":df.index[entry_i].isoformat(),
+                "stop_price_nd1":nd1["price"],"target_price_node2":n2["price"],
                 "target_open_at_nd1_nd2":True,"outcome":outcome,
                 "outcome_time":outcome_time.isoformat() if outcome_time is not None else "",
-                "bars_from_nd2_to_outcome":int(bars_elapsed),
-                "minutes_from_nd2_to_outcome":round(bars_elapsed*({"M1":1,"M5":5,"M15":15,"H1":60}[tf]),2),
-                "target_distance_pct_from_nd2":round(pct(nd2["price"],n2["price"]),4),
-                "anchor_distance_pct_from_nd2":round(pct(nd2["price"],anchor["price"]),4),
+                "bars_from_entry_to_outcome":int(bars_elapsed),
+                "minutes_from_entry_to_outcome":round(bars_elapsed*MINUTES[tf],2),
+                "target_distance_pct_from_entry":round(target_distance,4),
+                "stop_distance_pct_from_entry":round(stop_distance,4),
                 "sample_end":df.index[-1].isoformat()})
-            break
+            seen.add(key)
     return rows
+
+def summarize(exact):
+    cols=["market","timeframe","direction","events","target_first","stop_first","ambiguous","unresolved","target_first_pct","median_bars_to_outcome"]
+    if exact.empty: return pd.DataFrame(columns=cols)
+    summary=exact.groupby(["market","timeframe","direction"]).agg(
+        events=("outcome","count"),
+        target_first=("outcome",lambda s:int((s=="TARGET_NODE2_FIRST").sum())),
+        stop_first=("outcome",lambda s:int((s=="STOP_ND1_FIRST").sum())),
+        ambiguous=("outcome",lambda s:int((s=="AMBIGUOUS_SAME_CANDLE").sum())),
+        unresolved=("outcome",lambda s:int((s=="UNRESOLVED_AT_SAMPLE_END").sum())),
+        median_bars_to_outcome=("bars_from_entry_to_outcome","median")).reset_index()
+    summary["target_first_pct"]=(summary["target_first"]/summary["events"]*100).round(2)
+    summary["median_bars_to_outcome"]=summary["median_bars_to_outcome"].round(1)
+    return summary
 
 def main():
     all_basic=[]; all_exact=[]
@@ -169,7 +204,7 @@ def main():
             frame=resample(m1,rule)
             b=basic_pairs(frame,market,tf); e=exact_nd_events(frame,market,tf)
             all_basic.extend(b); all_exact.extend(e)
-            logging.info("%s %s: %s basic pairs | %s exact ND sequences",market,tf,len(b),len(e))
+            logging.info("%s %s: %s basic pairs | %s valid ND sequences",market,tf,len(b),len(e))
     basic=pd.DataFrame(all_basic); exact=pd.DataFrame(all_exact)
     basic.to_csv(OUT/"all_structures.csv",index=False)
     if basic.empty:
@@ -182,32 +217,31 @@ def main():
         basic_summary["closed_pct"]=(basic_summary["closed"]/basic_summary["total"]*100).round(2)
     basic_summary.to_csv(OUT/"summary.csv",index=False)
     exact.to_csv(OUT/"exact_nd_events.csv",index=False)
-    if exact.empty:
-        exact_summary=pd.DataFrame(columns=["market","timeframe","direction","events","target_first","anchor_break_first","ambiguous","unresolved","target_first_pct","median_bars_to_outcome"])
-    else:
-        exact_summary=exact.groupby(["market","timeframe","direction"]).agg(
-            events=("outcome","count"),
-            target_first=("outcome",lambda s:int((s=="TARGET_NODE2_REACHED_FIRST").sum())),
-            anchor_break_first=("outcome",lambda s:int((s=="ANCHOR_BROKEN_ND_FAILED_FIRST").sum())),
-            ambiguous=("outcome",lambda s:int((s=="AMBIGUOUS_SAME_CANDLE").sum())),
-            unresolved=("outcome",lambda s:int((s=="UNRESOLVED_AT_SAMPLE_END").sum())),
-            median_bars_to_outcome=("bars_from_nd2_to_outcome","median")).reset_index()
-        exact_summary["target_first_pct"]=(exact_summary["target_first"]/exact_summary["events"]*100).round(2)
-        exact_summary["anchor_break_first_pct"]=(exact_summary["anchor_break_first"]/exact_summary["events"]*100).round(2)
-        exact_summary["median_bars_to_outcome"]=exact_summary["median_bars_to_outcome"].round(1)
+    exact_summary=summarize(exact)
     exact_summary.to_csv(OUT/"exact_nd_summary.csv",index=False)
+    totals={
+      "events":int(len(exact)),
+      "target_first":int((exact["outcome"]=="TARGET_NODE2_FIRST").sum()) if not exact.empty else 0,
+      "stop_first":int((exact["outcome"]=="STOP_ND1_FIRST").sum()) if not exact.empty else 0,
+      "ambiguous":int((exact["outcome"]=="AMBIGUOUS_SAME_CANDLE").sum()) if not exact.empty else 0,
+      "unresolved":int((exact["outcome"]=="UNRESOLVED_AT_SAMPLE_END").sum()) if not exact.empty else 0}
+    totals["target_first_pct_excluding_unresolved"] = round(
+      totals["target_first"]/(totals["target_first"]+totals["stop_first"]+totals["ambiguous"])*100,2
+    ) if totals["target_first"]+totals["stop_first"]+totals["ambiguous"] else None
     report={"generated_utc":datetime.now(timezone.utc).isoformat(),"lookback_days":DAYS,
       "markets":MARKETS,"timeframes":list(TIMEFRAMES),
       "pivot_rule":"strict 1-left/1-right wick pivot",
-      "exact_nd_definition":"SHORT: latest swing-high anchor after target LOW_PAIR; ND1 is first later lower swing high; ND2 is next lower swing high. LONG is mirrored using swing lows and target HIGH_PAIR. Target pair must predate ND1 and remain unclosed through ND2.",
-      "post_nd2_outcomes":"First bar touching target node2 versus first bar breaking anchor; same-bar cases are ambiguous.",
+      "sequence_rule":"All unique valid ND1/ND2 sequences are enumerated. The latest eligible 1-2 target pair before ND1 must remain unclosed through ND2.",
+      "trade_rule":"Entry after ND2 pivot confirmation; stop exactly at ND1 price; target exactly at node2 of the saved pre-ND1 open pair. If ND1 is crossed before entry, discard the setup.",
+      "outcome_rule":"After entry, first candle touching target node2 or stop ND1 decides outcome. If both are touched in the same candle, classify as ambiguous.",
       "basic_structure_count":len(basic),"exact_nd_sequence_count":len(exact),
-      "exact_nd_summary":exact_summary.to_dict(orient="records")}
+      "overall_outcomes":totals,"exact_nd_summary":exact_summary.to_dict(orient="records")}
     (OUT/"report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2,default=str),encoding="utf-8")
-    print("\n=== NDS EXACT 1-2 / ND1-ND2 STUDY ===")
-    print(f"Period: last {DAYS} days | Basic structures: {len(basic)} | Exact ND sequences: {len(exact)}")
-    print("\n-- Exact ND outcomes --")
-    print(exact_summary.to_string(index=False) if not exact_summary.empty else "No exact ND1/ND2 sequences found.")
+    print("\n=== NDS EXACT 1-2 / ND1-ND2 STUDY v3 ===")
+    print(f"Period: last {DAYS} days | Basic structures: {len(basic)} | All valid ND sequences: {len(exact)}")
+    print("\n-- Outcomes: TP=node2, SL=ND1 --")
+    print(json.dumps(totals,ensure_ascii=False,indent=2))
+    print(exact_summary.to_string(index=False) if not exact_summary.empty else "No valid ND1/ND2 sequences found.")
     print("\nFiles saved to",OUT)
 
 if __name__=="__main__":
