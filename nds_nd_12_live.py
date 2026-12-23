@@ -359,13 +359,13 @@ def main():
             side, entry, sl, tp = active_trade
             sl_pct, tp_pct = risk_reward_pcts(side, entry, sl, tp)
             pnl_text = f"{current_pnl:+.2f}%"
-            report=(f"📊 <b>NDS PERFORMANCE | {SYMBOL} | M1</b>\\n"
-                    f"🔹 جهت: <b>{'LONG 🟢' if side == 'LONG' else 'SHORT 🔴'}</b>\\n"
-                    f"🛑 حد ضرر: {price(sl)} ({sl_pct:.2f}%)\\n"
-                    f"🎯 حد سود: {price(tp)} ({tp_pct:.2f}%)\\n"
-                    f"📍 نقطه ورود: {price(entry)}\\n"
-                    f"💹 سود/زیان فعلی: <b>{pnl_text}</b>\\n"
-                    f"🔢 تعداد معاملات: {total_trades} (بسته‌شده: {closed_trades})\\n"
+            report=(f"📊 <b>NDS PERFORMANCE | {SYMBOL} | M1</b>\n"
+                    f"🔹 جهت: <b>{'LONG 🟢' if side == 'LONG' else 'SHORT 🔴'}</b>\n"
+                    f"🛑 حد ضرر: {price(sl)} ({sl_pct:.2f}%)\n"
+                    f"🎯 حد سود: {price(tp)} ({tp_pct:.2f}%)\n"
+                    f"📍 نقطه ورود: {price(entry)}\n"
+                    f"💹 سود/زیان فعلی: <b>{pnl_text}</b>\n"
+                    f"🔢 تعداد معاملات: {total_trades} (بسته‌شده: {closed_trades})\n"
                     f"🏆 وین‌ریت: <b>{win_rate:.1f}%</b>")
         elif setup and target:
             side=setup["direction"]
@@ -373,27 +373,27 @@ def main():
             sl=float(setup["nd1"]["price"])
             tp=float(target["p2"]["price"])
             sl_pct,tp_pct=risk_reward_pcts(side,entry,sl,tp)
-            report=(f"📊 <b>NDS SETUP | {SYMBOL} | M1</b>\\n"
-                    f"🔹 جهت: <b>{'LONG 🟢' if side == 'LONG' else 'SHORT 🔴'}</b>\\n"
-                    f"🛑 حد ضرر: {price(sl)} ({sl_pct:.2f}%)\\n"
-                    f"🎯 حد سود: {price(tp)} ({tp_pct:.2f}%)\\n"
-                    f"📍 نقطه ورود: {price(entry)}\\n"
-                    f"💹 سود/زیان فعلی: بدون معامله باز\\n"
-                    f"🔢 تعداد معاملات: {total_trades}\\n"
+            report=(f"📊 <b>NDS SETUP | {SYMBOL} | M1</b>\n"
+                    f"🔹 جهت: <b>{'LONG 🟢' if side == 'LONG' else 'SHORT 🔴'}</b>\n"
+                    f"🛑 حد ضرر: {price(sl)} ({sl_pct:.2f}%)\n"
+                    f"🎯 حد سود: {price(tp)} ({tp_pct:.2f}%)\n"
+                    f"📍 نقطه ورود: {price(entry)}\n"
+                    f"💹 سود/زیان فعلی: بدون معامله باز\n"
+                    f"🔢 تعداد معاملات: {total_trades}\n"
                     f"🏆 وین‌ریت: <b>{win_rate:.1f}%</b>")
         else:
-            report=(f"📊 <b>NDS PERFORMANCE | {SYMBOL} | M1</b>\\n"
-                    f"وضعیت: <b>بدون معامله باز</b>\\n"
-                    f"💹 سود/زیان فعلی: --\\n"
-                    f"🔢 تعداد معاملات: {total_trades} (بسته‌شده: {closed_trades})\\n"
+            report=(f"📊 <b>NDS PERFORMANCE | {SYMBOL} | M1</b>\n"
+                    f"وضعیت: <b>بدون معامله باز</b>\n"
+                    f"💹 سود/زیان فعلی: --\n"
+                    f"🔢 تعداد معاملات: {total_trades} (بسته‌شده: {closed_trades})\n"
                     f"🏆 وین‌ریت: <b>{win_rate:.1f}%</b>")
             if setup and not target:
-                report += "\\n🚫 ستاپ رد شد: هدف معتبر 1-2 قبل از ND1 وجود ندارد."
+                report += "\n🚫 ستاپ رد شد: هدف معتبر 1-2 قبل از ND1 وجود ندارد."
             else:
-                report += f"\\nآخرین قیمت: {price(last)}"
+                report += f"\nآخرین قیمت: {price(last)}"
 
         if signal:
-            report += "\\n\\n🚨 <b>سیگنال کاغذی جدید ثبت شد</b>"
+            report += "\n\n🚨 <b>سیگنال کاغذی جدید ثبت شد</b>"
 
         print("\n" + report.replace("<b>","").replace("</b>",""), flush=True)
         try:
