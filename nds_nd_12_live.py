@@ -148,12 +148,13 @@ def detect_nd(df, highs, lows):
     candidates.sort(key=lambda x: (x["nd2"]["confirm"], x["nd2"]["idx"]))
     return candidates[-1]
 
-def latest_open_target(structures, nd2_confirm):
-    # A structure remains open at entry if point 3 was not yet confirmed then.
-    open_now = [s for s in structures
-                if s["p2"]["confirm"] <= nd2_confirm
+def latest_open_target(structures, nd1_confirm, nd2_confirm):
+    # The target 1-2 must already exist before ND1 and remain open through ND2.
+    # A later point-3 confirmation invalidates it, even if it happens after ND1.
+    eligible = [s for s in structures
+                if s["p2"]["confirm"] < nd1_confirm
                 and (s["p3"] is None or s["p3"]["confirm"] > nd2_confirm)]
-    return max(open_now, key=lambda s: s["p2"]["confirm"]) if open_now else None
+    return max(eligible, key=lambda s: s["p2"]["confirm"]) if eligible else None
 
 def make_chart(df, highs, lows, setup, short_structures, long_structures):
     view_start = max(0, len(df)-CHART_BARS)
@@ -240,9 +241,9 @@ def main():
         target=None
         if setup:
             structures=short_structures if setup["direction"]=="SHORT" else long_structures
-            target=latest_open_target(structures,setup["nd2"]["confirm"])
+            target=latest_open_target(structures,setup["nd1"]["confirm"],setup["nd2"]["confirm"])
             entry=float(df.iloc[setup["nd2"]["confirm"]]["close"])
-            sl=max(setup["nd1"]["price"],setup["nd2"]["price"]) if setup["direction"]=="SHORT" else min(setup["nd1"]["price"],setup["nd2"]["price"])
+            sl=float(setup["nd1"]["price"])
             tp=float(target["p2"]["price"]) if target else None
             key=f"{setup['direction']}|{setup['nd1']['time'].isoformat()}|{setup['nd2']['time'].isoformat()}"
             row=con.execute("SELECT 1 FROM sent_signals WHERE event_key=?",(key,)).fetchone()
@@ -264,7 +265,7 @@ def main():
                     f"ND1: {price(setup['nd1']['price'])} | {setup['nd1']['time']}\n"
                     f"ND2: {price(setup['nd2']['price'])} | {setup['nd2']['time']}\n"
                     f"Entry (ND2 confirm close): {price(df.iloc[setup['nd2']['confirm']]['close'])}\n"
-                    f"SL: {price(max(setup['nd1']['price'],setup['nd2']['price']) if side=='SHORT' else min(setup['nd1']['price'],setup['nd2']['price']))}\n"
+                    f"SL (exact ND1): {price(setup['nd1']['price'])}\n"
                     f"TP (latest open 1-2 point 2): {target_text}\n"
                     f"Last: {price(last)}\n"
                     f"Pivot: wick high/low, 1 left + 1 right")
@@ -278,8 +279,12 @@ def main():
             report += (f"\n\n🚨 <b>NEW PAPER SIGNAL: {setup['direction']}</b>\n"
                        f"Entry: {price(entry)} | SL: {price(sl)} | TP: {price(tp)}\n"
                        f"Signal only; no live orders.")
-        tg_message(report)
-        tg_photo(chart,f"NDS ND1/ND2 M1 | {SYMBOL} | 1/1 wick pivots | 1-2 + ND nodes")
+        print("\\n" + report.replace("<b>","").replace("</b>",""), flush=True)
+        try:
+            tg_message(report)
+            tg_photo(chart,f"NDS ND1/ND2 M1 | {SYMBOL} | 1/1 wick pivots | 1-2 + ND nodes")
+        except Exception as exc:
+            log.exception("Telegram delivery failed; scan and chart generation remain successful: %s", exc)
         log.info("Scan complete: candles=%s highs=%s lows=%s new_signal=%s",len(df),len(highs),len(lows),bool(signal))
     finally:
         con.close()
