@@ -48,18 +48,18 @@ def get_candles(interval,start,end):
     if not out: raise RuntimeError(f"No {interval} candles returned")
     return out
 
-def pivots(cs,side):
+def pivots(cs,side,left,right):
     vals=[c["high"] if side=="high" else c["low"] for c in cs]
     out=[]
-    for i in range(LEFT,len(vals)-RIGHT):
-        left,right=vals[i-LEFT:i],vals[i+1:i+RIGHT+1]
-        ok=(vals[i]>max(left) and vals[i]>=max(right)) if side=="high" else (vals[i]<min(left) and vals[i]<=min(right))
-        if ok: out.append({"idx":i,"price":vals[i],"confirm":i+RIGHT,"time":cs[i]["time"],"confirm_time":cs[i+RIGHT]["time"]})
+    for i in range(left,len(vals)-right):
+        left_vals,right_vals=vals[i-left:i],vals[i+1:i+right+1]
+        ok=(vals[i]>max(left_vals) and vals[i]>=max(right_vals)) if side=="high" else (vals[i]<min(left_vals) and vals[i]<=min(right_vals))
+        if ok: out.append({"idx":i,"price":vals[i],"confirm":i+right,"time":cs[i]["time"],"confirm_time":cs[i+RIGHT]["time"]})
     return out
 
-def analyze(label,interval,start,end):
+def analyze(label,interval,start,end,left,right):
     cs=get_candles(interval,start,end)
-    hs,ls=pivots(cs,"high"),pivots(cs,"low")
+    hs,ls=pivots(cs,"high",left,right),pivots(cs,"low",left,right)
     by_confirm=defaultdict(lambda: {"L":[],"H":[]})
     for p in ls: by_confirm[p["confirm"]]["L"].append(p)
     for p in hs: by_confirm[p["confirm"]]["H"].append(p)
@@ -321,7 +321,7 @@ def analyze(label,interval,start,end):
         }
 
     for e in events: e.pop("_target",None)
-    return {"timeframe":label,"interval":interval,"candles":len(cs),
+    return {"timeframe":label,"interval":interval,"pivot_left":left,"pivot_right":right,"high_pivots":len(hs),"low_pivots":len(ls),"candles":len(cs),
         "first_candle":stamp(cs[0]["time"]),"last_candle":stamp(cs[-1]["time"]),
         "nd1_short_count":nd1_short,"nd1_long_count":nd1_long,
         "short":side_stats("SHORT"),"long":side_stats("LONG"),
@@ -343,13 +343,19 @@ def main():
     end_dt=datetime.now(timezone.utc).replace(second=0,microsecond=0)
     start_dt=end_dt-timedelta(days=30)
     start,end=int(start_dt.timestamp()),int(end_dt.timestamp())
-    results=[]
-    for label,interval in FRAMES.items():
-        print(f"Downloading/analyzing {SYMBOL} {label} ...",flush=True)
-        r=analyze(label,interval,start,end); results.append(r)
-        print(f"{label}: SHORT={r['short']} | LONG={r['long']} | net={r['sum_net_pct']}% | compounded={r['compounded_net_pct']}%",flush=True)
-    obj={"symbol":SYMBOL,"source":"Kraken Futures trade candles","start_utc":stamp(start),"end_utc":stamp(end),
-         "pivot_left":LEFT,"pivot_right":RIGHT,
+    configurations=[(1,1),(2,2)]
+    all_configs=[]
+    for left,right in configurations:
+        results=[]
+        print(f"\n===== PIVOT {left}/{right} =====",flush=True)
+        for label,interval in FRAMES.items():
+            print(f"Downloading/analyzing {SYMBOL} {label} pivot {left}/{right} ...",flush=True)
+            r=analyze(label,interval,start,end,left,right); results.append(r)
+            print(f"{label} {left}/{right}: SHORT={r['short']} | LONG={r['long']} | net={r['sum_net_pct']}% | compounded={r['compounded_net_pct']}%",flush=True)
+        all_configs.append({"pivot_left":left,"pivot_right":right,"results":results})
+    obj={"symbol":SYMBOL,"source":"Kraken Futures trade candles",
+         "start_utc":stamp(start),"end_utc":stamp(end),
+         "comparison":"1-left/1-right versus 2-left/2-right; pivots use candle shadows (high/low).",
          "nd_pair_definition":{"SHORT":"Two consecutive confirmed lower swing highs, both below the same preceding swing-high anchor in an established HH+HL uptrend.",
                                "LONG":"Two consecutive confirmed higher swing lows, both above the same preceding swing-low anchor in an established LL+LH downtrend."},
          "entry":"Close of ND2 confirmation candle",
@@ -358,43 +364,39 @@ def main():
          "evaluation":"From candle after ND2 confirmation through point-3 pivot candle; if SL and TP are both touched in one candle, count SL first.",
          "invalid_definitions":{"SHORT":"SL must be above entry and TP below entry.","LONG":"SL must be below entry and TP above entry."},
          "net_return":"Equal notional per trade for sum; sequential full-equity reinvestment for compounded. Fees, spread and slippage excluded.",
-         "results":results}
+         "configurations":all_configs}
     (OUT/"results.json").write_text(json.dumps(obj,indent=2),encoding="utf-8")
-    lines=["# NDS Two-ND Bidirectional Backtest",f"- Symbol: {SYMBOL} (Kraken Futures)",
-      f"- Period: {stamp(start)} to {stamp(end)}",f"- Timeframes: {', '.join(FRAMES)}",
-      "- SHORT: two lower highs below same anchor in HH+HL; SL higher ND; TP point 2 of latest open low 1-2.",
-      "- LONG: two higher lows above same anchor in LL+LH; SL lower ND; TP point 2 of latest open high 1-2.",
-      "- Entry is ND2 confirmation candle close; pivots use 2 left/2 right candles.",
-      "- Outcomes distinguish missing open 1-2, unresolved point 3, invalid entry/SL/TP geometry, and no barrier hit.",
-      "- If SL and TP touch in the same candle, SL is counted first. Fees/spread/slippage excluded.","",
-      "| TF | SHORT pairs | S wins/losses | S invalid | S no 1-2 / unresolved | LONG pairs | L wins/losses | L invalid | L no 1-2 / unresolved | Total net | Compounded |",
-      "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
-    for r in results:
-        s,l=r["short"],r["long"]
-        lines.append(f"| {r['timeframe']} | {s['pairs']} | {s['wins']}/{s['losses']} | {s['invalid_levels']} | {s['no_open_12']}/{s['p3_unresolved']} | {l['pairs']} | {l['wins']}/{l['losses']} | {l['invalid_levels']} | {l['no_open_12']}/{l['p3_unresolved']} | {r['sum_net_pct']}% | {r['compounded_net_pct']}% |")
-    lines += ["","## Invalid-level reasons (independent counts; a trade can appear in both SL and TP categories)",""]
-    for r in results:
-        lines.append(f"- {r['timeframe']}: {json.dumps(r['invalid_reasons'],ensure_ascii=False)}")
-    lines += ["","## P3 timing diagnostics",""]
-    for r in results:
-        lines.append(f"- {r['timeframe']}: {json.dumps(r['p3_diagnostics'],ensure_ascii=False)}")
-    lines += ["","## Target 1-2 structure diagnostics",""]
-    for r in results:
-        lines.append(f"- {r['timeframe']}: {json.dumps(r['target_structure_diagnostics'],ensure_ascii=False)}")
-    lines += ["","## Target 1-2 validity scenario comparison",
-      "| TF | Scenario | Included | Excluded closed | Wins/Losses | Win rate | No hit | P3 unresolved | Invalid | Net % | Compounded % |",
-      "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
-    for r in results:
-        for name, st in r["target_validity_scenarios"].items():
-            lines.append(f"| {r['timeframe']} | {name} | {st['included']} | {st['excluded_target_closed']} | {st['wins']}/{st['losses']} | {st['win_rate_pct']}% | {st['no_hit']} | {st['p3_unresolved']} | {st['invalid_levels']} | {st['sum_net_pct']}% | {st['compounded_net_pct']}% |")
-            lines.append(f"| {r['timeframe']} | {name} SHORT | - | - | {st['short']['wins']}/{st['short']['losses']} | {st['short']['win_rate_pct']}% | - | - | - | {st['short']['sum_net_pct']}% | - |")
-            lines.append(f"| {r['timeframe']} | {name} LONG | - | - | {st['long']['wins']}/{st['long']['losses']} | {st['long']['win_rate_pct']}% | - | - | - | {st['long']['sum_net_pct']}% | - |")
-    lines += ["","## Trade details",""]
-    for r in results:
-        lines += [f"### {r['timeframe']}",""]
-        for e in r["events"]:
-            lines.append(f"- {e['direction']} ND1={e['nd1_price']} ND2={e['nd2_price']} anchor={e['anchor_price']} entry={e['entry_price']} SL={e['sl']} TP={e['tp']} outcome={e['outcome']} reason={e.get('invalid_reason')} p3_status={e.get('p3_status')} target_p2_age={e.get('target_p2_age_bars_at_entry')} return={e.get('net_return_pct')}")
-        lines.append("")
+    lines=["# NDS Two-ND Pivot Sensitivity Backtest",f"- Symbol: {SYMBOL} (Kraken Futures)",
+      f"- Period: {stamp(start)} to {stamp(end)}","- Both configurations use High/Low wicks for pivots.",
+      "- 1/1 confirms a pivot after one right candle; 2/2 confirms after two right candles.",
+      "- All ND, open 1-2 target, entry, SL, TP and outcome rules are otherwise unchanged.",
+      "- Entry is ND2 confirmation candle close; SL/TP both touched in one candle counts as SL.",
+      "- Fees/spread/slippage excluded.",""]
+    for cfg in all_configs:
+        left,right=cfg["pivot_left"],cfg["pivot_right"]
+        lines += [f"## Pivot {left}/{right}","",
+          "| TF | High pivots | Low pivots | SHORT pairs | S wins/losses | S invalid | S no 1-2 / unresolved | LONG pairs | L wins/losses | L invalid | L no 1-2 / unresolved | Net | Compounded |",
+          "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+        for r in cfg["results"]:
+            s,l=r["short"],r["long"]
+            lines.append(f"| {r['timeframe']} | {r['high_pivots']} | {r['low_pivots']} | {s['pairs']} | {s['wins']}/{s['losses']} | {s['invalid_levels']} | {s['no_open_12']}/{s['p3_unresolved']} | {l['pairs']} | {l['wins']}/{l['losses']} | {l['invalid_levels']} | {l['no_open_12']}/{l['p3_unresolved']} | {r['sum_net_pct']}% | {r['compounded_net_pct']}% |")
+        lines += ["","### Target 1-2 validity scenarios","",
+          "| TF | Scenario | Included | Excluded closed | Wins/Losses | Win rate | No hit | P3 unresolved | Invalid | Net % | Compounded % |",
+          "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+        for r in cfg["results"]:
+            for name,st in r["target_validity_scenarios"].items():
+                lines.append(f"| {r['timeframe']} | {name} | {st['included']} | {st['excluded_target_closed']} | {st['wins']}/{st['losses']} | {st['win_rate_pct']}% | {st['no_hit']} | {st['p3_unresolved']} | {st['invalid_levels']} | {st['sum_net_pct']}% | {st['compounded_net_pct']}% |")
+        lines += ["","### Diagnostics",""]
+        for r in cfg["results"]:
+            lines.append(f"- {r['timeframe']} invalid reasons: {json.dumps(r['invalid_reasons'],ensure_ascii=False)}")
+            lines.append(f"- {r['timeframe']} P3 timing: {json.dumps(r['p3_diagnostics'],ensure_ascii=False)}")
+            lines.append(f"- {r['timeframe']} target structure: {json.dumps(r['target_structure_diagnostics'],ensure_ascii=False)}")
+        lines += ["","### Trade details",""]
+        for r in cfg["results"]:
+            lines += [f"#### {r['timeframe']}",""]
+            for e in r["events"]:
+                lines.append(f"- {e['direction']} ND1={e['nd1_price']} ND2={e['nd2_price']} anchor={e['anchor_price']} entry={e['entry_price']} SL={e['sl']} TP={e['tp']} outcome={e['outcome']} reason={e.get('invalid_reason')} p3_status={e.get('p3_status')} target_p2_age={e.get('target_p2_age_bars_at_entry')} return={e.get('net_return_pct')}")
+            lines.append("")
     report="\n".join(lines)
     (OUT/"report.md").write_text(report,encoding="utf-8")
     print("\n"+report,flush=True)
