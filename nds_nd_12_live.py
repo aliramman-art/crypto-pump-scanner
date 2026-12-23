@@ -436,9 +436,25 @@ def update_paper_trades(con, df):
                 break
     con.commit()
 
+def close_open_trades_for_replacement(con, new_direction, exit_price, exit_time, new_key):
+    """Close every older paper position when a distinct, valid ND2 signal activates."""
+    rows = con.execute(
+        "SELECT event_key,direction,entry FROM paper_trades WHERE status='OPEN' AND event_key<>?",
+        (new_key,)
+    ).fetchall()
+    for old_key, old_direction, old_entry in rows:
+        pnl = trade_pnl_pct(old_direction, float(old_entry), float(exit_price))
+        con.execute("""UPDATE paper_trades
+                       SET status='REPLACED',exit_price=?,pnl_pct=?,closed_at=?
+                       WHERE event_key=? AND status='OPEN'""",
+                    (float(exit_price), pnl, exit_time, old_key))
+        log.info("PAPER TRADE REPLACED by new %s ND setup: old=%s exit=%s pnl=%+.2f%%",
+                 new_direction, old_key, price(exit_price), pnl)
+    con.commit()
+
 def performance_summary(con, last_price):
     total = con.execute("SELECT COUNT(*) FROM paper_trades").fetchone()[0]
-    closed = con.execute("SELECT COUNT(*) FROM paper_trades WHERE status IN ('WIN','LOSS')").fetchone()[0]
+    closed = con.execute("SELECT COUNT(*) FROM paper_trades WHERE status IN ('WIN','LOSS','REPLACED')").fetchone()[0]
     wins = con.execute("SELECT COUNT(*) FROM paper_trades WHERE status='WIN'").fetchone()[0]
     win_rate = (wins / closed * 100.0) if closed else 0.0
     active = con.execute("""SELECT direction,entry,sl,tp FROM paper_trades
@@ -477,6 +493,11 @@ def main():
                 row=con.execute("SELECT 1 FROM sent_signals WHERE event_key=?",(key,)).fetchone()
                 valid=tp is not None and ((sl>entry and tp<entry) if setup["direction"]=="SHORT" else (sl<entry and tp>entry))
                 if not row and valid:
+                    # A distinct valid ND2 activation replaces any currently open paper trade.
+                    # Close the old position at the same M1 open used for the new entry.
+                    close_open_trades_for_replacement(
+                        con, setup["direction"], entry, entry_time, key
+                    )
                     signal=(key,entry,sl,tp)
                     con.execute("INSERT OR IGNORE INTO sent_signals VALUES(?,?,?,?,?,?)",
                                 (key,setup["direction"],setup["nd1"]["time"].isoformat(),setup["nd2"]["time"].isoformat(),entry,datetime.now(timezone.utc).isoformat()))
@@ -484,7 +505,7 @@ def main():
                                    (event_key,direction,entry,sl,tp,entry_time,status)
                                    VALUES(?,?,?,?,?,?,'OPEN')""",(key,setup["direction"],entry,sl,tp,entry_time))
                     con.commit()
-                    log.info("PAPER ENTRY OPENED immediately after ND2: %s entry=%s SL=%s TP=%s",
+                    log.info("PAPER ENTRY OPENED immediately after new ND2: %s entry=%s SL=%s TP=%s",
                              setup["direction"],price(entry),price(sl),price(tp))
                 elif row:
                     log.info("ND2 setup already processed; duplicate entry skipped: %s",key)
