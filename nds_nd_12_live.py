@@ -33,6 +33,11 @@ def db_init():
     con.execute("""CREATE TABLE IF NOT EXISTS sent_signals(
         event_key TEXT PRIMARY KEY, direction TEXT, nd1_time TEXT, nd2_time TEXT,
         entry REAL, created_at TEXT)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS paper_trades(
+        event_key TEXT PRIMARY KEY, direction TEXT NOT NULL, entry REAL NOT NULL,
+        sl REAL NOT NULL, tp REAL NOT NULL, entry_time TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'OPEN', exit_price REAL, pnl_pct REAL,
+        closed_at TEXT)""")
     con.commit()
     return con
 
@@ -277,6 +282,42 @@ def tg_photo(path, caption):
 
 def price(x): return f"{float(x):,.2f}"
 
+def trade_pnl_pct(direction, entry, mark):
+    return ((entry - mark) / entry * 100.0) if direction == "SHORT" else ((mark - entry) / entry * 100.0)
+
+def risk_reward_pcts(direction, entry, sl, tp):
+    if direction == "SHORT":
+        return (sl - entry) / entry * 100.0, (entry - tp) / entry * 100.0
+    return (entry - sl) / entry * 100.0, (tp - entry) / entry * 100.0
+
+def update_paper_trades(con, df):
+    rows = con.execute("SELECT event_key,direction,entry,sl,tp,entry_time FROM paper_trades WHERE status='OPEN'").fetchall()
+    for key, direction, entry, sl, tp, entry_time in rows:
+        after = df[df["time"] > pd.Timestamp(entry_time)]
+        for _, candle in after.iterrows():
+            hit_sl = candle["high"] >= sl if direction == "SHORT" else candle["low"] <= sl
+            hit_tp = candle["low"] <= tp if direction == "SHORT" else candle["high"] >= tp
+            # If both levels are touched in one M1 candle, conservatively count the stop first.
+            if hit_sl or hit_tp:
+                exit_price = sl if hit_sl else tp
+                pnl = trade_pnl_pct(direction, entry, exit_price)
+                con.execute("""UPDATE paper_trades SET status=?,exit_price=?,pnl_pct=?,closed_at=?
+                               WHERE event_key=?""",
+                            ("LOSS" if hit_sl else "WIN", exit_price, pnl,
+                             candle["time"].isoformat(), key))
+                break
+    con.commit()
+
+def performance_summary(con, last_price):
+    total = con.execute("SELECT COUNT(*) FROM paper_trades").fetchone()[0]
+    closed = con.execute("SELECT COUNT(*) FROM paper_trades WHERE status IN ('WIN','LOSS')").fetchone()[0]
+    wins = con.execute("SELECT COUNT(*) FROM paper_trades WHERE status='WIN'").fetchone()[0]
+    win_rate = (wins / closed * 100.0) if closed else 0.0
+    active = con.execute("""SELECT direction,entry,sl,tp FROM paper_trades
+                            WHERE status='OPEN' ORDER BY entry_time DESC LIMIT 1""").fetchone()
+    current_pnl = trade_pnl_pct(active[0], active[1], last_price) if active else None
+    return total, closed, win_rate, active, current_pnl
+
 def main():
     con=db_init()
     try:
@@ -302,42 +343,58 @@ def main():
                     signal=(key,entry,sl,tp)
                     con.execute("INSERT OR IGNORE INTO sent_signals VALUES(?,?,?,?,?,?)",
                                 (key,setup["direction"],setup["nd1"]["time"].isoformat(),setup["nd2"]["time"].isoformat(),entry,datetime.now(timezone.utc).isoformat()))
+                    con.execute("""INSERT OR IGNORE INTO paper_trades
+                                   (event_key,direction,entry,sl,tp,entry_time,status)
+                                   VALUES(?,?,?,?,?,?,'OPEN')""",
+                                (key,setup["direction"],entry,sl,tp,
+                                 df.iloc[setup["nd2"]["confirm"]]["time"].isoformat()))
                     con.commit()
+
+        update_paper_trades(con, df)
+        total_trades, closed_trades, win_rate, active_trade, current_pnl = performance_summary(con, last)
+
         chart=make_chart(df,highs,lows,setup,short_structures,long_structures,target)
-        if setup:
+
+        if active_trade:
+            side, entry, sl, tp = active_trade
+            sl_pct, tp_pct = risk_reward_pcts(side, entry, sl, tp)
+            pnl_text = f"{current_pnl:+.2f}%"
+            report=(f"📊 <b>NDS PERFORMANCE | {SYMBOL} | M1</b>\\n"
+                    f"🔹 جهت: <b>{'LONG 🟢' if side == 'LONG' else 'SHORT 🔴'}</b>\\n"
+                    f"🛑 حد ضرر: {price(sl)} ({sl_pct:.2f}%)\\n"
+                    f"🎯 حد سود: {price(tp)} ({tp_pct:.2f}%)\\n"
+                    f"📍 نقطه ورود: {price(entry)}\\n"
+                    f"💹 سود/زیان فعلی: <b>{pnl_text}</b>\\n"
+                    f"🔢 تعداد معاملات: {total_trades} (بسته‌شده: {closed_trades})\\n"
+                    f"🏆 وین‌ریت: <b>{win_rate:.1f}%</b>")
+        elif setup and target:
             side=setup["direction"]
-            if target:
-                target_kind = "NODE 2 LOW (1-2 OPEN)" if side == "SHORT" else "NODE 2 HIGH (1-2 OPEN)"
-                report=(f"📊 <b>NDS ND1/ND2 | {SYMBOL} | M1</b>\\n"
-                        f"Direction: <b>{side}</b>\\n"
-                        f"Anchor: {price(setup['anchor']['price'])}\\n"
-                        f"ND1: {price(setup['nd1']['price'])} | {setup['nd1']['time']}\\n"
-                        f"ND2: {price(setup['nd2']['price'])} | {setup['nd2']['time']}\\n"
-                        f"Entry (ND2 confirm close): {price(df.iloc[setup['nd2']['confirm']]['close'])}\\n"
-                        f"SL (exact ND1): {price(setup['nd1']['price'])}\\n"
-                        f"TP ({target_kind}): {price(target['p2']['price'])}\\n"
-                        f"Last: {price(last)}\\n"
-                        f"Pivot: wick high/low, 1 left + 1 right")
-            else:
-                report=(f"📊 <b>NDS ND1/ND2 | {SYMBOL} | M1</b>\\n"
-                        f"Direction candidate: <b>{side}</b>\\n"
-                        f"Anchor: {price(setup['anchor']['price'])}\\n"
-                        f"ND1: {price(setup['nd1']['price'])} | {setup['nd1']['time']}\\n"
-                        f"ND2: {price(setup['nd2']['price'])} | {setup['nd2']['time']}\\n"
-                        f"🚫 <b>NO TRADE: NO VALID PRE-ND1 OPEN 1-2 TARGET</b>\\n"
-                        f"Required target: {'NODE 2 LOW for SHORT' if side == 'SHORT' else 'NODE 2 HIGH for LONG'}\\n"
-                        f"Last: {price(last)}\\n"
-                        f"Pivot: wick high/low, 1 left + 1 right")
+            entry=float(df.iloc[setup["nd2"]["confirm"]]["close"])
+            sl=float(setup["nd1"]["price"])
+            tp=float(target["p2"]["price"])
+            sl_pct,tp_pct=risk_reward_pcts(side,entry,sl,tp)
+            report=(f"📊 <b>NDS SETUP | {SYMBOL} | M1</b>\\n"
+                    f"🔹 جهت: <b>{'LONG 🟢' if side == 'LONG' else 'SHORT 🔴'}</b>\\n"
+                    f"🛑 حد ضرر: {price(sl)} ({sl_pct:.2f}%)\\n"
+                    f"🎯 حد سود: {price(tp)} ({tp_pct:.2f}%)\\n"
+                    f"📍 نقطه ورود: {price(entry)}\\n"
+                    f"💹 سود/زیان فعلی: بدون معامله باز\\n"
+                    f"🔢 تعداد معاملات: {total_trades}\\n"
+                    f"🏆 وین‌ریت: <b>{win_rate:.1f}%</b>")
         else:
-            report=(f"📊 <b>NDS ND1/ND2 MONITOR | {SYMBOL} | M1</b>\n"
-                    f"No confirmed ND2 setup at this scan.\nLast closed M1: {price(last)}\n"
-                    f"Confirmed highs: {len(highs)} | lows: {len(lows)}\n"
-                    f"Pivot: wick high/low, 1 left + 1 right")
+            report=(f"📊 <b>NDS PERFORMANCE | {SYMBOL} | M1</b>\\n"
+                    f"وضعیت: <b>بدون معامله باز</b>\\n"
+                    f"💹 سود/زیان فعلی: --\\n"
+                    f"🔢 تعداد معاملات: {total_trades} (بسته‌شده: {closed_trades})\\n"
+                    f"🏆 وین‌ریت: <b>{win_rate:.1f}%</b>")
+            if setup and not target:
+                report += "\\n🚫 ستاپ رد شد: هدف معتبر 1-2 قبل از ND1 وجود ندارد."
+            else:
+                report += f"\\nآخرین قیمت: {price(last)}"
+
         if signal:
-            _,entry,sl,tp=signal
-            report += (f"\n\n🚨 <b>NEW PAPER SIGNAL: {setup['direction']}</b>\n"
-                       f"Entry: {price(entry)} | SL: {price(sl)} | TP: {price(tp)}\n"
-                       f"Signal only; no live orders.")
+            report += "\\n\\n🚨 <b>سیگنال کاغذی جدید ثبت شد</b>"
+
         print("\n" + report.replace("<b>","").replace("</b>",""), flush=True)
         try:
             tg_message(report)
