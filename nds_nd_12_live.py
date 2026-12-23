@@ -188,12 +188,12 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
                 p=st[key]; x=p["idx"]-offset
                 if 0 <= x < len(view):
                     ax.scatter([x],[p["price"]],s=100,marker="D",color=color,edgecolors="white",zorder=8)
-                    ax.annotate(f"{label} {name}\n{p['price']:,.2f}",(x,p["price"]),
+                    ax.annotate(f"{name}\n{p['price']:,.2f}",(x,p["price"]),
                                 xytext=(8,20 if name=="1" else -28),textcoords="offset points",
                                 fontsize=9,fontweight="bold",color=color,
                                 bbox={"boxstyle":"round,pad=.25","fc":"white","ec":color,"alpha":.9})
     if target:
-        for name,key in (("PRE-ND OPEN 1","p1"),("PRE-ND OPEN 2 / TP","p2")):
+        for name,key in (("1","p1"),("2","p2")):
             p=target[key]; x=p["idx"]-offset
             if 0 <= x < len(view):
                 ax.scatter([x],[p["price"]],s=155,marker="D",color="#0f766e",edgecolors="white",zorder=9)
