@@ -177,8 +177,9 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
                 y = p["price"]
                 c = "#b42318" if side == "H" else "#087f5b"
                 ax.scatter([x],[y],s=28,color=c,zorder=5)
-                ax.annotate(f"{side}\n{y:,.2f}",(x,y),xytext=(0,12 if side=="H" else -18),
-                            textcoords="offset points",ha="center",fontsize=7.5,color=c,fontweight="bold")
+                ax.annotate(side,(x,y),xytext=(0,8 if side=="H" else -10),
+                            textcoords="offset points",ha="center",fontsize=6.5,color=c,fontweight="bold",
+                            bbox={"boxstyle":"round,pad=.12","fc":"white","ec":"none","alpha":.72})
     # Show ONLY the exact pre-ND1 open 1-2 structure selected as this setup's target.
     # Do not draw the latest unrelated structure as if it were the trade target.
     if target:
@@ -187,9 +188,9 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
             p=target[key]; x=p["idx"]-offset
             if 0 <= x < len(view):
                 ax.scatter([x],[p["price"]],s=155,marker="D",color="#0f766e",edgecolors="white",zorder=9)
-                ax.annotate(f"{name}\n{p['price']:,.2f}",(x,p["price"]),xytext=(10,dy),
-                            textcoords="offset points",fontsize=10,fontweight="bold",color="#0f766e",
-                            bbox={"boxstyle":"round,pad=.3","fc":"white","ec":"#0f766e","alpha":.95})
+                ax.annotate(name,(x,p["price"]),xytext=(7,dy//2),
+                            textcoords="offset points",fontsize=9,fontweight="bold",color="#0f766e",
+                            bbox={"boxstyle":"round,pad=.18","fc":"white","ec":"#0f766e","alpha":.82})
         ax.axhline(target["p2"]["price"],color="#0f766e",linestyle=":",alpha=.8,linewidth=1.5)
         ax.text(0.01,0.985,target_label,transform=ax.transAxes,ha="left",va="top",
                 fontsize=11,fontweight="bold",color="#0f766e",
@@ -203,9 +204,9 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
             p=setup[key]; x=p["idx"]-offset
             if 0 <= x < len(view):
                 ax.scatter([x],[p["price"]],s=145,marker=marker,color=color,edgecolors="white",zorder=10)
-                ax.annotate(f"{label}\n{p['price']:,.2f}",(x,p["price"]),xytext=(0,dy),
-                            textcoords="offset points",ha="center",fontsize=10,fontweight="bold",
-                            color=color,bbox={"boxstyle":"round,pad=.3","fc":"white","ec":color,"lw":1.3})
+                ax.annotate(label,(x,p["price"]),xytext=(0,dy//2),
+                            textcoords="offset points",ha="center",fontsize=8.5,fontweight="bold",
+                            color=color,bbox={"boxstyle":"round,pad=.18","fc":"white","ec":color,"lw":1.0,"alpha":.85})
         ax.axhline(setup["nd2"]["price"],color="#dc2626",linestyle="--",alpha=.45,linewidth=1)
     ax.set_title(f"NDS ND1 / ND2 LIVE | {SYMBOL} | M1 | PIVOT 1/1 | LAST {len(view)} CLOSED CANDLES",fontsize=15,fontweight="bold")
     ax.set_ylabel("Price"); ax.set_xlabel("UTC time")
