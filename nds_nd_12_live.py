@@ -119,69 +119,62 @@ def build_open_structures(highs, lows):
     return short_structures, long_structures
 
 def detect_nd(df, highs, lows):
-    candidates = []
-
-    # ND coordinates must be the exact wick extreme of each pivot candle:
-    # downtrend LONG uses candle LOW; uptrend SHORT uses candle HIGH.
+    # Downtrend LONG uses pivot LOWs only; uptrend SHORT uses pivot HIGHs only.
     lows = [{**p, "price": float(df.iloc[p["idx"]]["low"])} for p in lows]
     highs = [{**p, "price": float(df.iloc[p["idx"]]["high"])} for p in highs]
 
-    # Only detect SHORT ND while the latest confirmed structure is HH + HL.
-    # Only detect LONG ND while the latest confirmed structure is LL + LH.
     current_up = (len(highs) >= 2 and len(lows) >= 2
                   and highs[-1]["price"] > highs[-2]["price"]
                   and lows[-1]["price"] > lows[-2]["price"])
     current_down = (len(highs) >= 2 and len(lows) >= 2
                     and highs[-1]["price"] < highs[-2]["price"]
                     and lows[-1]["price"] < lows[-2]["price"])
+    candidates = []
 
-    # Uptrend SHORT: each possible anchor must be a confirmed trend high.
-    # ND1 is below its anchor; ND2 is strictly below ND1.
-    if current_up:
-        for anchor in highs:
-            if not trend_up(highs, lows, anchor["confirm"]):
-                continue
-            nd1 = None
-            later = [p for p in highs
-                     if p["idx"] > anchor["idx"] and p["confirm"] < len(df)]
-            for p in later:
-                if p["price"] >= anchor["price"]:
-                    nd1 = None
-                elif nd1 is None:
-                    nd1 = p
-                elif p["price"] < nd1["price"]:
-                    candidates.append({"direction": "SHORT", "anchor": anchor,
-                                       "nd1": nd1, "nd2": p})
-                    nd1 = None
-                # A higher pivot below the anchor is not ND2.
-                # Keep the original ND1 until a strictly lower ND2 appears.
-
-    # Downtrend LONG: exact inverse. ND1 above its anchor; ND2 above ND1.
     if current_down:
-        for anchor in lows:
-            if not trend_down(highs, lows, anchor["confirm"]):
-                continue
+        # Select the latest lower-low pivot formed in a confirmed downtrend.
+        anchors = [p for i, p in enumerate(lows[1:], start=1)
+                   if p["price"] < lows[i-1]["price"]
+                   and trend_down(highs, lows, p["confirm"])]
+        if anchors:
+            anchor = anchors[-1]
             nd1 = None
-            later = [p for p in lows
-                     if p["idx"] > anchor["idx"] and p["confirm"] < len(df)]
-            for p in later:
+            for p in lows:
+                if p["idx"] <= anchor["idx"] or p["confirm"] >= len(df):
+                    continue
                 if p["price"] <= anchor["price"]:
-                    nd1 = None
+                    anchor, nd1 = p, None
                 elif nd1 is None:
                     nd1 = p
                 elif p["price"] > nd1["price"]:
-                    candidates.append({"direction": "LONG", "anchor": anchor,
-                                       "nd1": nd1, "nd2": p})
-                    nd1 = None
-                # A lower pivot above the anchor is not ND2.
-                # Keep the original ND1 until a strictly higher ND2 appears.
+                    candidates.append({"direction": "LONG", "anchor": anchor, "nd1": nd1, "nd2": p})
+                    break
+                # Keep ND1 until a strictly higher pivot LOW forms.
+
+    if current_up:
+        # Exact inverse: latest higher-high pivot, then two successively lower HIGH pivots.
+        anchors = [p for i, p in enumerate(highs[1:], start=1)
+                   if p["price"] > highs[i-1]["price"]
+                   and trend_up(highs, lows, p["confirm"])]
+        if anchors:
+            anchor = anchors[-1]
+            nd1 = None
+            for p in highs:
+                if p["idx"] <= anchor["idx"] or p["confirm"] >= len(df):
+                    continue
+                if p["price"] >= anchor["price"]:
+                    anchor, nd1 = p, None
+                elif nd1 is None:
+                    nd1 = p
+                elif p["price"] < nd1["price"]:
+                    candidates.append({"direction": "SHORT", "anchor": anchor, "nd1": nd1, "nd2": p})
+                    break
+                # Keep ND1 until a strictly lower pivot HIGH forms.
 
     if not candidates:
         return None
     candidates.sort(key=lambda x: (x["nd2"]["confirm"], x["nd2"]["idx"]))
     setup = candidates[-1]
-
-    # Hard validation: reject any inverted ND pair before charting or signaling.
     if setup["direction"] == "SHORT" and setup["nd2"]["price"] >= setup["nd1"]["price"]:
         return None
     if setup["direction"] == "LONG" and setup["nd2"]["price"] <= setup["nd1"]["price"]:
@@ -285,9 +278,8 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
             p=setup[key]; x=p["idx"]-offset
             if 0 <= x < len(view):
                 ax.scatter([x],[p["price"]],s=145,marker=marker,color=color,edgecolors="white",zorder=10)
-                # Anchor ND labels to the exact wick extreme of their pivot candle.
-                y_label = float(df.iloc[p["idx"]]["high"] if setup["direction"] == "SHORT"
-                                else df.iloc[p["idx"]]["low"]) if label in ("ND1", "ND2") else p["price"]
+                # Label at the exact pivot wick used by ND detection (LOW for LONG, HIGH for SHORT).
+                y_label = p["price"]
                 ax.annotate(label,(x,y_label),xytext=(0,dy//2),
                             textcoords="offset points",ha="center",fontsize=12,fontweight="bold",
                             color=color,bbox={"boxstyle":"round,pad=.18","fc":"white","ec":color,"lw":1.0,"alpha":.85},
