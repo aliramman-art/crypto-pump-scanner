@@ -179,28 +179,25 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
                 ax.scatter([x],[y],s=28,color=c,zorder=5)
                 ax.annotate(f"{side}\n{y:,.2f}",(x,y),xytext=(0,12 if side=="H" else -18),
                             textcoords="offset points",ha="center",fontsize=7.5,color=c,fontweight="bold")
-    # Mark the most recent active 1-2 structures of both directions.
-    for structures, color, label in ((short_structures,"#2563eb","OPEN LOW 1-2"),(long_structures,"#7c3aed","OPEN HIGH 1-2")):
-        active = [s for s in structures if s["p3"] is None and s["p2"]["idx"] >= offset]
-        if active:
-            st = max(active,key=lambda s:s["p2"]["confirm"])
-            for name,key in (("1","p1"),("2","p2")):
-                p=st[key]; x=p["idx"]-offset
-                if 0 <= x < len(view):
-                    ax.scatter([x],[p["price"]],s=100,marker="D",color=color,edgecolors="white",zorder=8)
-                    ax.annotate(f"{name}\n{p['price']:,.2f}",(x,p["price"]),
-                                xytext=(8,20 if name=="1" else -28),textcoords="offset points",
-                                fontsize=9,fontweight="bold",color=color,
-                                bbox={"boxstyle":"round,pad=.25","fc":"white","ec":color,"alpha":.9})
+    # Show ONLY the exact pre-ND1 open 1-2 structure selected as this setup's target.
+    # Do not draw the latest unrelated structure as if it were the trade target.
     if target:
-        for name,key in (("1","p1"),("2","p2")):
+        target_label = "TARGET: NODE 2 LOW (SHORT)" if setup and setup["direction"] == "SHORT" else "TARGET: NODE 2 HIGH (LONG)"
+        for name,key,dy in (("1","p1",30),("2","p2",-34)):
             p=target[key]; x=p["idx"]-offset
             if 0 <= x < len(view):
                 ax.scatter([x],[p["price"]],s=155,marker="D",color="#0f766e",edgecolors="white",zorder=9)
-                ax.annotate(f"{name}\n{p['price']:,.2f}",(x,p["price"]),xytext=(10,30 if name.endswith("1") else -34),
-                            textcoords="offset points",fontsize=9,fontweight="bold",color="#0f766e",
+                ax.annotate(f"{name}\n{p['price']:,.2f}",(x,p["price"]),xytext=(10,dy),
+                            textcoords="offset points",fontsize=10,fontweight="bold",color="#0f766e",
                             bbox={"boxstyle":"round,pad=.3","fc":"white","ec":"#0f766e","alpha":.95})
         ax.axhline(target["p2"]["price"],color="#0f766e",linestyle=":",alpha=.8,linewidth=1.5)
+        ax.text(0.01,0.985,target_label,transform=ax.transAxes,ha="left",va="top",
+                fontsize=11,fontweight="bold",color="#0f766e",
+                bbox={"boxstyle":"round,pad=.35","fc":"white","ec":"#0f766e","alpha":.95})
+    elif setup:
+        ax.text(0.01,0.985,"NO VALID PRE-ND1 TARGET | NO TRADE",transform=ax.transAxes,
+                ha="left",va="top",fontsize=11,fontweight="bold",color="#b42318",
+                bbox={"boxstyle":"round,pad=.35","fc":"white","ec":"#b42318","alpha":.95})
     if setup:
         for label,key,color,marker,dy in (("ANCHOR","anchor","#6b7280","s",22),("ND1","nd1","#d97706","o",-22),("ND2","nd2","#dc2626","o",24)):
             p=setup[key]; x=p["idx"]-offset
@@ -267,17 +264,28 @@ def main():
         chart=make_chart(df,highs,lows,setup,short_structures,long_structures,target)
         if setup:
             side=setup["direction"]
-            target_text=price(target["p2"]["price"]) if target else "No active 1-2 target"
-            report=(f"📊 <b>NDS ND1/ND2 | {SYMBOL} | M1</b>\n"
-                    f"Direction: <b>{side}</b>\n"
-                    f"Anchor: {price(setup['anchor']['price'])}\n"
-                    f"ND1: {price(setup['nd1']['price'])} | {setup['nd1']['time']}\n"
-                    f"ND2: {price(setup['nd2']['price'])} | {setup['nd2']['time']}\n"
-                    f"Entry (ND2 confirm close): {price(df.iloc[setup['nd2']['confirm']]['close'])}\n"
-                    f"SL (exact ND1): {price(setup['nd1']['price'])}\n"
-                    f"TP (latest open 1-2 point 2): {target_text}\n"
-                    f"Last: {price(last)}\n"
-                    f"Pivot: wick high/low, 1 left + 1 right")
+            if target:
+                target_kind = "NODE 2 LOW (1-2 OPEN)" if side == "SHORT" else "NODE 2 HIGH (1-2 OPEN)"
+                report=(f"📊 <b>NDS ND1/ND2 | {SYMBOL} | M1</b>\\n"
+                        f"Direction: <b>{side}</b>\\n"
+                        f"Anchor: {price(setup['anchor']['price'])}\\n"
+                        f"ND1: {price(setup['nd1']['price'])} | {setup['nd1']['time']}\\n"
+                        f"ND2: {price(setup['nd2']['price'])} | {setup['nd2']['time']}\\n"
+                        f"Entry (ND2 confirm close): {price(df.iloc[setup['nd2']['confirm']]['close'])}\\n"
+                        f"SL (exact ND1): {price(setup['nd1']['price'])}\\n"
+                        f"TP ({target_kind}): {price(target['p2']['price'])}\\n"
+                        f"Last: {price(last)}\\n"
+                        f"Pivot: wick high/low, 1 left + 1 right")
+            else:
+                report=(f"📊 <b>NDS ND1/ND2 | {SYMBOL} | M1</b>\\n"
+                        f"Direction candidate: <b>{side}</b>\\n"
+                        f"Anchor: {price(setup['anchor']['price'])}\\n"
+                        f"ND1: {price(setup['nd1']['price'])} | {setup['nd1']['time']}\\n"
+                        f"ND2: {price(setup['nd2']['price'])} | {setup['nd2']['time']}\\n"
+                        f"🚫 <b>NO TRADE: NO VALID PRE-ND1 OPEN 1-2 TARGET</b>\\n"
+                        f"Required target: {'NODE 2 LOW for SHORT' if side == 'SHORT' else 'NODE 2 HIGH for LONG'}\\n"
+                        f"Last: {price(last)}\\n"
+                        f"Pivot: wick high/low, 1 left + 1 right")
         else:
             report=(f"📊 <b>NDS ND1/ND2 MONITOR | {SYMBOL} | M1</b>\n"
                     f"No confirmed ND2 setup at this scan.\nLast closed M1: {price(last)}\n"
