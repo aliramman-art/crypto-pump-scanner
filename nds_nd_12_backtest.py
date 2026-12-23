@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""NDS backtest: two consecutive lower-high ND events, then short toward latest open low 1-2 point 2."""
+"""NDS bidirectional backtest: SHORT on two lower highs in an uptrend; LONG on two higher lows in a downtrend."""
 import json, time, sys, math
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -14,7 +14,7 @@ MAX_CANDLES=5000
 OUT=Path("nds_nd_12_output")
 OUT.mkdir(exist_ok=True)
 S=requests.Session()
-S.headers["User-Agent"]="NDS-Two-ND-12-Backtest/1.0"
+S.headers["User-Agent"]="NDS-Two-ND-12-Bidirectional-Backtest/2.0"
 
 def stamp(ts):
     return datetime.fromtimestamp(ts,timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -64,23 +64,31 @@ def analyze(label,interval,start,end):
     for p in ls: by_confirm[p["confirm"]]["L"].append(p)
     for p in hs: by_confirm[p["confirm"]]["H"].append(p)
 
-    seen_h=[]; seen_l=[]; active=[]; pairs=[]; pending_nd1=None
-    nd1_count=0
+    seen_h=[]; seen_l=[]
+    active_short=[]; active_long=[]
+    events=[]
+    pending_short=None; pending_long=None
+    nd1_short=nd1_long=0
+
+    def attach_p3(target, pivot, confirm, side):
+        for event in events:
+            if event.get("_target") is target and event.get("p3_idx") is None:
+                event["p3_idx"]=pivot["idx"]
+                event["p3_time"]=stamp(cs[pivot["idx"]]["time"])
+                event["p3_confirmed_time"]=stamp(cs[confirm]["time"])
+                event["p3_price"]=pivot["price"]
+                event["p3_side"]=side
+
     for confirm in sorted(by_confirm):
         lows=sorted(by_confirm[confirm]["L"],key=lambda p:p["idx"])
         highs=sorted(by_confirm[confirm]["H"],key=lambda p:p["idx"])
-        # First process low pivots. A lower swing low than point 2 closes that open 1-2.
+
+        # A lower low closes an open bullish low-1/2 structure at point 3.
         for p in lows:
-            completed=[a for a in active if p["idx"]>a["p2"]["idx"] and p["price"]<a["p2"]["price"]]
+            completed=[a for a in active_short if p["idx"]>a["p2"]["idx"] and p["price"]<a["p2"]["price"]]
             for a in completed:
-                active.remove(a)
-                a["p3"]=p
-                for event in pairs:
-                    if event.get("_target") is a and event.get("p3_idx") is None:
-                        event["p3_idx"]=p["idx"]
-                        event["p3_time"]=stamp(cs[p["idx"]]["time"])
-                        event["p3_confirmed_time"]=stamp(cs[confirm]["time"])
-                        event["p3_low"]=p["price"]
+                active_short.remove(a)
+                attach_p3(a,p,confirm,"low")
             if completed:
                 seen_l.append(p)
                 continue
@@ -92,38 +100,58 @@ def analyze(label,interval,start,end):
                     prior_h[-1]["price"]>prior_h[-2]["price"] and
                     p1["price"]>prior_l[-1]["price"])
                 if p["price"]<p1["price"] and up:
-                    active.append({"p1":p1,"p2":p,"opened_confirm":confirm})
+                    active_short.append({"p1":p1,"p2":p,"opened_confirm":confirm})
             seen_l.append(p)
 
-        # Detect two consecutive confirmed lower highs under the same preceding swing-high anchor.
+        # A higher high closes an open bearish high-1/2 structure at point 3.
         for p in highs:
-            if pending_nd1 is not None:
-                anchor=pending_nd1["anchor"]
-                if p["price"]<anchor["price"]:
-                    nd1=pending_nd1["nd1"]
-                    nd1_count += 0
-                    latest=max(active,key=lambda a:a["opened_confirm"]) if active else None
-                    event={"nd1_pivot_time":stamp(cs[nd1["idx"]]["time"]),
-                           "nd1_confirmed_time":stamp(cs[nd1["confirm"]]["time"]),
-                           "nd1_high":nd1["price"],
-                           "nd2_pivot_time":stamp(cs[p["idx"]]["time"]),
-                           "nd2_confirmed_time":stamp(cs[confirm]["time"]),
-                           "nd2_high":p["price"],
-                           "anchor_swing_high":anchor["price"],
-                           "entry_price":cs[confirm]["close"],
-                           "entry_time":stamp(cs[confirm]["time"]),
-                           "entry_idx":confirm,
-                           "sl":max(nd1["price"],p["price"]),
-                           "tp":latest["p2"]["price"] if latest else None,
-                           "has_open_12":latest is not None,
-                           "p3_idx":None,
-                           "_target":latest}
-                    pairs.append(event)
-                    pending_nd1=None
-                else:
-                    pending_nd1=None
+            completed=[a for a in active_long if p["idx"]>a["p2"]["idx"] and p["price"]>a["p2"]["price"]]
+            for a in completed:
+                active_long.remove(a)
+                attach_p3(a,p,confirm,"high")
+            if completed:
+                seen_h.append(p)
+                continue
+            if seen_h:
+                p1=seen_h[-1]
+                prior_h=seen_h[:-1]
+                prior_l=[x for x in seen_l if x["confirm"]<p1["confirm"]]
+                down=(len(prior_l)>=2 and len(prior_h)>=1 and
+                      prior_l[-1]["price"]<prior_l[-2]["price"] and
+                      p1["price"]<prior_h[-1]["price"])
+                if p["price"]>p1["price"] and down:
+                    active_long.append({"p1":p1,"p2":p,"opened_confirm":confirm})
+            seen_h.append(p)
 
-            if pending_nd1 is None and len(seen_h)>=1:
+        # SHORT: two lower highs below the same preceding swing-high anchor in HH+HL.
+        for p in highs:
+            if pending_short is not None:
+                anchor=pending_short["anchor"]
+                if p["price"]<anchor["price"]:
+                    nd1=pending_short["nd1"]
+                    target=max(active_short,key=lambda a:a["opened_confirm"]) if active_short else None
+                    events.append({
+                        "direction":"SHORT",
+                        "nd1_pivot_time":stamp(cs[nd1["idx"]]["time"]),
+                        "nd1_confirmed_time":stamp(cs[nd1["confirm"]]["time"]),
+                        "nd1_price":nd1["price"],
+                        "nd2_pivot_time":stamp(cs[p["idx"]]["time"]),
+                        "nd2_confirmed_time":stamp(cs[p["confirm"]]["time"]),
+                        "nd2_price":p["price"],
+                        "anchor_price":anchor["price"],
+                        "entry_price":cs[confirm]["close"],
+                        "entry_time":stamp(cs[confirm]["time"]),
+                        "entry_idx":confirm,
+                        "sl":max(nd1["price"],p["price"]),
+                        "tp":target["p2"]["price"] if target else None,
+                        "has_open_12":target is not None,
+                        "p3_idx":None,
+                        "_target":target
+                    })
+                    pending_short=None
+                else:
+                    pending_short=None
+            if pending_short is None and seen_h:
                 prev=seen_h[-1]
                 prior_h=seen_h[:-1]
                 prior_l=[x for x in seen_l if x["confirm"]<prev["confirm"]]
@@ -131,66 +159,135 @@ def analyze(label,interval,start,end):
                     prev["price"]>prior_h[-1]["price"] and
                     prior_l[-1]["price"]>prior_l[-2]["price"])
                 if p["price"]<prev["price"] and up:
-                    pending_nd1={"nd1":p,"anchor":prev}
-                    nd1_count += 1
-            seen_h.append(p)
+                    pending_short={"nd1":p,"anchor":prev}
+                    nd1_short+=1
 
-    # Evaluate trades whose exact point-2 structure later closed at point 3.
+        # LONG: two higher lows above the same preceding swing-low anchor in LL+LH.
+        for p in lows:
+            if pending_long is not None:
+                anchor=pending_long["anchor"]
+                if p["price"]>anchor["price"]:
+                    nd1=pending_long["nd1"]
+                    target=max(active_long,key=lambda a:a["opened_confirm"]) if active_long else None
+                    events.append({
+                        "direction":"LONG",
+                        "nd1_pivot_time":stamp(cs[nd1["idx"]]["time"]),
+                        "nd1_confirmed_time":stamp(cs[nd1["confirm"]]["time"]),
+                        "nd1_price":nd1["price"],
+                        "nd2_pivot_time":stamp(cs[p["idx"]]["time"]),
+                        "nd2_confirmed_time":stamp(cs[p["confirm"]]["time"]),
+                        "nd2_price":p["price"],
+                        "anchor_price":anchor["price"],
+                        "entry_price":cs[confirm]["close"],
+                        "entry_time":stamp(cs[confirm]["time"]),
+                        "entry_idx":confirm,
+                        "sl":min(nd1["price"],p["price"]),
+                        "tp":target["p2"]["price"] if target else None,
+                        "has_open_12":target is not None,
+                        "p3_idx":None,
+                        "_target":target
+                    })
+                    pending_long=None
+                else:
+                    pending_long=None
+            if pending_long is None and seen_l:
+                prev=seen_l[-1]
+                prior_l=seen_l[:-1]
+                prior_h=[x for x in seen_h if x["confirm"]<prev["confirm"]]
+                down=(len(prior_l)>=1 and len(prior_h)>=2 and
+                      prev["price"]<prior_l[-1]["price"] and
+                      prior_h[-1]["price"]<prior_h[-2]["price"])
+                if p["price"]>prev["price"] and down:
+                    pending_long={"nd1":p,"anchor":prev}
+                    nd1_long+=1
+
     outcomes=defaultdict(int); returns=[]; rr_values=[]
-    for e in pairs:
-        if not e["has_open_12"] or e["p3_idx"] is None or e["p3_idx"]<=e["entry_idx"]:
-            e["outcome"]="NO_OPEN_12_OR_UNRESOLVED"
-            continue
-        entry,sl,tp=e["entry_price"],e["sl"],e["tp"]
-        if not (sl>entry>tp):
-            e["outcome"]="INVALID_LEVELS"
+    invalid_reasons=defaultdict(int)
+    for e in events:
+        if not e["has_open_12"]:
+            e["outcome"]="NO_OPEN_12"
             outcomes[e["outcome"]]+=1
             continue
-        e["risk_pct"]=(sl-entry)/entry*100
-        e["reward_pct"]=(entry-tp)/entry*100
-        e["rr"]=(entry-tp)/(sl-entry)
-        rr_values.append(e["rr"])
+        if e["p3_idx"] is None or e["p3_idx"]<=e["entry_idx"]:
+            e["outcome"]="P3_UNRESOLVED"
+            outcomes[e["outcome"]]+=1
+            continue
+        entry,sl,tp=e["entry_price"],e["sl"],e["tp"]
+        if e["direction"]=="SHORT":
+            valid=(sl>entry>tp)
+        else:
+            valid=(sl<entry<tp)
+        if not valid:
+            if e["direction"]=="SHORT":
+                reason="SL_AT_OR_BELOW_ENTRY" if sl<=entry else "TP_AT_OR_ABOVE_ENTRY" if tp>=entry else "OTHER_INVALID_LEVELS"
+            else:
+                reason="SL_AT_OR_ABOVE_ENTRY" if sl>=entry else "TP_AT_OR_BELOW_ENTRY" if tp<=entry else "OTHER_INVALID_LEVELS"
+            e["outcome"]="INVALID_LEVELS"
+            e["invalid_reason"]=reason
+            outcomes["INVALID_LEVELS"]+=1
+            invalid_reasons[reason]+=1
+            continue
+        if e["direction"]=="SHORT":
+            risk=(sl-entry)/entry*100
+            reward=(entry-tp)/entry*100
+            rr=(entry-tp)/(sl-entry)
+        else:
+            risk=(entry-sl)/entry*100
+            reward=(tp-entry)/entry*100
+            rr=(tp-entry)/(entry-sl)
+        e["risk_pct"]=risk; e["reward_pct"]=reward; e["rr"]=rr
+        rr_values.append(rr)
         outcome="NO_HIT"; hit_time=None
         for bar in cs[e["entry_idx"]+1:e["p3_idx"]+1]:
-            hit_sl=bar["high"]>=sl
-            hit_tp=bar["low"]<=tp
+            if e["direction"]=="SHORT":
+                hit_sl=bar["high"]>=sl; hit_tp=bar["low"]<=tp
+            else:
+                hit_sl=bar["low"]<=sl; hit_tp=bar["high"]>=tp
             if hit_sl and hit_tp:
                 outcome="LOSS_SAME_CANDLE"; hit_time=stamp(bar["time"]); break
             if hit_sl:
                 outcome="LOSS_SL"; hit_time=stamp(bar["time"]); break
             if hit_tp:
                 outcome="WIN_TP"; hit_time=stamp(bar["time"]); break
-        e["outcome"]=outcome
-        e["hit_time"]=hit_time
+        e["outcome"]=outcome; e["hit_time"]=hit_time
         outcomes[outcome]+=1
         if outcome=="WIN_TP":
-            e["net_return_pct"]=e["reward_pct"]
-            returns.append(e["net_return_pct"])
+            e["net_return_pct"]=reward; returns.append(reward)
         elif outcome in ("LOSS_SL","LOSS_SAME_CANDLE"):
-            e["net_return_pct"]=-e["risk_pct"]
-            returns.append(e["net_return_pct"])
+            e["net_return_pct"]=-risk; returns.append(-risk)
         else:
             e["net_return_pct"]=None
 
     wins=outcomes["WIN_TP"]
     losses=outcomes["LOSS_SL"]+outcomes["LOSS_SAME_CANDLE"]
-    valid=wins+losses
+    valid_trades=wins+losses
     compounded=1.0
-    for r in returns: compounded*=1+r/100
-    for e in pairs: e.pop("_target",None)
+    for value in returns: compounded*=1+value/100
+    for e in events: e.pop("_target",None)
+    def side_stats(side):
+        subset=[e for e in events if e["direction"]==side]
+        c=defaultdict(int)
+        for e in subset: c[e["outcome"]]+=1
+        return {"nd2_pairs":len(subset),"with_open_12":sum(e["has_open_12"] for e in subset),
+                "wins":c["WIN_TP"],"losses":c["LOSS_SL"]+c["LOSS_SAME_CANDLE"],
+                "invalid_levels":c["INVALID_LEVELS"],"no_open_12":c["NO_OPEN_12"],
+                "p3_unresolved":c["P3_UNRESOLVED"],"no_hit":c["NO_HIT"],
+                "win_rate_pct":round(c["WIN_TP"]/(c["WIN_TP"]+c["LOSS_SL"]+c["LOSS_SAME_CANDLE"])*100,2)
+                    if c["WIN_TP"]+c["LOSS_SL"]+c["LOSS_SAME_CANDLE"] else None}
     return {"timeframe":label,"interval":interval,"candles":len(cs),
       "first_candle":stamp(cs[0]["time"]),"last_candle":stamp(cs[-1]["time"]),
-      "nd1_count":nd1_count,"nd2_pairs":len(pairs),
-      "pairs_with_open_12":sum(e["has_open_12"] for e in pairs),
-      "wins":wins,"losses":losses,"valid_trades":valid,
-      "win_rate_pct":round(100*wins/valid,2) if valid else None,
+      "nd1_short_count":nd1_short,"nd1_long_count":nd1_long,
+      "short":side_stats("SHORT"),"long":side_stats("LONG"),
+      "nd2_pairs":len(events),"wins":wins,"losses":losses,"valid_trades":valid_trades,
+      "win_rate_pct":round(100*wins/valid_trades,2) if valid_trades else None,
       "no_hit":outcomes["NO_HIT"],"invalid_levels":outcomes["INVALID_LEVELS"],
-      "unresolved_or_no_open_12":outcomes["NO_OPEN_12_OR_UNRESOLVED"],
+      "invalid_reasons":dict(invalid_reasons),"no_open_12":outcomes["NO_OPEN_12"],
+      "p3_unresolved":outcomes["P3_UNRESOLVED"],
       "sum_net_pct":round(sum(returns),4),
       "compounded_net_pct":round((compounded-1)*100,4),
       "avg_rr":round(sum(rr_values)/len(rr_values),3) if rr_values else None,
       "median_rr":round(sorted(rr_values)[len(rr_values)//2],3) if rr_values else None,
-      "outcomes":dict(outcomes),"events":pairs}
+      "outcomes":dict(outcomes),"events":events}
 
 def main():
     end_dt=datetime.now(timezone.utc).replace(second=0,microsecond=0)
@@ -203,10 +300,10 @@ def main():
         print(f"{label}: ND1={r['nd1_count']} | ND1-ND2 pairs={r['nd2_pairs']} | open 1-2={r['pairs_with_open_12']} | wins={r['wins']} losses={r['losses']} | win rate={r['win_rate_pct']}% | net={r['sum_net_pct']}%",flush=True)
     obj={"symbol":SYMBOL,"source":"Kraken Futures trade candles","start_utc":stamp(start),"end_utc":stamp(end),
          "pivot_left":LEFT,"pivot_right":RIGHT,
-         "nd_pair_definition":"Two consecutive confirmed lower swing highs, each below the same preceding swing-high anchor; first lower high is ND1 and second is ND2. Both occur within an established HH+HL uptrend context.",
+         "nd_pair_definition":{"SHORT":"Two consecutive confirmed lower swing highs, both below the same preceding swing-high anchor in an established HH+HL uptrend.","LONG":"Two consecutive confirmed higher swing lows, both above the same preceding swing-low anchor in an established LL+LH downtrend."},
          "entry":"Close of ND2 confirmation candle",
-         "sl":"Higher of ND1 and ND2 swing-high prices",
-         "tp":"Point 2 of the latest still-open low 1-2 structure at ND2 confirmation",
+         "sl":{"SHORT":"Higher of ND1 and ND2 swing-high prices","LONG":"Lower of ND1 and ND2 swing-low prices"},
+         "tp":{"SHORT":"Point 2 of the latest still-open low 1-2 structure at ND2 confirmation","LONG":"Point 2 of the latest still-open high 1-2 structure at ND2 confirmation"},
          "evaluation":"From candle after ND2 confirmation through point-3 pivot candle; if SL and TP are both touched in one candle, count SL first.",
          "net_return":"For each resolved trade, +reward/entry for TP and -risk/entry for SL; sum assumes equal notional per trade. Compounded figure assumes sequential reinvestment of full equity and excludes fees/slippage.",
          "results":results}
