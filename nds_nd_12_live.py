@@ -110,44 +110,71 @@ def build_open_structures(highs, lows):
 
 def detect_nd(df, highs, lows):
     candidates = []
-    # SHORT: established HH+HL, then two consecutive lower highs under the same anchor.
-    for j, anchor in enumerate(highs):
-        if not trend_up(highs, lows, anchor["confirm"]):
-            continue
-        later = [p for p in highs if p["idx"] > anchor["idx"] and p["confirm"] < len(df)]
-        nd1 = None
-        for p in later:
-            if p["price"] >= anchor["price"]:
-                nd1 = None
-            elif nd1 is None:
-                nd1 = p
-            elif p["price"] < nd1["price"]:
-                candidates.append({"direction":"SHORT","anchor":anchor,"nd1":nd1,"nd2":p})
-                nd1 = None
-            else:
-                # A non-lower second node becomes the new ND1 under the same anchor.
-                nd1 = p
-    # LONG: established LL+LH, then two consecutive higher lows over the same anchor.
-    for anchor in lows:
-        if not trend_down(highs, lows, anchor["confirm"]):
-            continue
-        later = [p for p in lows if p["idx"] > anchor["idx"] and p["confirm"] < len(df)]
-        nd1 = None
-        for p in later:
-            if p["price"] <= anchor["price"]:
-                nd1 = None
-            elif nd1 is None:
-                nd1 = p
-            elif p["price"] > nd1["price"]:
-                candidates.append({"direction":"LONG","anchor":anchor,"nd1":nd1,"nd2":p})
-                nd1 = None
-            else:
-                nd1 = p
+
+    # Determine the CURRENT confirmed market structure first.
+    # This prevents an old downtrend's LONG pattern from being selected
+    # while the latest confirmed structure is still HH+HL (or vice versa).
+    current_up = (len(highs) >= 2 and len(lows) >= 2
+                  and highs[-1]["price"] > highs[-2]["price"]
+                  and lows[-1]["price"] > lows[-2]["price"])
+    current_down = (len(highs) >= 2 and len(lows) >= 2
+                    and highs[-1]["price"] < highs[-2]["price"]
+                    and lows[-1]["price"] < lows[-2]["price"])
+
+    # SHORT in an uptrend: ND1 is the first confirmed lower-high pivot
+    # below the trend's anchor high. ND2 must be strictly LOWER than ND1.
+    if current_up:
+        for anchor in highs:
+            if not trend_up(highs, lows, anchor["confirm"]):
+                continue
+            later = [p for p in highs
+                     if p["idx"] > anchor["idx"] and p["confirm"] < len(df)]
+            nd1 = None
+            for p in later:
+                if p["price"] >= anchor["price"]:
+                    # A new/equal trend high invalidates this anchor sequence.
+                    nd1 = None
+                elif nd1 is None:
+                    nd1 = p
+                elif p["price"] < nd1["price"]:
+                    candidates.append({"direction": "SHORT", "anchor": anchor,
+                                       "nd1": nd1, "nd2": p})
+                    nd1 = None
+                # A pivot between ND1 and the anchor is not ND2.
+                # Keep the original ND1; never promote a higher pivot to ND2.
+
+    # LONG in a downtrend: exact inverse. ND2 must be strictly HIGHER than ND1.
+    if current_down:
+        for anchor in lows:
+            if not trend_down(highs, lows, anchor["confirm"]):
+                continue
+            later = [p for p in lows
+                     if p["idx"] > anchor["idx"] and p["confirm"] < len(df)]
+            nd1 = None
+            for p in later:
+                if p["price"] <= anchor["price"]:
+                    nd1 = None
+                elif nd1 is None:
+                    nd1 = p
+                elif p["price"] > nd1["price"]:
+                    candidates.append({"direction": "LONG", "anchor": anchor,
+                                       "nd1": nd1, "nd2": p})
+                    nd1 = None
+                # A pivot between ND1 and the anchor is not ND2.
+                # Keep the original ND1; never promote a lower pivot to ND2.
+
     if not candidates:
         return None
-    # Only a setup whose ND2 is confirmed by the latest closed candle is a fresh signal.
     candidates.sort(key=lambda x: (x["nd2"]["confirm"], x["nd2"]["idx"]))
-    return candidates[-1]
+    setup = candidates[-1]
+
+    # Final hard validation: a SHORT's ND2 cannot be above ND1;
+    # a LONG's ND2 cannot be below ND1.
+    if setup["direction"] == "SHORT" and not setup["nd2"]["price"] < setup["nd1"]["price"]:
+        return None
+    if setup["direction"] == "LONG" and not setup["nd2"]["price"] > setup["nd1"]["price"]:
+        return None
+    return setup
 
 def latest_open_target(structures, nd1_confirm, nd2_confirm):
     # The target 1-2 must already exist before ND1 and remain open through ND2.
@@ -206,9 +233,13 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
             p=setup[key]; x=p["idx"]-offset
             if 0 <= x < len(view):
                 ax.scatter([x],[p["price"]],s=145,marker=marker,color=color,edgecolors="white",zorder=10)
-                ax.annotate(label,(x,p["price"]),xytext=(0,dy//2),
+                # Anchor ND labels to the exact wick extreme of their pivot candle.
+                y_label = float(df.iloc[p["idx"]]["high"] if setup["direction"] == "SHORT"
+                                else df.iloc[p["idx"]]["low"]) if label in ("ND1", "ND2") else p["price"]
+                ax.annotate(label,(x,y_label),xytext=(0,dy//2),
                             textcoords="offset points",ha="center",fontsize=12,fontweight="bold",
-                            color=color,bbox={"boxstyle":"round,pad=.18","fc":"white","ec":color,"lw":1.0,"alpha":.85})
+                            color=color,bbox={"boxstyle":"round,pad=.18","fc":"white","ec":color,"lw":1.0,"alpha":.85},
+                            arrowprops={"arrowstyle":"-","color":color,"lw":1.0})
         ax.axhline(setup["nd2"]["price"],color="#dc2626",linestyle="--",alpha=.45,linewidth=1)
     ax.set_title(f"NDS ND1 / ND2 LIVE | {SYMBOL} | M1 | PIVOT 1/1 | LAST {len(view)} CLOSED CANDLES",fontsize=19,fontweight="bold")
     ax.set_ylabel("Price"); ax.set_xlabel("UTC time")
