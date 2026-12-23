@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """NDS ND1/ND2 live monitor: M1, 1/1 wick pivots, Telegram chart, paper signals only."""
+# Workflow validation update: Telegram credentials are read from Actions secrets.
 import os, sqlite3, logging
 from datetime import datetime, timezone
 from pathlib import Path
