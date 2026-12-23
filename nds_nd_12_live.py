@@ -239,40 +239,38 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
         ax.add_patch(Rectangle((i-width/2, body_low), width, body_h, facecolor=color, edgecolor=color, linewidth=.9, zorder=3))
     # Do not draw raw H/L pivot labels or markers; show only numbered 1-2
     # structures and the explicitly labeled ND/target points below.
-    # Number HIGH pivots and LOW pivots independently.
-    # Each side runs its own repeating 1-2-3 sequence. Once a third pivot
-    # exists, the entire completed triple is hidden; the next same-side
-    # pivot starts a fresh visible cycle at 1.
+    # Number every pivot independently by side, INCLUDING the active ND anchor.
+    # Each side repeats 1-2-3. Once a triple is complete, replace all three
+    # numeric labels with '*' so the user can verify they were counted;
+    # the next pivot of that same side starts again at 1.
     low_pivots = sorted(lows, key=lambda p: p["idx"])
     high_pivots = sorted(highs, key=lambda p: p["idx"])
-    # The ND anchor is a separate reference point, never a numbered 1/2/3 pivot.
-    if setup and setup.get("anchor"):
-        anchor_idx = setup["anchor"]["idx"]
-        if setup.get("direction") == "LONG":
-            low_pivots = [p for p in low_pivots if p["idx"] != anchor_idx]
-        elif setup.get("direction") == "SHORT":
-            high_pivots = [p for p in high_pivots if p["idx"] != anchor_idx]
+    anchor_idx = setup["anchor"]["idx"] if setup and setup.get("anchor") else None
     for pivots, color, side_name in (
         (low_pivots, "#dc2626", "LOW"),
         (high_pivots, "#16a34a", "HIGH"),
     ):
-        remainder = len(pivots) % 3
-        open_cycle = pivots[-remainder:] if remainder else []
+        completed_count = (len(pivots) // 3) * 3
         visible_nodes = 0
-        for number, p in enumerate(open_cycle, start=1):
+        for pivot_index, p in enumerate(pivots):
+            # Completed triples are marked with a star on every member.
+            # Only the unfinished cycle carries active labels 1 and/or 2.
+            label = "*" if pivot_index < completed_count else str(pivot_index - completed_count + 1)
             x = p["idx"] - offset
             if 0 <= x < len(view):
                 ax.scatter([x], [p["price"]], s=125, marker="D", color=color,
                            edgecolors="white", linewidths=.9, zorder=8)
-                ax.annotate(str(number), (x, p["price"]), xytext=(0, 17 if number == 1 else -17),
+                dy = 17 if label in ("1", "*") else -17
+                ax.annotate(label, (x, p["price"]), xytext=(0, dy),
                             textcoords="offset points", ha="center",
-                            va="bottom" if number == 1 else "top",
+                            va="bottom" if dy > 0 else "top",
                             fontsize=16, fontweight="bold", color=color,
                             bbox={"boxstyle":"round,pad=.22","fc":"white","ec":color,"lw":1.2,"alpha":.96},
                             zorder=12)
                 visible_nodes += 1
-        log.info("%s pivot numbering: total=%s completed_triples=%s open_cycle_nodes=%s visible_nodes=%s",
-                 side_name, len(pivots), len(pivots)//3, remainder, visible_nodes)
+        log.info("%s pivot numbering: total=%s completed_triples=%s starred_nodes=%s open_cycle_nodes=%s visible_nodes=%s anchor_included=%s",
+                 side_name, len(pivots), len(pivots)//3, completed_count, len(pivots)%3,
+                 visible_nodes, anchor_idx in {p["idx"] for p in pivots})
     # Show ONLY the exact pre-ND1 open 1-2 structure selected as this setup's target.
     # Do not draw the latest unrelated structure as if it were the trade target.
     if target:
@@ -287,7 +285,7 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
                 ha="left",va="top",fontsize=15,fontweight="bold",color="#b42318",
                 bbox={"boxstyle":"round,pad=.35","fc":"white","ec":"#b42318","alpha":.95})
     if setup:
-        for label,key,color,marker,dy in (("ANCHOR","anchor","#6b7280","s",22),("ND1","nd1","#d97706","o",-22),("ND2","nd2","#dc2626","o",24)):
+        for label,key,color,marker,dy in (("ANCHOR","anchor","#6b7280","s",72),("ND1","nd1","#d97706","o",-22),("ND2","nd2","#dc2626","o",24)):
             p=setup[key]; x=p["idx"]-offset
             if 0 <= x < len(view):
                 ax.scatter([x],[p["price"]],s=145,marker=marker,color=color,edgecolors="white",zorder=10)
