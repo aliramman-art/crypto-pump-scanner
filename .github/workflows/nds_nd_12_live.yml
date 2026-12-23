@@ -1,4 +1,4 @@
-name: NDS ND1 ND2 M5 Structure M1 Entry
+name: NDS ND1 ND2 M5 Only
 on:
   schedule:
     - cron: "*/3 * * * *"
@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: nds-nd-12-live-m5-m1
+  group: nds-nd-12-live-m5-only
   cancel-in-progress: false
 
 jobs:
@@ -40,7 +40,7 @@ jobs:
           key: nds-nd-12-live-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
             nds-nd-12-live-${{ github.ref_name }}-
-      - name: Run M5 structure and M1 entry monitor
+      - name: Run M5-only structure and trade monitor
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -51,11 +51,11 @@ jobs:
         with:
           path: nds_nd_12_live.sqlite3
           key: nds-nd-12-live-${{ github.ref_name }}-${{ github.run_id }}
-      - name: Upload M5 structure chart
+      - name: Upload M5-only chart
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nds-nd-12-live-m5-m1-chart
+          name: nds-nd-12-live-m5-only-chart
           path: nds_nd_12_live_charts/
           if-no-files-found: warn
           retention-days: 7
