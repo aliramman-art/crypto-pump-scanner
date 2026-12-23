@@ -239,22 +239,29 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
         ax.add_patch(Rectangle((i-width/2, body_low), width, body_h, facecolor=color, edgecolor=color, linewidth=.9, zorder=3))
     # Do not draw raw H/L pivot labels or markers; show only numbered 1-2
     # structures and the explicitly labeled ND/target points below.
-    # Number every pivot independently by side, INCLUDING the active ND anchor.
-    # Each side repeats 1-2-3. Once a triple is complete, replace all three
-    # numeric labels with '*' so the user can verify they were counted;
-    # the next pivot of that same side starts again at 1.
-    low_pivots = sorted(lows, key=lambda p: p["idx"])
-    high_pivots = sorted(highs, key=lambda p: p["idx"])
-    anchor_idx = setup["anchor"]["idx"] if setup and setup.get("anchor") else None
-    for pivots, color, side_name in (
-        (low_pivots, "#dc2626", "LOW"),
-        (high_pivots, "#16a34a", "HIGH"),
+    # Number only directional continuation pivots, independently for HIGHs and LOWs.
+    # HIGH: each accepted pivot must be strictly higher than the previous accepted HIGH.
+    # LOW: each accepted pivot must be strictly lower than the previous accepted LOW.
+    # Every third accepted pivot completes a cycle: mark all three with '*',
+    # then restart at 1 on the next qualifying pivot. Anchor is NOT excluded.
+    for pivots, color, side_name, is_high in (
+        (sorted(lows, key=lambda p: p["idx"]), "#dc2626", "LOW", False),
+        (sorted(highs, key=lambda p: p["idx"]), "#16a34a", "HIGH", True),
     ):
-        completed_count = (len(pivots) // 3) * 3
+        qualifying = []
+        previous_price = None
+        for p in pivots:
+            value = float(p["price"])
+            if previous_price is None:
+                qualifying.append(p)
+                previous_price = value
+            elif (value > previous_price) if is_high else (value < previous_price):
+                qualifying.append(p)
+                previous_price = value
+
+        completed_count = (len(qualifying) // 3) * 3
         visible_nodes = 0
-        for pivot_index, p in enumerate(pivots):
-            # Completed triples are marked with a star on every member.
-            # Only the unfinished cycle carries active labels 1 and/or 2.
+        for pivot_index, p in enumerate(qualifying):
             label = "*" if pivot_index < completed_count else str(pivot_index - completed_count + 1)
             x = p["idx"] - offset
             if 0 <= x < len(view):
@@ -268,9 +275,11 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
                             bbox={"boxstyle":"round,pad=.22","fc":"white","ec":color,"lw":1.2,"alpha":.96},
                             zorder=12)
                 visible_nodes += 1
-        log.info("%s pivot numbering: total=%s completed_triples=%s starred_nodes=%s open_cycle_nodes=%s visible_nodes=%s anchor_included=%s",
-                 side_name, len(pivots), len(pivots)//3, completed_count, len(pivots)%3,
-                 visible_nodes, anchor_idx in {p["idx"] for p in pivots})
+        log.info("%s directional numbering: all_pivots=%s qualifying=%s ignored=%s completed_triples=%s starred_nodes=%s open_cycle_nodes=%s visible_nodes=%s anchor_qualifies=%s",
+                 side_name, len(pivots), len(qualifying), len(pivots)-len(qualifying),
+                 len(qualifying)//3, completed_count, len(qualifying)%3, visible_nodes,
+                 bool(setup and setup.get("anchor") and any(
+                     p["idx"] == setup["anchor"]["idx"] for p in qualifying)))
     # Show ONLY the exact pre-ND1 open 1-2 structure selected as this setup's target.
     # Do not draw the latest unrelated structure as if it were the trade target.
     if target:
