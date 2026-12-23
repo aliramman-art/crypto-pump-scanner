@@ -84,6 +84,15 @@ def analyze(label,interval,start,end):
                 a["closed_confirm"]=confirm
                 a["closed_confirm_time"]=cs[confirm]["time"]
                 closed_now.append(a)
+                for event in nds:
+                    if event.get("_target") is a and event.get("closed_confirm_idx") is None:
+                        event["closed_confirm_idx"]=confirm
+                        event["p3_time"]=stamp(cs[p["idx"]]["time"])
+                        event["p3_confirmed_time"]=stamp(cs[confirm]["time"])
+                        event["p3_low"]=p["price"]
+                        event["bars_from_nd_confirmation"]=confirm-event["nd_confirm_idx"]
+                        event["minutes_from_nd_confirmation"]=(cs[confirm]["time"]-cs[event["nd_confirm_idx"]]["time"])//60
+                        event["drop_from_confirmation_close_pct"]=round((event["confirmation_close"]-p["price"])/event["confirmation_close"]*100,4)
 
             # A pivot used as point 3 cannot also open a fresh 1-2.
             if completed:
@@ -115,24 +124,43 @@ def analyze(label,interval,start,end):
                     prior_l[-1]["price"]>prior_l[-2]["price"])
                 if up:
                     match=bool(latest_before and any(a is latest_before for a in closed_now))
-                    nds.append({"pivot_time":stamp(cs[p["idx"]]["time"]),
-                                "confirmed_time":stamp(cs[confirm]["time"]),
-                                "nd_high":p["price"],
-                                "latest_open_12":latest_before is not None,
-                                "latest_12_closed_same_confirmation":match,
-                                "closed_12_count_same_confirmation":len(closed_now)})
+                    event={"pivot_time":stamp(cs[p["idx"]]["time"]), "confirmed_time":stamp(cs[confirm]["time"]),
+                           "nd_high":p["price"], "nd_confirm_idx":confirm, "confirmation_close":cs[confirm]["close"],
+                           "latest_open_12":latest_before is not None,
+                           "latest_12_closed_same_confirmation":match,
+                           "closed_12_count_same_confirmation":len(closed_now),
+                           "closed_confirm_idx":None, "_target":latest_before}
+                    if latest_before is not None and latest_before.get("p3") is not None:
+                        cp=latest_before["p3"]
+                        event["closed_confirm_idx"]=confirm
+                        event["p3_time"]=stamp(cs[cp["idx"]]["time"])
+                        event["p3_confirmed_time"]=stamp(cs[confirm]["time"])
+                        event["p3_low"]=cp["price"]
+                        event["bars_from_nd_confirmation"]=0
+                        event["minutes_from_nd_confirmation"]=0
+                        event["drop_from_confirmation_close_pct"]=round((cs[confirm]["close"]-cp["price"])/cs[confirm]["close"]*100,4)
+                    nds.append(event)
             seen_h.append(p)
 
     total=len(nds)
-    with_open=sum(x["latest_open_12"] for x in nds)
+    with_open=[x for x in nds if x["latest_open_12"]]
+    resolved=[x for x in with_open if x["closed_confirm_idx"] is not None]
+    for x in nds:
+        x.pop("_target",None); x.pop("nd_confirm_idx",None); x.pop("closed_confirm_idx",None)
     same=sum(x["latest_12_closed_same_confirmation"] for x in nds)
+    lags=[x["bars_from_nd_confirmation"] for x in resolved]
+    drops=[x["drop_from_confirmation_close_pct"] for x in resolved]
     return {"timeframe":label,"interval":interval,"candles":len(cs),
       "first_candle":stamp(cs[0]["time"]),"last_candle":stamp(cs[-1]["time"]),
       "pivot_highs":len(hs),"pivot_lows":len(ls),"nd_count":total,
-      "nd_with_latest_12_open":with_open,"nd_without_open_12":total-with_open,
+      "nd_with_latest_12_open":len(with_open),"nd_without_open_12":total-len(with_open),
       "nd_same_time_12_closed":same,
-      "same_time_pct_all_nd":round(100*same/total,2) if total else None,
-      "same_time_pct_nd_with_open_12":round(100*same/with_open,2) if with_open else None,
+      "nd_with_open_12_later_closed":len(resolved),
+      "nd_with_open_12_not_closed_by_end":len(with_open)-len(resolved),
+      "pct_open_12_closed_after_nd":round(100*len(resolved)/len(with_open),2) if with_open else None,
+      "median_bars_to_close":sorted(lags)[len(lags)//2] if lags else None,
+      "median_minutes_to_close":sorted([x["minutes_from_nd_confirmation"] for x in resolved])[len(resolved)//2] if resolved else None,
+      "median_drop_from_confirmation_close_pct":round(sorted(drops)[len(drops)//2],4) if drops else None,
       "nd_events":nds}
 
 def main():
@@ -143,22 +171,22 @@ def main():
     for label,interval in FRAMES.items():
         print(f"Downloading/analyzing {SYMBOL} {label} ...",flush=True)
         r=analyze(label,interval,start,end); results.append(r)
-        print(f"{label}: ND={r['nd_count']} | latest 1-2 open={r['nd_with_latest_12_open']} | same-confirmation close={r['nd_same_time_12_closed']} | all ND={r['same_time_pct_all_nd']}% | with open={r['same_time_pct_nd_with_open_12']}%",flush=True)
+        print(f"{label}: ND={r['nd_count']} | open 1-2={r['nd_with_latest_12_open']} | later closed={r['nd_with_open_12_later_closed']} ({r['pct_open_12_closed_after_nd']}%) | median lag={r['median_bars_to_close']} bars",flush=True)
     obj={"symbol":SYMBOL,"source":"Kraken Futures trade candles","start_utc":stamp(start),"end_utc":stamp(end),
          "pivot_left":LEFT,"pivot_right":RIGHT,"nd_definition":"confirmed swing high lower than immediately preceding confirmed swing high, gated by established HH+HL uptrend",
-         "same_time_definition":"the latest active low 1-2 immediately before the confirmation bar is closed by a lower third swing low confirmed on the same candle as ND confirmation; low events are processed before ND highs on that confirmation bar",
+         "follow_through_definition":"for every ND confirmation with an active latest low 1-2, track that exact 1-2 forward until a later confirmed point 3 closes it or the data ends",
          "structure_assumption":"a low pivot that closes an active 1-2 as point 3 cannot also open a new 1-2",
          "results":results}
     (OUT/"results.json").write_text(json.dumps(obj,indent=2),encoding="utf-8")
-    lines=["# NDS ND vs latest open low 1-2",f"- Symbol: {SYMBOL} (Kraken Futures)",f"- Period: {stamp(start)} to {stamp(end)}",
+    lines=["# NDS ND follow-through to close latest open low 1-2",f"- Symbol: {SYMBOL} (Kraken Futures)",f"- Period: {stamp(start)} to {stamp(end)}",
       f"- Pivot confirmation: {LEFT} candles left and {RIGHT} candles right.",
       "- ND: a confirmed swing high lower than the immediately preceding confirmed swing high, gated by an established uptrend (the previous two highs and previous two lows are rising).",
       "- A low 1-2 opens when a confirmed swing low is below the preceding confirmed swing low during HH+HL uptrend; it closes at 3 when a later confirmed swing low is below point 2, independently of the HH+HL opening gate. A pivot that closes a 1-2 as point 3 cannot also open a new 1-2.",
-      "- Same-time means the third low and ND are both confirmed on the same candle. This avoids treating a setup that closed earlier as an ND coincidence.",
-      "", "| TF | Candles | ND total | ND with latest 1-2 open | No open 1-2 | Same-time close | % all ND | % ND with open |",
-      "|---|---:|---:|---:|---:|---:|---:|---:|"]
+      "- For each ND with an active latest 1-2, follow that exact structure forward. Success means a later confirmed swing low below point 2 forms point 3 and closes it.",
+      "", "| TF | ND with open 1-2 | Later closed | Not closed by end | Close rate | Median lag (bars) | Median price drop from ND-confirm close |",
+      "|---|---:|---:|---:|---:|---:|---:|"]
     for r in results:
-        lines.append(f"| {r['timeframe']} | {r['candles']} | {r['nd_count']} | {r['nd_with_latest_12_open']} | {r['nd_without_open_12']} | {r['nd_same_time_12_closed']} | {r['same_time_pct_all_nd']}% | {r['same_time_pct_nd_with_open_12']}% |")
+        lines.append(f"| {r['timeframe']} | {r['nd_with_latest_12_open']} | {r['nd_with_open_12_later_closed']} | {r['nd_with_open_12_not_closed_by_end']} | {r['pct_open_12_closed_after_nd']}% | {r['median_bars_to_close']} | {r['median_drop_from_confirmation_close_pct']}% |")
     lines += ["","## ND event details",""]
     for r in results:
         lines += [f"### {r['timeframe']}",""]
