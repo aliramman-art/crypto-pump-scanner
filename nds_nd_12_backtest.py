@@ -271,6 +271,55 @@ def analyze(label,interval,start,end):
     wins=outcomes["WIN_TP"]; losses=outcomes["LOSS_SL"]+outcomes["LOSS_SAME_CANDLE"]
     n=wins+losses; compounded=1.0
     for value in returns: compounded*=1+value/100
+    # Compare three target-structure validity rules without changing ND detection,
+    # entry, SL/TP, or the baseline outcome evaluation above.
+    scenario_defs = {
+        "CURRENT_PIVOT_MAY_PRECEDE_ENTRY": lambda e: True,
+        "P3_MUST_NOT_BE_CONFIRMED_BY_ENTRY": lambda e: not e.get("target_p3_confirmed_by_entry", False),
+        "P3_PIVOT_MUST_NOT_PRECEDE_ENTRY": lambda e: not e.get("target_p3_pivot_before_entry", False),
+    }
+    scenario_stats = {}
+    for scenario_name, keep_event in scenario_defs.items():
+        eligible = [e for e in events if e["has_open_12"] and keep_event(e)]
+        excluded = [e for e in events if e["has_open_12"] and not keep_event(e)]
+        counts = defaultdict(int)
+        side_counts = {"SHORT": defaultdict(int), "LONG": defaultdict(int)}
+        scenario_returns = []
+        for e in eligible:
+            counts[e["outcome"]] += 1
+            side_counts[e["direction"]][e["outcome"]] += 1
+            if e.get("net_return_pct") is not None:
+                scenario_returns.append(e["net_return_pct"])
+        sw = counts["WIN_TP"]
+        sloss = counts["LOSS_SL"] + counts["LOSS_SAME_CANDLE"]
+        sn = sw + sloss
+        s_compounded = 1.0
+        for value in scenario_returns:
+            s_compounded *= 1 + value / 100
+        by_side = {}
+        for side, sc in side_counts.items():
+            side_n = sc["WIN_TP"] + sc["LOSS_SL"] + sc["LOSS_SAME_CANDLE"]
+            by_side[side] = {
+                "wins": sc["WIN_TP"],
+                "losses": sc["LOSS_SL"] + sc["LOSS_SAME_CANDLE"],
+                "win_rate_pct": round(sc["WIN_TP"] / side_n * 100, 2) if side_n else None,
+                "sum_net_pct": round(sum(e["net_return_pct"] for e in eligible
+                    if e["direction"] == side and e.get("net_return_pct") is not None), 4),
+            }
+        scenario_stats[scenario_name] = {
+            "events_with_open_12": sum(e["has_open_12"] for e in events),
+            "included": len(eligible),
+            "excluded_target_closed": len(excluded),
+            "wins": sw, "losses": sloss,
+            "win_rate_pct": round(sw / sn * 100, 2) if sn else None,
+            "no_hit": counts["NO_HIT"],
+            "p3_unresolved": counts["P3_UNRESOLVED"],
+            "invalid_levels": counts["INVALID_LEVELS"],
+            "sum_net_pct": round(sum(scenario_returns), 4),
+            "compounded_net_pct": round((s_compounded - 1) * 100, 4),
+            "short": by_side["SHORT"], "long": by_side["LONG"],
+        }
+
     for e in events: e.pop("_target",None)
     return {"timeframe":label,"interval":interval,"candles":len(cs),
         "first_candle":stamp(cs[0]["time"]),"last_candle":stamp(cs[-1]["time"]),
@@ -283,6 +332,7 @@ def analyze(label,interval,start,end):
         "p3_unresolved":outcomes["P3_UNRESOLVED"],
         "p3_diagnostics":dict(p3_diagnostics),
         "target_structure_diagnostics":dict(target_diagnostics),
+        "target_validity_scenarios":scenario_stats,
         "sum_net_pct":round(sum(returns),4),
         "compounded_net_pct":round((compounded-1)*100,4),
         "avg_rr":round(sum(rr_values)/len(rr_values),3) if rr_values else None,
@@ -331,6 +381,14 @@ def main():
     lines += ["","## Target 1-2 structure diagnostics",""]
     for r in results:
         lines.append(f"- {r['timeframe']}: {json.dumps(r['target_structure_diagnostics'],ensure_ascii=False)}")
+    lines += ["","## Target 1-2 validity scenario comparison",
+      "| TF | Scenario | Included | Excluded closed | Wins/Losses | Win rate | No hit | P3 unresolved | Invalid | Net % | Compounded % |",
+      "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for r in results:
+        for name, st in r["target_validity_scenarios"].items():
+            lines.append(f"| {r['timeframe']} | {name} | {st['included']} | {st['excluded_target_closed']} | {st['wins']}/{st['losses']} | {st['win_rate_pct']}% | {st['no_hit']} | {st['p3_unresolved']} | {st['invalid_levels']} | {st['sum_net_pct']}% | {st['compounded_net_pct']}% |")
+            lines.append(f"| {r['timeframe']} | {name} SHORT | - | - | {st['short']['wins']}/{st['short']['losses']} | {st['short']['win_rate_pct']}% | - | - | - | {st['short']['sum_net_pct']}% | - |")
+            lines.append(f"| {r['timeframe']} | {name} LONG | - | - | {st['long']['wins']}/{st['long']['losses']} | {st['long']['win_rate_pct']}% | - | - | - | {st['long']['sum_net_pct']}% | - |")
     lines += ["","## Trade details",""]
     for r in results:
         lines += [f"### {r['timeframe']}",""]
