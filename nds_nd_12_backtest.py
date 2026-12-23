@@ -191,7 +191,11 @@ def main():
     for r in results:
         lines += [f"### {r['timeframe']}",""]
         for e in r["nd_events"]:
-            lines.append(f"- ND confirmed {e['confirmed_time']} (pivot {e['pivot_time']}), high={e['nd_high']}; latest 1-2 open={e['latest_open_12']}; same-confirmation close={e['latest_12_closed_same_confirmation']}.")
+            if e["latest_open_12"]:
+                outcome="closed" if e.get("p3_confirmed_time") else "NOT CLOSED by data end"
+                extra=(f"; point 3={e.get('p3_low')} confirmed {e.get('p3_confirmed_time')}; lag={e.get('bars_from_nd_confirmation')} bars; drop={e.get('drop_from_confirmation_close_pct')}%"
+                       if e.get("p3_confirmed_time") else "")
+                lines.append(f"- ND {e['confirmed_time']} high={e['nd_high']}; latest 1-2 {outcome}{extra}.")
         lines.append("")
     report="\n".join(lines)
     (OUT/"report.md").write_text(report,encoding="utf-8")
