@@ -100,69 +100,63 @@ def basic_pairs(df, market, tf):
 def exact_nd_events(df, market, tf):
     ps=pivots(df); highs=[p for p in ps if p["kind"]=="H"]; lows=[p for p in ps if p["kind"]=="L"]
     rows=[]
-    # Each historical pair is tested independently. The target must predate ND1 and survive until ND2.
     for side, targets, anchors in [("SHORT",lows,highs),("LONG",highs,lows)]:
         pair_type="LOW_PAIR" if side=="SHORT" else "HIGH_PAIR"
         pair_ok=(lambda a,b:b["price"]<a["price"]) if side=="SHORT" else (lambda a,b:b["price"]>a["price"])
         nd_ok=(lambda a,b:b["price"]<a["price"]) if side=="SHORT" else (lambda a,b:b["price"]>a["price"])
+        # Linear scan of the opposing pivots avoids repeatedly rebuilding large suffixes.
         for j in range(1,len(targets)):
             n1,n2=targets[j-1],targets[j]
             if not pair_ok(n1,n2): continue
-            # Find all possible anchors after node2; latest one defines the local trend reference.
-            later_anchors=[p for p in anchors if p["i"]>n2["i"]]
-            for anchor in later_anchors:
-                after_anchor=[p for p in anchors if p["i"]>anchor["i"]]
-                nd1=next((p for p in after_anchor if (p["price"]<anchor["price"] if side=="SHORT" else p["price"]>anchor["price"])),None)
-                if nd1 is None: continue
-                nd2=next((p for p in after_anchor if p["i"]>nd1["i"] and nd_ok(nd1,p)),None)
-                if nd2 is None: continue
-                # Anchor must be the last opposing pivot before ND1.
-                prior=[p for p in anchors if n2["i"]<p["i"]<nd1["i"]]
-                if not prior or prior[-1]["i"]!=anchor["i"]: continue
-                # Pair must still be open at ND1 and ND2.
-                invalid_before=[p for p in targets if n2["i"]<p["i"]<=nd2["i"] and
-                    (p["price"]<n2["price"] if side=="SHORT" else p["price"]>n2["price"])]
-                if invalid_before: continue
-                # Find the first target touch and the first break of the trend anchor after ND2.
-                post=df.iloc[nd2["i"]+1:]
-                if post.empty: continue
-                if side=="SHORT":
-                    target_hits=post[post["low"]<=n2["price"]]
-                    anchor_hits=post[post["high"]>anchor["price"]]
-                else:
-                    target_hits=post[post["high"]>=n2["price"]]
-                    anchor_hits=post[post["low"]<anchor["price"]]
-                th=target_hits.index[0] if len(target_hits) else None
-                ah=anchor_hits.index[0] if len(anchor_hits) else None
-                if th is not None and ah is not None and th==ah:
-                    outcome="AMBIGUOUS_SAME_CANDLE"
-                    outcome_time=th
-                elif th is not None and (ah is None or th<ah):
-                    outcome="TARGET_NODE2_REACHED_FIRST"; outcome_time=th
-                elif ah is not None:
-                    outcome="ANCHOR_BROKEN_ND_FAILED_FIRST"; outcome_time=ah
-                else:
-                    outcome="UNRESOLVED_AT_SAMPLE_END"; outcome_time=None
-                # Count bars elapsed from ND2 confirmation to the event or sample end.
-                end_idx=df.index.get_loc(outcome_time) if outcome_time is not None else len(df)-1
-                bars_elapsed=end_idx-nd2["i"]
-                rows.append({
-                    "market":market,"timeframe":tf,"direction":side,"target_structure":pair_type,
-                    "target_node1_time":n1["time"].isoformat(),"target_node1":n1["price"],
-                    "target_node2_time":n2["time"].isoformat(),"target_node2":n2["price"],
-                    "anchor_time":anchor["time"].isoformat(),"anchor_price":anchor["price"],
-                    "nd1_time":nd1["time"].isoformat(),"nd1_price":nd1["price"],
-                    "nd2_time":nd2["time"].isoformat(),"nd2_price":nd2["price"],
-                    "target_open_at_nd1_nd2":True,"outcome":outcome,
-                    "outcome_time":outcome_time.isoformat() if outcome_time is not None else "",
-                    "bars_from_nd2_to_outcome":int(bars_elapsed),
-                    "minutes_from_nd2_to_outcome":round(bars_elapsed*({"M1":1,"M5":5,"M15":15,"H1":60}[tf]),2),
-                    "target_distance_pct_from_nd2":round(pct(nd2["price"],n2["price"]),4),
-                    "anchor_distance_pct_from_nd2":round(pct(nd2["price"],anchor["price"]),4),
-                    "sample_end":df.index[-1].isoformat()
-                })
-                # One target structure is paired with its first valid ND sequence only.
-                break
+            after=[p for p in anchors if p["i"]>n2["i"]]
+            if len(after)<2: continue
+            anchor=nd1=nd2=None
+            for k in range(len(after)-1):
+                candidate, following=after[k],after[k+1]
+                if nd_ok(candidate,following):
+                    anchor,nd1=candidate,following
+                    nd2=next((p for p in after[k+2:] if nd_ok(nd1,p)),None)
+                    if nd2 is not None: break
+            if anchor is None or nd2 is None: continue
+            # The target structure must remain open until ND2 confirmation.
+            invalid=[p for p in targets if n2["i"]<p["i"]<=nd2["i"] and
+                (p["price"]<n2["price"] if side=="SHORT" else p["price"]>n2["price"])]
+            if invalid: continue
+            post=df.iloc[nd2["i"]+1:]
+            if post.empty: continue
+            if side=="SHORT":
+                target_hits=post[post["low"]<=n2["price"]]
+                anchor_hits=post[post["high"]>anchor["price"]]
+            else:
+                target_hits=post[post["high"]>=n2["price"]]
+                anchor_hits=post[post["low"]<anchor["price"]]
+            th=target_hits.index[0] if len(target_hits) else None
+            ah=anchor_hits.index[0] if len(anchor_hits) else None
+            if th is not None and ah is not None and th==ah:
+                outcome="AMBIGUOUS_SAME_CANDLE"; outcome_time=th
+            elif th is not None and (ah is None or th<ah):
+                outcome="TARGET_NODE2_REACHED_FIRST"; outcome_time=th
+            elif ah is not None:
+                outcome="ANCHOR_BROKEN_ND_FAILED_FIRST"; outcome_time=ah
+            else:
+                outcome="UNRESOLVED_AT_SAMPLE_END"; outcome_time=None
+            end_idx=df.index.get_loc(outcome_time) if outcome_time is not None else len(df)-1
+            bars_elapsed=end_idx-nd2["i"]
+            rows.append({
+                "market":market,"timeframe":tf,"direction":side,"target_structure":pair_type,
+                "target_node1_time":n1["time"].isoformat(),"target_node1":n1["price"],
+                "target_node2_time":n2["time"].isoformat(),"target_node2":n2["price"],
+                "anchor_time":anchor["time"].isoformat(),"anchor_price":anchor["price"],
+                "nd1_time":nd1["time"].isoformat(),"nd1_price":nd1["price"],
+                "nd2_time":nd2["time"].isoformat(),"nd2_price":nd2["price"],
+                "target_open_at_nd1_nd2":True,"outcome":outcome,
+                "outcome_time":outcome_time.isoformat() if outcome_time is not None else "",
+                "bars_from_nd2_to_outcome":int(bars_elapsed),
+                "minutes_from_nd2_to_outcome":round(bars_elapsed*({"M1":1,"M5":5,"M15":15,"H1":60}[tf]),2),
+                "target_distance_pct_from_nd2":round(pct(nd2["price"],n2["price"]),4),
+                "anchor_distance_pct_from_nd2":round(pct(nd2["price"],anchor["price"]),4),
+                "sample_end":df.index[-1].isoformat()})
+            break
     return rows
 
 def main():
