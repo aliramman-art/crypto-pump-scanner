@@ -156,7 +156,7 @@ def latest_open_target(structures, nd1_confirm, nd2_confirm):
                 and (s["p3"] is None or s["p3"]["confirm"] > nd2_confirm)]
     return max(eligible, key=lambda s: s["p2"]["confirm"]) if eligible else None
 
-def make_chart(df, highs, lows, setup, short_structures, long_structures):
+def make_chart(df, highs, lows, setup, short_structures, long_structures, target=None):
     view_start = max(0, len(df)-CHART_BARS)
     view = df.iloc[view_start:].reset_index(drop=True)
     offset = view_start
@@ -192,6 +192,15 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures):
                                 xytext=(8,20 if name=="1" else -28),textcoords="offset points",
                                 fontsize=9,fontweight="bold",color=color,
                                 bbox={"boxstyle":"round,pad=.25","fc":"white","ec":color,"alpha":.9})
+    if target:
+        for name,key in (("PRE-ND OPEN 1","p1"),("PRE-ND OPEN 2 / TP","p2")):
+            p=target[key]; x=p["idx"]-offset
+            if 0 <= x < len(view):
+                ax.scatter([x],[p["price"]],s=155,marker="D",color="#0f766e",edgecolors="white",zorder=9)
+                ax.annotate(f"{name}\\n{p['price']:,.2f}",(x,p["price"]),xytext=(10,30 if name.endswith("1") else -34),
+                            textcoords="offset points",fontsize=9,fontweight="bold",color="#0f766e",
+                            bbox={"boxstyle":"round,pad=.3","fc":"white","ec":"#0f766e","alpha":.95})
+        ax.axhline(target["p2"]["price"],color="#0f766e",linestyle=":",alpha=.8,linewidth=1.5)
     if setup:
         for label,key,color,marker,dy in (("ANCHOR","anchor","#6b7280","s",22),("ND1","nd1","#d97706","o",-22),("ND2","nd2","#dc2626","o",24)):
             p=setup[key]; x=p["idx"]-offset
@@ -255,7 +264,7 @@ def main():
                     con.execute("INSERT OR IGNORE INTO sent_signals VALUES(?,?,?,?,?,?)",
                                 (key,setup["direction"],setup["nd1"]["time"].isoformat(),setup["nd2"]["time"].isoformat(),entry,datetime.now(timezone.utc).isoformat()))
                     con.commit()
-        chart=make_chart(df,highs,lows,setup,short_structures,long_structures)
+        chart=make_chart(df,highs,lows,setup,short_structures,long_structures,target)
         if setup:
             side=setup["direction"]
             target_text=price(target["p2"]["price"]) if target else "No active 1-2 target"
@@ -279,7 +288,7 @@ def main():
             report += (f"\n\n🚨 <b>NEW PAPER SIGNAL: {setup['direction']}</b>\n"
                        f"Entry: {price(entry)} | SL: {price(sl)} | TP: {price(tp)}\n"
                        f"Signal only; no live orders.")
-        print("\\n" + report.replace("<b>","").replace("</b>",""), flush=True)
+        print("\n" + report.replace("<b>","").replace("</b>",""), flush=True)
         try:
             tg_message(report)
             tg_photo(chart,f"NDS ND1/ND2 M1 | {SYMBOL} | 1/1 wick pivots | 1-2 + ND nodes")
