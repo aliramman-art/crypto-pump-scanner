@@ -252,16 +252,21 @@ def detect_nd(df, highs, lows):
         return None
     return setup
 
-def latest_open_target(structures, nd1_confirm, nd2_confirm):
-    # The target 1-2 must already exist before ND1 and remain open through ND2.
-    # A later point-3 confirmation invalidates it, even if it happens after ND1.
-    # A 1-2 pair is usable only while it is still open now.
-    # Once point 3 is confirmed, the market has completed that structure:
-    # hide it from the chart and never reuse it as a future trade target.
-    eligible = [s for s in structures
-                if s.get("p2") is not None
-                and s["p2"]["confirm"] < nd1_confirm
-                and s["p3"] is None]
+def latest_open_target(structures, direction, entry):
+    # Select the newest still-open opposite-side 1-2 structure.
+    # Point 2 may form before OR after ND1; only a confirmed point 3
+    # invalidates the target. The target must also be beyond the entry
+    # in the profitable direction.
+    if direction == "SHORT":
+        eligible = [s for s in structures
+                    if s.get("p2") is not None
+                    and s.get("p3") is None
+                    and float(s["p2"]["price"]) < float(entry)]
+    else:
+        eligible = [s for s in structures
+                    if s.get("p2") is not None
+                    and s.get("p3") is None
+                    and float(s["p2"]["price"]) > float(entry)]
     return max(eligible, key=lambda s: s["p2"]["confirm"]) if eligible else None
 
 def make_chart(df, highs, lows, setup, short_structures, long_structures, target=None):
@@ -335,7 +340,7 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
                 fontsize=15,fontweight="bold",color="#0f766e",
                 bbox={"boxstyle":"round,pad=.35","fc":"white","ec":"#0f766e","alpha":.95})
     elif setup:
-        ax.text(0.01,0.985,"NO VALID PRE-ND1 TARGET | NO TRADE",transform=ax.transAxes,
+        ax.text(0.01,0.985,"NO VALID OPEN 1-2 TARGET BEYOND ENTRY | NO TRADE",transform=ax.transAxes,
                 ha="left",va="top",fontsize=15,fontweight="bold",color="#b42318",
                 bbox={"boxstyle":"round,pad=.35","fc":"white","ec":"#b42318","alpha":.95})
     if setup:
@@ -477,7 +482,6 @@ def main():
         entry_waiting=False
         if setup:
             structures=short_structures if setup["direction"]=="SHORT" else long_structures
-            target=latest_open_target(structures,setup["nd1"]["confirm"],setup["nd2"]["confirm"])
             confirm_bar=structure_df.iloc[setup["nd2"]["confirm"]]
             confirm_close=confirm_bar["time"]+pd.Timedelta(minutes=5)
             entry_candidates=entry_df[entry_df["time"]>=confirm_close]
@@ -487,6 +491,7 @@ def main():
                 entry_bar=entry_candidates.iloc[0]
                 entry=float(entry_bar["open"])
                 entry_time=entry_bar["time"].isoformat()
+                target=latest_open_target(structures,setup["direction"],entry)
                 sl=float(setup["nd1"]["price"])
                 tp=float(target["p2"]["price"]) if target else None
                 key=f"M5|{setup['direction']}|{setup['nd1']['time'].isoformat()}|{setup['nd2']['time'].isoformat()}"
@@ -551,7 +556,7 @@ def main():
                     f"🔢 تعداد معاملات: {total_trades} (بسته‌شده: {closed_trades})\n"
                     f"🏆 وین‌ریت: <b>{win_rate:.1f}%</b>")
             if setup and not target:
-                report+="\n🚫 ستاپ رد شد: هدف معتبر 1-2 قبل از ND1 وجود ندارد."
+                report+="\n🚫 ستاپ رد شد: نود ۲ باز و معتبر در سمت هدف قیمت ورود پیدا نشد."
             else:
                 report+=f"\nآخرین قیمت M1: {price(last)}"
         if signal:
