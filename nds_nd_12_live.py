@@ -197,7 +197,7 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
             p=target[key]; x=p["idx"]-offset
             if 0 <= x < len(view):
                 ax.scatter([x],[p["price"]],s=155,marker="D",color="#0f766e",edgecolors="white",zorder=9)
-                ax.annotate(f"{name}\\n{p['price']:,.2f}",(x,p["price"]),xytext=(10,30 if name.endswith("1") else -34),
+                ax.annotate(f"{name}\n{p['price']:,.2f}",(x,p["price"]),xytext=(10,30 if name.endswith("1") else -34),
                             textcoords="offset points",fontsize=9,fontweight="bold",color="#0f766e",
                             bbox={"boxstyle":"round,pad=.3","fc":"white","ec":"#0f766e","alpha":.95})
         ax.axhline(target["p2"]["price"],color="#0f766e",linestyle=":",alpha=.8,linewidth=1.5)
