@@ -68,7 +68,8 @@ def find_pivots(df, side):
     for i in range(LEFT, len(vals)-RIGHT):
         left = vals[i-LEFT:i]
         right = vals[i+1:i+RIGHT+1]
-        # Strict 1-left/1-right wick pivot: H must exceed BOTH adjacent highs; L must be below BOTH adjacent lows.\n        ok = (vals[i] > max(left) and vals[i] > max(right)) if side == "H" else (vals[i] < min(left) and vals[i] < min(right))
+        # Strict 1-left/1-right wick pivot: H must exceed BOTH adjacent highs; L must be below BOTH adjacent lows.
+        ok = (vals[i] > max(left) and vals[i] > max(right)) if side == "H" else (vals[i] < min(left) and vals[i] < min(right))
         if ok:
             out.append({"idx": i, "confirm": i+RIGHT, "price": float(vals[i]), "time": df.loc[i, "time"]})
     return out
@@ -160,7 +161,8 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
     view_start = max(0, len(df)-CHART_BARS)
     view = df.iloc[view_start:].reset_index(drop=True)
     offset = view_start
-    # High-resolution export so zooming does not turn candles and labels into mush.\n    fig, ax = plt.subplots(figsize=(24, 14), dpi=220)
+    # High-resolution export so zooming does not turn candles and labels into mush.
+    fig, ax = plt.subplots(figsize=(24, 14), dpi=220)
     width = 0.62
     for i, row in view.iterrows():
         up = row["close"] >= row["open"]
