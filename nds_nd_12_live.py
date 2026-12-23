@@ -111,7 +111,8 @@ def build_open_structures(highs, lows):
 def detect_nd(df, highs, lows):
     candidates = []
 
-    # Current trend is determined from the latest two confirmed swing highs/lows.
+    # Only detect SHORT ND while the latest confirmed structure is HH + HL.
+    # Only detect LONG ND while the latest confirmed structure is LL + LH.
     current_up = (len(highs) >= 2 and len(lows) >= 2
                   and highs[-1]["price"] > highs[-2]["price"]
                   and lows[-1]["price"] > lows[-2]["price"])
@@ -119,50 +120,53 @@ def detect_nd(df, highs, lows):
                     and highs[-1]["price"] < highs[-2]["price"]
                     and lows[-1]["price"] < lows[-2]["price"])
 
-    # Uptrend SHORT: anchor is ONLY the latest confirmed trend high.
-    # ND1 is the first pivot high below that anchor; ND2 must be lower than ND1.
+    # Uptrend SHORT: each possible anchor must be a confirmed trend high.
+    # ND1 is below its anchor; ND2 is strictly below ND1.
     if current_up:
-        anchor = highs[-1]
-        nd1 = None
-        for p in highs:
-            if p["idx"] <= anchor["idx"] or p["confirm"] >= len(df):
+        for anchor in highs:
+            if not trend_up(highs, lows, anchor["confirm"]):
                 continue
-            if p["price"] >= anchor["price"]:
-                nd1 = None
-            elif nd1 is None:
-                nd1 = p
-            elif p["price"] < nd1["price"]:
-                candidates.append({"direction": "SHORT", "anchor": anchor,
-                                   "nd1": nd1, "nd2": p})
-                nd1 = None
-            # A higher pivot that remains below the anchor is not ND2.
-            # Keep the original ND1; ND2 is accepted only when strictly lower.
+            nd1 = None
+            later = [p for p in highs
+                     if p["idx"] > anchor["idx"] and p["confirm"] < len(df)]
+            for p in later:
+                if p["price"] >= anchor["price"]:
+                    nd1 = None
+                elif nd1 is None:
+                    nd1 = p
+                elif p["price"] < nd1["price"]:
+                    candidates.append({"direction": "SHORT", "anchor": anchor,
+                                       "nd1": nd1, "nd2": p})
+                    nd1 = None
+                # A higher pivot below the anchor is not ND2.
+                # Keep the original ND1 until a strictly lower ND2 appears.
 
-    # Downtrend LONG: anchor is ONLY the latest confirmed trend low.
-    # ND1 is the first pivot low above that anchor; ND2 must be higher than ND1.
+    # Downtrend LONG: exact inverse. ND1 above its anchor; ND2 above ND1.
     if current_down:
-        anchor = lows[-1]
-        nd1 = None
-        for p in lows:
-            if p["idx"] <= anchor["idx"] or p["confirm"] >= len(df):
+        for anchor in lows:
+            if not trend_down(highs, lows, anchor["confirm"]):
                 continue
-            if p["price"] <= anchor["price"]:
-                nd1 = None
-            elif nd1 is None:
-                nd1 = p
-            elif p["price"] > nd1["price"]:
-                candidates.append({"direction": "LONG", "anchor": anchor,
-                                   "nd1": nd1, "nd2": p})
-                nd1 = None
-            # A lower pivot that remains above the anchor is not ND2.
-            # Keep the original ND1; ND2 is accepted only when strictly higher.
+            nd1 = None
+            later = [p for p in lows
+                     if p["idx"] > anchor["idx"] and p["confirm"] < len(df)]
+            for p in later:
+                if p["price"] <= anchor["price"]:
+                    nd1 = None
+                elif nd1 is None:
+                    nd1 = p
+                elif p["price"] > nd1["price"]:
+                    candidates.append({"direction": "LONG", "anchor": anchor,
+                                       "nd1": nd1, "nd2": p})
+                    nd1 = None
+                # A lower pivot above the anchor is not ND2.
+                # Keep the original ND1 until a strictly higher ND2 appears.
 
     if not candidates:
         return None
     candidates.sort(key=lambda x: (x["nd2"]["confirm"], x["nd2"]["idx"]))
     setup = candidates[-1]
 
-    # Hard validation prevents reversed ND ordering from reaching chart or signals.
+    # Hard validation: reject any inverted ND pair before charting or signaling.
     if setup["direction"] == "SHORT" and setup["nd2"]["price"] >= setup["nd1"]["price"]:
         return None
     if setup["direction"] == "LONG" and setup["nd2"]["price"] <= setup["nd1"]["price"]:
