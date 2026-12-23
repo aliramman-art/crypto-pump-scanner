@@ -75,6 +75,7 @@ def analyze(label,interval,start,end):
                 event["p3_idx"]=pivot["idx"]
                 event["p3_time"]=stamp(cs[pivot["idx"]]["time"])
                 event["p3_confirmed_time"]=stamp(cs[confirm]["time"])
+                event["p3_confirm_idx"]=confirm
                 event["p3_price"]=pivot["price"]
                 event["p3_side"]=side
 
@@ -114,7 +115,13 @@ def analyze(label,interval,start,end):
                         "entry_price":cs[confirm]["close"],"entry_time":stamp(cs[confirm]["time"]),
                         "entry_idx":confirm,"sl":min(nd1["price"],p["price"]),
                         "tp":target["p2"]["price"] if target else None,
-                        "has_open_12":target is not None,"p3_idx":None,"_target":target})
+                        "has_open_12":target is not None,
+                        "target_p1_idx":target["p1"]["idx"] if target else None,
+                        "target_p2_idx":target["p2"]["idx"] if target else None,
+                        "target_p2_confirm_idx":target["p2"]["confirm"] if target else None,
+                        "target_p2_price":target["p2"]["price"] if target else None,
+                        "target_opened_confirm_idx":target["opened_confirm"] if target else None,
+                        "p3_idx":None,"p3_confirm_idx":None,"_target":target})
                     pending_long=None
                 else:
                     pending_long=None
@@ -162,7 +169,13 @@ def analyze(label,interval,start,end):
                         "entry_price":cs[confirm]["close"],"entry_time":stamp(cs[confirm]["time"]),
                         "entry_idx":confirm,"sl":max(nd1["price"],p["price"]),
                         "tp":target["p2"]["price"] if target else None,
-                        "has_open_12":target is not None,"p3_idx":None,"_target":target})
+                        "has_open_12":target is not None,
+                        "target_p1_idx":target["p1"]["idx"] if target else None,
+                        "target_p2_idx":target["p2"]["idx"] if target else None,
+                        "target_p2_confirm_idx":target["p2"]["confirm"] if target else None,
+                        "target_p2_price":target["p2"]["price"] if target else None,
+                        "target_opened_confirm_idx":target["opened_confirm"] if target else None,
+                        "p3_idx":None,"p3_confirm_idx":None,"_target":target})
                     pending_short=None
                 else:
                     pending_short=None
@@ -179,21 +192,53 @@ def analyze(label,interval,start,end):
             seen_h.append(p)
 
     outcomes=defaultdict(int); returns=[]; rr_values=[]; invalid_reasons=defaultdict(int)
+    p3_diagnostics=defaultdict(int)
+    target_diagnostics=defaultdict(int)
     for e in events:
+        if e["p3_idx"] is None:
+            e["p3_status"]="NO_P3_BY_DATA_END"
+        elif e["p3_idx"] > e["entry_idx"]:
+            e["p3_status"]="P3_AFTER_ENTRY"
+        elif e["p3_idx"] == e["entry_idx"]:
+            e["p3_status"]="P3_ON_ENTRY_CANDLE"
+        elif e.get("p3_confirm_idx") is not None and e["p3_confirm_idx"] > e["entry_idx"]:
+            e["p3_status"]="P3_PIVOT_PRE_ENTRY_CONFIRMED_AFTER_ENTRY"
+        else:
+            e["p3_status"]="P3_ALREADY_CONFIRMED_BY_ENTRY"
+        p3_diagnostics[e["p3_status"]]+=1
+
+        if e["has_open_12"]:
+            e["target_p2_age_bars_at_entry"]=e["entry_idx"]-e["target_p2_confirm_idx"]
+            e["target_p2_confirmed_by_entry"]=e["target_p2_confirm_idx"]<=e["entry_idx"]
+            e["target_p3_pivot_before_entry"]=e["p3_idx"] is not None and e["p3_idx"]<=e["entry_idx"]
+            e["target_p3_confirmed_by_entry"]=e["p3_confirm_idx"] is not None and e["p3_confirm_idx"]<=e["entry_idx"]
+            target_diagnostics["TARGET_P2_CONFIRMED_BY_ENTRY" if e["target_p2_confirmed_by_entry"] else "TARGET_P2_NOT_CONFIRMED_BY_ENTRY"]+=1
+            target_diagnostics["TARGET_P3_PIVOT_ALREADY_OCCURRED" if e["target_p3_pivot_before_entry"] else "TARGET_P3_PIVOT_NOT_YET_OCCURRED"]+=1
+            target_diagnostics["TARGET_P3_CONFIRMED_BY_ENTRY" if e["target_p3_confirmed_by_entry"] else "TARGET_P3_NOT_CONFIRMED_BY_ENTRY"]+=1
+
         if not e["has_open_12"]:
             e["outcome"]="NO_OPEN_12"; outcomes[e["outcome"]]+=1; continue
         if e["p3_idx"] is None or e["p3_idx"]<=e["entry_idx"]:
             e["outcome"]="P3_UNRESOLVED"; outcomes[e["outcome"]]+=1; continue
         entry,sl,tp=e["entry_price"],e["sl"],e["tp"]
         if e["direction"]=="SHORT":
-            good=sl>entry>tp
-            reason="SL_AT_OR_BELOW_ENTRY" if sl<=entry else "TP_AT_OR_ABOVE_ENTRY" if tp>=entry else "OTHER_INVALID_LEVELS"
+            reasons=[]
+            if sl<=entry: reasons.append("SL_AT_OR_BELOW_ENTRY")
+            if tp>=entry: reasons.append("TP_AT_OR_ABOVE_ENTRY")
+            good=sl>entry and tp<entry
         else:
-            good=sl<entry<tp
-            reason="SL_AT_OR_ABOVE_ENTRY" if sl>=entry else "TP_AT_OR_BELOW_ENTRY" if tp<=entry else "OTHER_INVALID_LEVELS"
+            reasons=[]
+            if sl>=entry: reasons.append("SL_AT_OR_ABOVE_ENTRY")
+            if tp<=entry: reasons.append("TP_AT_OR_BELOW_ENTRY")
+            good=sl<entry and tp>entry
         if not good:
-            e["outcome"]="INVALID_LEVELS"; e["invalid_reason"]=reason
-            outcomes["INVALID_LEVELS"]+=1; invalid_reasons[reason]+=1; continue
+            if not reasons: reasons=["OTHER_INVALID_LEVELS"]
+            e["outcome"]="INVALID_LEVELS"
+            e["invalid_reasons"]=reasons
+            e["invalid_reason"]=";".join(reasons)
+            outcomes["INVALID_LEVELS"]+=1
+            for reason in reasons: invalid_reasons[reason]+=1
+            continue
         if e["direction"]=="SHORT":
             risk=(sl-entry)/entry*100; reward=(entry-tp)/entry*100; rr=(entry-tp)/(sl-entry)
         else:
@@ -236,6 +281,8 @@ def analyze(label,interval,start,end):
         "no_hit":outcomes["NO_HIT"],"invalid_levels":outcomes["INVALID_LEVELS"],
         "invalid_reasons":dict(invalid_reasons),"no_open_12":outcomes["NO_OPEN_12"],
         "p3_unresolved":outcomes["P3_UNRESOLVED"],
+        "p3_diagnostics":dict(p3_diagnostics),
+        "target_structure_diagnostics":dict(target_diagnostics),
         "sum_net_pct":round(sum(returns),4),
         "compounded_net_pct":round((compounded-1)*100,4),
         "avg_rr":round(sum(rr_values)/len(rr_values),3) if rr_values else None,
@@ -275,14 +322,20 @@ def main():
     for r in results:
         s,l=r["short"],r["long"]
         lines.append(f"| {r['timeframe']} | {s['pairs']} | {s['wins']}/{s['losses']} | {s['invalid_levels']} | {s['no_open_12']}/{s['p3_unresolved']} | {l['pairs']} | {l['wins']}/{l['losses']} | {l['invalid_levels']} | {l['no_open_12']}/{l['p3_unresolved']} | {r['sum_net_pct']}% | {r['compounded_net_pct']}% |")
-    lines += ["","## Invalid-level reasons",""]
+    lines += ["","## Invalid-level reasons (independent counts; a trade can appear in both SL and TP categories)",""]
     for r in results:
         lines.append(f"- {r['timeframe']}: {json.dumps(r['invalid_reasons'],ensure_ascii=False)}")
+    lines += ["","## P3 timing diagnostics",""]
+    for r in results:
+        lines.append(f"- {r['timeframe']}: {json.dumps(r['p3_diagnostics'],ensure_ascii=False)}")
+    lines += ["","## Target 1-2 structure diagnostics",""]
+    for r in results:
+        lines.append(f"- {r['timeframe']}: {json.dumps(r['target_structure_diagnostics'],ensure_ascii=False)}")
     lines += ["","## Trade details",""]
     for r in results:
         lines += [f"### {r['timeframe']}",""]
         for e in r["events"]:
-            lines.append(f"- {e['direction']} ND1={e['nd1_price']} ND2={e['nd2_price']} anchor={e['anchor_price']} entry={e['entry_price']} SL={e['sl']} TP={e['tp']} outcome={e['outcome']} reason={e.get('invalid_reason')} return={e.get('net_return_pct')}")
+            lines.append(f"- {e['direction']} ND1={e['nd1_price']} ND2={e['nd2_price']} anchor={e['anchor_price']} entry={e['entry_price']} SL={e['sl']} TP={e['tp']} outcome={e['outcome']} reason={e.get('invalid_reason')} p3_status={e.get('p3_status')} target_p2_age={e.get('target_p2_age_bars_at_entry')} return={e.get('net_return_pct')}")
         lines.append("")
     report="\n".join(lines)
     (OUT/"report.md").write_text(report,encoding="utf-8")
