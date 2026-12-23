@@ -71,15 +71,54 @@ def fetch_candles(timeframe="1m"):
     return df.tail(HISTORY).reset_index(drop=True)
 
 def find_pivots(df, side):
+    """Find 1-left/1-right wick pivots, handling equal-price plateaus safely.
+
+    For equal adjacent highs/lows, keep only the RIGHTMOST candle of the
+    plateau. A pivot is accepted only when both neighboring candles are
+    consecutive bars at the dataframe's normal interval.
+    """
+    if side not in ("H", "L"):
+        raise ValueError(f"Unsupported pivot side: {side}")
+
     vals = df["high" if side == "H" else "low"].to_numpy(float)
+    times = pd.to_datetime(df["time"], utc=True)
     out = []
+    if len(vals) < LEFT + RIGHT + 1:
+        return out
+
+    # Infer the normal bar interval. Do not compare across missing candles.
+    diffs = times.diff().dropna()
+    positive_diffs = diffs[diffs > pd.Timedelta(0)]
+    if positive_diffs.empty:
+        log.warning("Pivot scan skipped: candle timestamps have no positive interval")
+        return out
+    expected_interval = positive_diffs.mode().iloc[0]
+
     for i in range(LEFT, len(vals)-RIGHT):
+        left_times_ok = (times.iloc[i] - times.iloc[i-LEFT]) == expected_interval
+        right_times_ok = (times.iloc[i+RIGHT] - times.iloc[i]) == expected_interval
+        if not (left_times_ok and right_times_ok):
+            continue
+
         left = vals[i-LEFT:i]
         right = vals[i+1:i+RIGHT+1]
-        # Strict 1-left/1-right wick pivot: H must exceed BOTH adjacent highs; L must be below BOTH adjacent lows.
-        ok = (vals[i] > max(left) and vals[i] > max(right)) if side == "H" else (vals[i] < min(left) and vals[i] < min(right))
+
+        if side == "H":
+            # >= on the left and > on the right selects the rightmost
+            # candle of an equal-high plateau exactly once.
+            ok = vals[i] >= max(left) and vals[i] > max(right)
+        else:
+            # <= on the left and < on the right selects the rightmost
+            # candle of an equal-low plateau exactly once.
+            ok = vals[i] <= min(left) and vals[i] < min(right)
+
         if ok:
-            out.append({"idx": i, "confirm": i+RIGHT, "price": float(vals[i]), "time": df.loc[i, "time"]})
+            out.append({
+                "idx": i,
+                "confirm": i + RIGHT,
+                "price": float(vals[i]),
+                "time": df.loc[i, "time"]
+            })
     return out
 
 def trend_up(highs, lows, before_idx):
