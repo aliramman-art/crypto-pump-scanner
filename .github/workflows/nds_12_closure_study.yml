@@ -31,7 +31,7 @@ jobs:
           pip install requests pandas
       - name: Run one-month market study
         env:
-          LOOKBACK_DAYS: \${{ github.event.inputs.lookback_days || '30' }}
+          LOOKBACK_DAYS: ${{ github.event.inputs.lookback_days || '30' }}
         run: python -u nds_12_closure_study.py
       - name: Upload study results
         if: always()
