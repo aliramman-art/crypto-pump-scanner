@@ -120,6 +120,10 @@ def build_open_structures(highs, lows):
             p1 = None
             active = None
 
+    # Preserve a new LOW cycle's first node even before node 2 appears.
+    if active is None and p1 is not None:
+        short_structures.append({"p1": p1, "p2": None, "p3": None})
+
     # HIGH structures: exact inverse, with the same non-overlapping cycle rule.
     p1 = None
     active = None
@@ -137,6 +141,10 @@ def build_open_structures(highs, lows):
             # The next HIGH pivot becomes point 1 of the next cycle.
             p1 = None
             active = None
+
+    # Preserve a new HIGH cycle's first node even before node 2 appears.
+    if active is None and p1 is not None:
+        long_structures.append({"p1": p1, "p2": None, "p3": None})
 
     return short_structures, long_structures
 
@@ -210,7 +218,8 @@ def latest_open_target(structures, nd1_confirm, nd2_confirm):
     # Once point 3 is confirmed, the market has completed that structure:
     # hide it from the chart and never reuse it as a future trade target.
     eligible = [s for s in structures
-                if s["p2"]["confirm"] < nd1_confirm
+                if s.get("p2") is not None
+                and s["p2"]["confirm"] < nd1_confirm
                 and s["p3"] is None]
     return max(eligible, key=lambda s: s["p2"]["confirm"]) if eligible else None
 
@@ -250,19 +259,30 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
         for st in structures:
             if st.get("p3") is not None:
                 continue
-            p1, p2 = st["p1"], st["p2"]
-            x1, x2 = p1["idx"] - offset, p2["idx"] - offset
-            if not (0 <= x1 < len(view) and 0 <= x2 < len(view)):
+            p1, p2 = st["p1"], st.get("p2")
+            x1 = p1["idx"] - offset
+            if not (0 <= x1 < len(view)):
                 continue
             visible_n += 1
-            # A light connector makes each open pair easier to distinguish.
+            shift = 17 + (visible_n % 3) * 12
+            if p2 is None:
+                # A new cycle starts at node 1; show it immediately.
+                ax.scatter([x1], [p1["price"]], s=145, marker="D", color=color,
+                           edgecolors="white", linewidths=1.0, zorder=8)
+                ax.annotate("1", (x1, p1["price"]), xytext=(0, shift),
+                            textcoords="offset points", ha="center", va="bottom",
+                            fontsize=16, fontweight="bold", color=color,
+                            bbox={"boxstyle":"round,pad=.22","fc":"white","ec":color,"lw":1.2,"alpha":.96},
+                            zorder=12)
+                continue
+            x2 = p2["idx"] - offset
+            if not (0 <= x2 < len(view)):
+                continue
             ax.plot([x1, x2], [p1["price"], p2["price"]],
                     color=color, linestyle=":", linewidth=1.5, alpha=.72, zorder=6)
             ax.scatter([x1, x2], [p1["price"], p2["price"]],
                        s=115, marker="D", color=color, edgecolors="white",
                        linewidths=.9, zorder=8)
-            # Alternate label offsets so nearby structures do not completely overlap.
-            shift = 17 + (visible_n % 3) * 12
             ax.annotate("1", (x1, p1["price"]), xytext=(0, shift),
                         textcoords="offset points", ha="center", va="bottom",
                         fontsize=16, fontweight="bold", color=color,
