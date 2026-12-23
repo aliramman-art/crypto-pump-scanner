@@ -60,46 +60,52 @@ def pivots(cs,side):
 def analyze(label,interval,start,end):
     cs=get_candles(interval,start,end)
     hs,ls=pivots(cs,"high"),pivots(cs,"low")
-    # Process pivots by confirmation bar, never by the earlier pivot timestamp.
-    events=[]
-    for p in hs: events.append((p["confirm"],"H",p))
-    for p in ls: events.append((p["confirm"],"L",p))
-    events.sort(key=lambda x:(x[0],0 if x[1]=="L" else 1))
+    by_confirm=defaultdict(lambda: {"L":[],"H":[]})
+    for p in ls: by_confirm[p["confirm"]]["L"].append(p)
+    for p in hs: by_confirm[p["confirm"]]["H"].append(p)
+
     seen_h=[]; seen_l=[]; active=[]; nds=[]
-    current_confirm=None; closed_now=[]; latest_before=None
-    for confirm,kind,p in events:
-        if confirm != current_confirm:
-            current_confirm=confirm
-            closed_now=[]
-            latest_before=max(active,key=lambda a:a["opened_confirm"]) if active else None
-        # A low pivot below the previous low is a new 1-2 only if an uptrend
-        # (two rising highs and two rising lows) existed before point 1.
-        if kind=="L":
-            if len(seen_l)>=1:
-                prev=seen_l[-1]
-                prior_h=[x for x in seen_h if x["confirm"]<prev["confirm"]]
+    for confirm in sorted(by_confirm):
+        # Snapshot the latest 1-2 that was open BEFORE any event confirmed on this bar.
+        latest_before=max(active,key=lambda a:a["opened_confirm"]) if active else None
+        lows=sorted(by_confirm[confirm]["L"],key=lambda p:p["idx"])
+        highs=sorted(by_confirm[confirm]["H"],key=lambda p:p["idx"])
+        closed_now=[]
+
+        # First process low pivots: a later low below point 2 is point 3.
+        # This closure test is deliberately independent of the HH+HL gate
+        # used only to OPEN a new 1-2.
+        for p in lows:
+            completed=[a for a in active
+                       if p["idx"]>a["p2"]["idx"] and p["price"]<a["p2"]["price"]]
+            for a in completed:
+                active.remove(a)
+                a["p3"]=p
+                a["closed_confirm"]=confirm
+                a["closed_confirm_time"]=cs[confirm]["time"]
+                closed_now.append(a)
+
+            # A pivot used as point 3 cannot also open a fresh 1-2.
+            if completed:
+                seen_l.append(p)
+                continue
+
+            # Open a fresh low 1-2 only after an established HH+HL context:
+            # point 1 is the preceding swing low, point 2 is this lower swing low.
+            if seen_l:
+                p1=seen_l[-1]
+                prior_h=[x for x in seen_h if x["confirm"]<p1["confirm"]]
                 prior_l=seen_l[:-1]
                 up=(len(prior_h)>=2 and len(prior_l)>=1 and
                     prior_h[-1]["price"]>prior_h[-2]["price"] and
-                    prev["price"]>prior_l[-1]["price"])
-                if p["price"]<prev["price"] and up:
-                    # Any active candidate whose point 2 is exceeded down becomes 3.
-                    completed=[]
-                    for a in active:
-                        if p["idx"]>a["p2"]["idx"] and p["price"]<a["p2"]["price"]:
-                            completed.append(a)
-                    for a in completed:
-                        active.remove(a)
-                        a["p3"]=p
-                        a["closed_confirm"]=confirm
-                        a["closed_confirm_time"]=cs[confirm]["time"]
-                        a["closed_by"]=p
-                        # keep the event for the exact-time ND comparison
-                        closed_now.append(a)
-                    active.append({"p1":prev,"p2":p,"opened_confirm":confirm})
+                    p1["price"]>prior_l[-1]["price"])
+                if p["price"]<p1["price"] and up:
+                    active.append({"p1":p1,"p2":p,"opened_confirm":confirm})
             seen_l.append(p)
-        else:
-            # ND = confirmed lower high, provided the preceding swing context was up.
+
+        # Then process high pivots, so a same-confirmation point 3 is visible
+        # when testing whether the ND coincided with closure of the prior latest 1-2.
+        for p in highs:
             if len(seen_h)>=1 and p["price"]<seen_h[-1]["price"]:
                 prev=seen_h[-1]
                 prior_h=seen_h[:-1]
@@ -108,16 +114,15 @@ def analyze(label,interval,start,end):
                     prev["price"]>prior_h[-1]["price"] and
                     prior_l[-1]["price"]>prior_l[-2]["price"])
                 if up:
-                    # Only the newest 1-2 that was open immediately before this ND counts.
-                    just_closed=[a for a in closed_now if a["closed_confirm"]==confirm]
-                    match=bool(latest_before and any(a is latest_before for a in just_closed))
+                    match=bool(latest_before and any(a is latest_before for a in closed_now))
                     nds.append({"pivot_time":stamp(cs[p["idx"]]["time"]),
                                 "confirmed_time":stamp(cs[confirm]["time"]),
                                 "nd_high":p["price"],
                                 "latest_open_12":latest_before is not None,
                                 "latest_12_closed_same_confirmation":match,
-                                "closed_12_count_same_confirmation":len(just_closed)})
+                                "closed_12_count_same_confirmation":len(closed_now)})
             seen_h.append(p)
+
     total=len(nds)
     with_open=sum(x["latest_open_12"] for x in nds)
     same=sum(x["latest_12_closed_same_confirmation"] for x in nds)
@@ -141,13 +146,13 @@ def main():
         print(f"{label}: ND={r['nd_count']} | latest 1-2 open={r['nd_with_latest_12_open']} | same-confirmation close={r['nd_same_time_12_closed']} | all ND={r['same_time_pct_all_nd']}% | with open={r['same_time_pct_nd_with_open_12']}%",flush=True)
     obj={"symbol":SYMBOL,"source":"Kraken Futures trade candles","start_utc":stamp(start),"end_utc":stamp(end),
          "pivot_left":LEFT,"pivot_right":RIGHT,"nd_definition":"confirmed swing high lower than immediately preceding confirmed swing high, gated by established HH+HL uptrend",
-         "same_time_definition":"latest active low 1-2 is closed by a lower third swing low confirmed on the same candle as ND confirmation",
+         "same_time_definition":"the latest active low 1-2 immediately before the confirmation bar is closed by a lower third swing low confirmed on the same candle as ND confirmation; low events are processed before ND highs on that confirmation bar",\n         "structure_assumption":"a low pivot that closes an active 1-2 as point 3 cannot also open a new 1-2",
          "results":results}
     (OUT/"results.json").write_text(json.dumps(obj,indent=2),encoding="utf-8")
     lines=["# NDS ND vs latest open low 1-2",f"- Symbol: {SYMBOL} (Kraken Futures)",f"- Period: {stamp(start)} to {stamp(end)}",
       f"- Pivot confirmation: {LEFT} candles left and {RIGHT} candles right.",
       "- ND: a confirmed swing high lower than the immediately preceding confirmed swing high, gated by an established uptrend (the previous two highs and previous two lows are rising).",
-      "- A low 1-2 opens when a confirmed swing low is below the preceding confirmed swing low during HH+HL uptrend; it closes at 3 when a later confirmed swing low is below point 2.",
+      "- A low 1-2 opens when a confirmed swing low is below the preceding confirmed swing low during HH+HL uptrend; it closes at 3 when a later confirmed swing low is below point 2, independently of the HH+HL opening gate. A pivot that closes a 1-2 as point 3 cannot also open a new 1-2.",
       "- Same-time means the third low and ND are both confirmed on the same candle. This avoids treating a setup that closed earlier as an ND coincidence.",
       "", "| TF | Candles | ND total | ND with latest 1-2 open | No open 1-2 | Same-time close | % all ND | % ND with open |",
       "|---|---:|---:|---:|---:|---:|---:|---:|"]
