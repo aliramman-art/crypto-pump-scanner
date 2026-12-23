@@ -268,13 +268,7 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
     # Do not draw the latest unrelated structure as if it were the trade target.
     if target:
         target_label = "TARGET: NODE 2 LOW (SHORT)" if setup and setup["direction"] == "SHORT" else "TARGET: NODE 2 HIGH (LONG)"
-        for name,key,dy in (("1","p1",30),("2","p2",-34)):
-            p=target[key]; x=p["idx"]-offset
-            if 0 <= x < len(view):
-                ax.scatter([x],[p["price"]],s=155,marker="D",color="#0f766e",edgecolors="white",zorder=9)
-                ax.annotate(name,(x,p["price"]),xytext=(7,dy//2),
-                            textcoords="offset points",fontsize=12,fontweight="bold",color="#0f766e",
-                            bbox={"boxstyle":"round,pad=.18","fc":"white","ec":"#0f766e","alpha":.82})
+        # Keep the target level, but do not add a second set of 1/2 labels.
         ax.axhline(target["p2"]["price"],color="#0f766e",linestyle=":",alpha=.8,linewidth=1.5)
         ax.text(0.01,0.985,target_label,transform=ax.transAxes,ha="left",va="top",
                 fontsize=15,fontweight="bold",color="#0f766e",
