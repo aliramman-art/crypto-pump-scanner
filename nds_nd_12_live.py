@@ -243,9 +243,18 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
     # Each side runs its own repeating 1-2-3 sequence. Once a third pivot
     # exists, the entire completed triple is hidden; the next same-side
     # pivot starts a fresh visible cycle at 1.
+    low_pivots = sorted(lows, key=lambda p: p["idx"])
+    high_pivots = sorted(highs, key=lambda p: p["idx"])
+    # The ND anchor is a separate reference point, never a numbered 1/2/3 pivot.
+    if setup and setup.get("anchor"):
+        anchor_idx = setup["anchor"]["idx"]
+        if setup.get("direction") == "LONG":
+            low_pivots = [p for p in low_pivots if p["idx"] != anchor_idx]
+        elif setup.get("direction") == "SHORT":
+            high_pivots = [p for p in high_pivots if p["idx"] != anchor_idx]
     for pivots, color, side_name in (
-        (sorted(lows, key=lambda p: p["idx"]), "#dc2626", "LOW"),
-        (sorted(highs, key=lambda p: p["idx"]), "#16a34a", "HIGH"),
+        (low_pivots, "#dc2626", "LOW"),
+        (high_pivots, "#16a34a", "HIGH"),
     ):
         remainder = len(pivots) % 3
         open_cycle = pivots[-remainder:] if remainder else []
