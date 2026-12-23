@@ -121,6 +121,11 @@ def build_open_structures(highs, lows):
 def detect_nd(df, highs, lows):
     candidates = []
 
+    # ND coordinates must be the exact wick extreme of each pivot candle:
+    # downtrend LONG uses candle LOW; uptrend SHORT uses candle HIGH.
+    lows = [{**p, "price": float(df.iloc[p["idx"]]["low"])} for p in lows]
+    highs = [{**p, "price": float(df.iloc[p["idx"]]["high"])} for p in highs]
+
     # Only detect SHORT ND while the latest confirmed structure is HH + HL.
     # Only detect LONG ND while the latest confirmed structure is LL + LH.
     current_up = (len(highs) >= 2 and len(lows) >= 2
