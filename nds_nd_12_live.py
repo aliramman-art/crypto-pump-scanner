@@ -422,16 +422,17 @@ def main():
             confirm_close=confirm_bar["time"]+pd.Timedelta(minutes=5)
             entry_candidates=entry_df[entry_df["time"]>=confirm_close]
             if not entry_candidates.empty:
+                # Enter at the OPEN of the first M1 candle beginning at/after ND2 confirmation.
+                # Do not wait for a later breakout or apply an extra ND2 freshness gate.
                 entry_bar=entry_candidates.iloc[0]
-                entry=float(entry_bar["close"])
+                entry=float(entry_bar["open"])
                 entry_time=entry_bar["time"].isoformat()
                 sl=float(setup["nd1"]["price"])
                 tp=float(target["p2"]["price"]) if target else None
                 key=f"M5|{setup['direction']}|{setup['nd1']['time'].isoformat()}|{setup['nd2']['time'].isoformat()}"
                 row=con.execute("SELECT 1 FROM sent_signals WHERE event_key=?",(key,)).fetchone()
-                fresh=(len(structure_df)-1-setup["nd2"]["confirm"])<=3
                 valid=tp is not None and ((sl>entry and tp<entry) if setup["direction"]=="SHORT" else (sl<entry and tp>entry))
-                if not row and fresh and valid:
+                if not row and valid:
                     signal=(key,entry,sl,tp)
                     con.execute("INSERT OR IGNORE INTO sent_signals VALUES(?,?,?,?,?,?)",
                                 (key,setup["direction"],setup["nd1"]["time"].isoformat(),setup["nd2"]["time"].isoformat(),entry,datetime.now(timezone.utc).isoformat()))
@@ -439,8 +440,16 @@ def main():
                                    (event_key,direction,entry,sl,tp,entry_time,status)
                                    VALUES(?,?,?,?,?,?,'OPEN')""",(key,setup["direction"],entry,sl,tp,entry_time))
                     con.commit()
+                    log.info("PAPER ENTRY OPENED immediately after ND2: %s entry=%s SL=%s TP=%s",
+                             setup["direction"],price(entry),price(sl),price(tp))
+                elif row:
+                    log.info("ND2 setup already processed; duplicate entry skipped: %s",key)
+                else:
+                    log.warning("ND2 confirmed but entry blocked by invalid/missing SL/TP geometry: direction=%s entry=%s SL=%s TP=%s target_found=%s",
+                                setup["direction"],price(entry),price(sl),price(tp) if tp is not None else "NONE",bool(target))
             else:
                 entry_waiting=True
+                log.info("ND2 confirmed; waiting for first closed M1 candle at/after %s",confirm_close.isoformat())
         update_paper_trades(con,entry_df)
         total_trades,closed_trades,win_rate,active_trade,current_pnl=performance_summary(con,last)
         chart=make_chart(structure_df,highs,lows,setup,short_structures,long_structures,target)
