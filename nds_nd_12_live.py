@@ -68,7 +68,7 @@ def find_pivots(df, side):
     for i in range(LEFT, len(vals)-RIGHT):
         left = vals[i-LEFT:i]
         right = vals[i+1:i+RIGHT+1]
-        ok = (vals[i] > max(left) and vals[i] >= max(right)) if side == "H" else (vals[i] < min(left) and vals[i] <= min(right))
+        # Strict 1-left/1-right wick pivot: H must exceed BOTH adjacent highs; L must be below BOTH adjacent lows.\n        ok = (vals[i] > max(left) and vals[i] > max(right)) if side == "H" else (vals[i] < min(left) and vals[i] < min(right))
         if ok:
             out.append({"idx": i, "confirm": i+RIGHT, "price": float(vals[i]), "time": df.loc[i, "time"]})
     return out
@@ -160,7 +160,7 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
     view_start = max(0, len(df)-CHART_BARS)
     view = df.iloc[view_start:].reset_index(drop=True)
     offset = view_start
-    fig, ax = plt.subplots(figsize=(19, 10))
+    # High-resolution export so zooming does not turn candles and labels into mush.\n    fig, ax = plt.subplots(figsize=(24, 14), dpi=220)
     width = 0.62
     for i, row in view.iterrows():
         up = row["close"] >= row["open"]
@@ -178,7 +178,7 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
                 c = "#b42318" if side == "H" else "#087f5b"
                 ax.scatter([x],[y],s=28,color=c,zorder=5)
                 ax.annotate(side,(x,y),xytext=(0,8 if side=="H" else -10),
-                            textcoords="offset points",ha="center",fontsize=6.5,color=c,fontweight="bold",
+                            textcoords="offset points",ha="center",fontsize=9,color=c,fontweight="bold",
                             bbox={"boxstyle":"round,pad=.12","fc":"white","ec":"none","alpha":.72})
     # Show ONLY the exact pre-ND1 open 1-2 structure selected as this setup's target.
     # Do not draw the latest unrelated structure as if it were the trade target.
@@ -189,15 +189,15 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
             if 0 <= x < len(view):
                 ax.scatter([x],[p["price"]],s=155,marker="D",color="#0f766e",edgecolors="white",zorder=9)
                 ax.annotate(name,(x,p["price"]),xytext=(7,dy//2),
-                            textcoords="offset points",fontsize=9,fontweight="bold",color="#0f766e",
+                            textcoords="offset points",fontsize=12,fontweight="bold",color="#0f766e",
                             bbox={"boxstyle":"round,pad=.18","fc":"white","ec":"#0f766e","alpha":.82})
         ax.axhline(target["p2"]["price"],color="#0f766e",linestyle=":",alpha=.8,linewidth=1.5)
         ax.text(0.01,0.985,target_label,transform=ax.transAxes,ha="left",va="top",
-                fontsize=11,fontweight="bold",color="#0f766e",
+                fontsize=15,fontweight="bold",color="#0f766e",
                 bbox={"boxstyle":"round,pad=.35","fc":"white","ec":"#0f766e","alpha":.95})
     elif setup:
         ax.text(0.01,0.985,"NO VALID PRE-ND1 TARGET | NO TRADE",transform=ax.transAxes,
-                ha="left",va="top",fontsize=11,fontweight="bold",color="#b42318",
+                ha="left",va="top",fontsize=15,fontweight="bold",color="#b42318",
                 bbox={"boxstyle":"round,pad=.35","fc":"white","ec":"#b42318","alpha":.95})
     if setup:
         for label,key,color,marker,dy in (("ANCHOR","anchor","#6b7280","s",22),("ND1","nd1","#d97706","o",-22),("ND2","nd2","#dc2626","o",24)):
@@ -205,17 +205,17 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
             if 0 <= x < len(view):
                 ax.scatter([x],[p["price"]],s=145,marker=marker,color=color,edgecolors="white",zorder=10)
                 ax.annotate(label,(x,p["price"]),xytext=(0,dy//2),
-                            textcoords="offset points",ha="center",fontsize=8.5,fontweight="bold",
+                            textcoords="offset points",ha="center",fontsize=12,fontweight="bold",
                             color=color,bbox={"boxstyle":"round,pad=.18","fc":"white","ec":color,"lw":1.0,"alpha":.85})
         ax.axhline(setup["nd2"]["price"],color="#dc2626",linestyle="--",alpha=.45,linewidth=1)
-    ax.set_title(f"NDS ND1 / ND2 LIVE | {SYMBOL} | M1 | PIVOT 1/1 | LAST {len(view)} CLOSED CANDLES",fontsize=15,fontweight="bold")
+    ax.set_title(f"NDS ND1 / ND2 LIVE | {SYMBOL} | M1 | PIVOT 1/1 | LAST {len(view)} CLOSED CANDLES",fontsize=19,fontweight="bold")
     ax.set_ylabel("Price"); ax.set_xlabel("UTC time")
     ticks=list(range(0,len(view),max(1,len(view)//12)))
     ax.set_xticks(ticks)
     ax.set_xticklabels([view.loc[i,"time"].strftime("%m-%d %H:%M") for i in ticks],rotation=35,ha="right")
     ax.grid(True,alpha=.18); ax.margins(x=.02); fig.tight_layout()
     path=CHART_DIR/"nds_nd_12_m1_live.png"
-    fig.savefig(path,dpi=170,bbox_inches="tight"); plt.close(fig)
+    fig.savefig(path,dpi=320,bbox_inches="tight",facecolor="white",pil_kwargs={"compress_level":1}); plt.close(fig)
     return path
 
 def tg_message(text):
