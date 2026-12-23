@@ -90,27 +90,31 @@ def trend_down(highs, lows, before_idx):
     return len(h) >= 2 and len(l) >= 2 and h[-1]["price"] < h[-2]["price"] and l[-1]["price"] < l[-2]["price"]
 
 def build_open_structures(highs, lows):
-    """Point-1/point-2 target structures, kept open until a later point-3 pivot."""
+    """Build every consecutive same-side 1-2 pair; close it only when a later 3 pivot breaks point 2."""
     short_structures, long_structures = [], []
-    for p in lows:
-        # In an uptrend, a low pivot followed by a lower low is an open 1-2.
-        prior_l = [x for x in lows if x["confirm"] < p["confirm"]]
-        if len(prior_l) >= 1 and trend_up(highs, lows, prior_l[-1]["confirm"]):
-            p1 = prior_l[-1]
-            if p["price"] < p1["price"]:
-                short_structures.append({"p1": p1, "p2": p, "p3": None})
+
+    # LOW structures: point 2 is a lower pivot low than point 1.
+    # Any later pivot low below point 2 becomes point 3 and closes that pair.
+    for i, p in enumerate(lows):
         for st in short_structures:
             if st["p3"] is None and p["idx"] > st["p2"]["idx"] and p["price"] < st["p2"]["price"]:
                 st["p3"] = p
-    for p in highs:
-        prior_h = [x for x in highs if x["confirm"] < p["confirm"]]
-        if len(prior_h) >= 1 and trend_down(highs, lows, prior_h[-1]["confirm"]):
-            p1 = prior_h[-1]
-            if p["price"] > p1["price"]:
-                long_structures.append({"p1": p1, "p2": p, "p3": None})
+        if i > 0:
+            p1 = lows[i - 1]
+            if p["price"] < p1["price"]:
+                short_structures.append({"p1": p1, "p2": p, "p3": None})
+
+    # HIGH structures: point 2 is a higher pivot high than point 1.
+    # Any later pivot high above point 2 becomes point 3 and closes that pair.
+    for i, p in enumerate(highs):
         for st in long_structures:
             if st["p3"] is None and p["idx"] > st["p2"]["idx"] and p["price"] > st["p2"]["price"]:
                 st["p3"] = p
+        if i > 0:
+            p1 = highs[i - 1]
+            if p["price"] > p1["price"]:
+                long_structures.append({"p1": p1, "p2": p, "p3": None})
+
     return short_structures, long_structures
 
 def detect_nd(df, highs, lows):
@@ -191,25 +195,25 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
     view = df.iloc[view_start:].reset_index(drop=True)
     offset = view_start
     # High-resolution export so zooming does not turn candles and labels into mush.
-    fig, ax = plt.subplots(figsize=(24, 14), dpi=220)
-    width = 0.62
+    fig, ax = plt.subplots(figsize=(26, 16), dpi=180)
+    width = 0.76
     for i, row in view.iterrows():
         up = row["close"] >= row["open"]
         color = "#15966b" if up else "#d94b4b"
-        ax.vlines(i, row["low"], row["high"], color=color, linewidth=1.0, zorder=2)
+        ax.vlines(i, row["low"], row["high"], color=color, linewidth=1.45, zorder=2)
         body_low = min(row["open"], row["close"])
         body_h = max(abs(row["close"]-row["open"]), (row["high"]-row["low"])*0.012, 0.01)
-        ax.add_patch(Rectangle((i-width/2, body_low), width, body_h, facecolor=color, edgecolor=color, linewidth=.7, zorder=3))
+        ax.add_patch(Rectangle((i-width/2, body_low), width, body_h, facecolor=color, edgecolor=color, linewidth=.9, zorder=3))
     # Plot latest confirmed swing nodes in the visible 150-bar window.
     for side, pivs in (("H", highs), ("L", lows)):
         for p in pivs:
             x = p["idx"]-offset
             if 0 <= x < len(view):
                 y = p["price"]
-                c = "#b42318" if side == "H" else "#087f5b"
+                c = "#64748b"
                 ax.scatter([x],[y],s=28,color=c,zorder=5)
                 ax.annotate(side,(x,y),xytext=(0,8 if side=="H" else -10),
-                            textcoords="offset points",ha="center",fontsize=9,color=c,fontweight="bold",
+                            textcoords="offset points",ha="center",fontsize=8,color=c,fontweight="bold",
                             bbox={"boxstyle":"round,pad=.12","fc":"white","ec":"none","alpha":.72})
     # Always display every currently open 1-2 structure, independent of ND detection.
     # Low structures (SHORT targets): red 1/2 labels.
@@ -237,7 +241,7 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
             shift = 17 + (visible_n % 3) * 12
             ax.annotate("1", (x1, p1["price"]), xytext=(0, shift),
                         textcoords="offset points", ha="center", va="bottom",
-                        fontsize=13, fontweight="bold", color=color,
+                        fontsize=16, fontweight="bold", color=color,
                         bbox={"boxstyle":"round,pad=.22","fc":"white","ec":color,"lw":1.2,"alpha":.96},
                         zorder=12)
             ax.annotate("2", (x2, p2["price"]), xytext=(0, -shift),
@@ -287,7 +291,7 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
     ax.set_xticklabels([view.loc[i,"time"].strftime("%m-%d %H:%M") for i in ticks],rotation=35,ha="right")
     ax.grid(True,alpha=.18); ax.margins(x=.02); fig.tight_layout()
     path=CHART_DIR/"nds_nd_12_m1_live.png"
-    fig.savefig(path,dpi=320,bbox_inches="tight",facecolor="white",pil_kwargs={"compress_level":1}); plt.close(fig)
+    fig.savefig(path,dpi=240,bbox_inches="tight",facecolor="white",pil_kwargs={"compress_level":1}); plt.close(fig)
     return path
 
 def tg_message(text):
