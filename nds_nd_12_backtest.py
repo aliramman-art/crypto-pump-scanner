@@ -66,7 +66,12 @@ def analyze(label,interval,start,end):
     for p in ls: events.append((p["confirm"],"L",p))
     events.sort(key=lambda x:(x[0],0 if x[1]=="L" else 1))
     seen_h=[]; seen_l=[]; active=[]; nds=[]
+    current_confirm=None; closed_now=[]; latest_before=None
     for confirm,kind,p in events:
+        if confirm != current_confirm:
+            current_confirm=confirm
+            closed_now=[]
+            latest_before=max(active,key=lambda a:a["opened_confirm"]) if active else None
         # A low pivot below the previous low is a new 1-2 only if an uptrend
         # (two rising highs and two rising lows) existed before point 1.
         if kind=="L":
@@ -104,20 +109,15 @@ def analyze(label,interval,start,end):
                     prior_l[-1]["price"]>prior_l[-2]["price"])
                 if up:
                     # Only the newest 1-2 that was open immediately before this ND counts.
-                    latest=max(active,key=lambda a:a["opened_confirm"]) if active else None
                     just_closed=[a for a in closed_now if a["closed_confirm"]==confirm]
-                    match=bool(latest and any(a is latest for a in just_closed))
+                    match=bool(latest_before and any(a is latest_before for a in just_closed))
                     nds.append({"pivot_time":stamp(cs[p["idx"]]["time"]),
                                 "confirmed_time":stamp(cs[confirm]["time"]),
                                 "nd_high":p["price"],
-                                "latest_open_12":latest is not None,
+                                "latest_open_12":latest_before is not None,
                                 "latest_12_closed_same_confirmation":match,
                                 "closed_12_count_same_confirmation":len(just_closed)})
             seen_h.append(p)
-        # closed_now is local to this event timestamp; reset after each processed event
-        if kind=="L":
-            pass
-        closed_now=[]
     total=len(nds)
     with_open=sum(x["latest_open_12"] for x in nds)
     same=sum(x["latest_12_closed_same_confirmation"] for x in nds)
