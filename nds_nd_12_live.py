@@ -289,10 +289,9 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
         body_h = max(abs(row["close"]-row["open"]), (row["high"]-row["low"])*0.012, 0.01)
         ax.add_patch(Rectangle((i-width/2, body_low), width, body_h, facecolor=color, edgecolor=color, linewidth=.9, zorder=3))
     # Number HIGH and LOW pivots independently inside the visible chart window.
-    # HIGH labels stay green and retain the existing higher-high 1/2/3 cycle.
-    # LOW labels are numeric only (no L): first low is 1; each later confirmed
-    # low is 2 if it is lower than the immediately previous confirmed low,
-    # otherwise 1 if it is higher. Equal lows are not relabeled.
+    # Each new higher high / lower low advances its own 1-2-3 cycle.
+    # When node 3 forms, the completed cycle is consumed and ALL its labels
+    # are hidden; the next qualifying pivot starts a fresh cycle at 1.
     chart_highs = [p for p in sorted(highs, key=lambda p: p["idx"])
                    if offset <= p["idx"] < offset + len(view)]
     numbered_highs = []
@@ -319,36 +318,34 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
 
     chart_lows = [p for p in sorted(lows, key=lambda p: p["idx"])
                   if offset <= p["idx"] < offset + len(view)]
-    visible_lows = 0
-    previous_low_price = None
+    numbered_lows = []
+    last_low_price = None
     for p in chart_lows:
-        current_price = float(p["price"])
-        if previous_low_price is None:
-            label = "1"
-        elif current_price < previous_low_price:
-            label = "2"
-        elif current_price > previous_low_price:
-            label = "1"
-        else:
-            # Equal-price pivots are not assigned a duplicate node number.
-            previous_low_price = current_price
-            continue
+        px = float(p["price"])
+        if last_low_price is None or px < last_low_price:
+            numbered_lows.append(p)
+            last_low_price = px
 
-        x = p["idx"] - offset
-        ax.scatter([x], [p["price"]], s=125, marker="D", color="#dc2626",
-                   edgecolors="white", linewidths=1.1, zorder=8)
-        ax.annotate(label, (x, p["price"]), xytext=(0, -22),
-                    textcoords="offset points", ha="center", va="top",
-                    fontsize=19, fontweight="bold", color="#dc2626",
-                    bbox={"boxstyle":"round,pad=.28","fc":"white","ec":"#dc2626","lw":1.5,"alpha":.98},
-                    zorder=12)
-        previous_low_price = current_price
-        visible_lows += 1
+    open_low_nodes = len(numbered_lows) % 3
+    visible_lows = 0
+    if open_low_nodes:
+        first = len(numbered_lows) - open_low_nodes
+        for pos, p in enumerate(numbered_lows[first:], start=first):
+            label = str(pos % 3 + 1)
+            x = p["idx"] - offset
+            ax.scatter([x], [p["price"]], s=125, marker="D", color="#dc2626",
+                       edgecolors="white", linewidths=1.1, zorder=8)
+            ax.annotate(label, (x, p["price"]), xytext=(0, -22),
+                        textcoords="offset points", ha="center", va="top",
+                        fontsize=19, fontweight="bold", color="#dc2626",
+                        bbox={"boxstyle":"round,pad=.28","fc":"white","ec":"#dc2626","lw":1.5,"alpha":.98},
+                        zorder=12)
+            visible_lows += 1
 
     log.info("HIGH numbering: chart_pivots=%s numbered=%s visible_open_cycle_nodes=%s",
              len(chart_highs), len(numbered_highs), open_nodes)
-    log.info("LOW numbering: chart_pivots=%s visible_numbered=%s (lower=2, higher=1; red numeric labels only)",
-             len(chart_lows), visible_lows)
+    log.info("LOW numbering: chart_pivots=%s numbered=%s visible_open_cycle_nodes=%s (lower lows advance 1-2-3; red numeric labels only)",
+             len(chart_lows), len(numbered_lows), open_low_nodes)
     # Show ONLY the exact pre-ND1 open 1-2 structure selected as this setup's target.
     # Do not draw the latest unrelated structure as if it were the trade target.
     if target:
