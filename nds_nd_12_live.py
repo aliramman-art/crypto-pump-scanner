@@ -149,7 +149,10 @@ def detect_nd(df, highs, lows):
     return candidates[-1]
 
 def latest_open_target(structures, nd2_confirm):
-    open_now = [s for s in structures if s["p2"]["confirm"] <= nd2_confirm and s["p3"] is None]
+    # A structure remains open at entry if point 3 was not yet confirmed then.
+    open_now = [s for s in structures
+                if s["p2"]["confirm"] <= nd2_confirm
+                and (s["p3"] is None or s["p3"]["confirm"] > nd2_confirm)]
     return max(open_now, key=lambda s: s["p2"]["confirm"]) if open_now else None
 
 def make_chart(df, highs, lows, setup, short_structures, long_structures):
@@ -243,7 +246,8 @@ def main():
             tp=float(target["p2"]["price"]) if target else None
             key=f"{setup['direction']}|{setup['nd1']['time'].isoformat()}|{setup['nd2']['time'].isoformat()}"
             row=con.execute("SELECT 1 FROM sent_signals WHERE event_key=?",(key,)).fetchone()
-            if not row:
+            fresh = (len(df) - 1 - setup["nd2"]["confirm"]) <= 3
+            if not row and fresh:
                 valid=tp is not None and ((sl>entry and tp<entry) if setup["direction"]=="SHORT" else (sl<entry and tp>entry))
                 if valid:
                     signal=(key,entry,sl,tp)
