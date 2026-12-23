@@ -288,53 +288,67 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
         body_low = min(row["open"], row["close"])
         body_h = max(abs(row["close"]-row["open"]), (row["high"]-row["low"])*0.012, 0.01)
         ax.add_patch(Rectangle((i-width/2, body_low), width, body_h, facecolor=color, edgecolor=color, linewidth=.9, zorder=3))
-    # Independently number directional HIGH and LOW pivots.
-    # HIGH: accept a pivot only when it is higher than the last numbered HIGH.
-    # LOW: accept a pivot only when it is lower than the last numbered LOW.
-    # Keep labels 1 and 2 while a cycle is open. When point 3 is reached,
-    # hide all three labels (1, 2 and 3); the next qualifying pivot starts at 1.
-    for pivots, color, side_name, is_high in (
-        (sorted(highs, key=lambda p: p["idx"]), "#16a34a", "HIGH", True),
-        (sorted(lows, key=lambda p: p["idx"]), "#dc2626", "LOW", False),
-    ):
-        # Number only pivots inside the chart window. Older pivots outside the
-        # displayed 150 candles must not consume 1/2/3 slots or hide current labels.
-        chart_pivots = [p for p in pivots if offset <= p["idx"] < offset + len(view)]
-        numbered = []
-        last_numbered_price = None
-        for p in chart_pivots:
-            current_price = float(p["price"])
-            if last_numbered_price is None:
-                numbered.append(p)
-                last_numbered_price = current_price
-                continue
-            qualifies = (current_price > last_numbered_price) if is_high else (current_price < last_numbered_price)
-            if qualifies:
-                numbered.append(p)
-                last_numbered_price = current_price
+    # Number HIGH and LOW pivots independently inside the visible chart window.
+    # HIGH labels stay green and retain the existing higher-high 1/2/3 cycle.
+    # LOW labels are numeric only (no L): first low is 1; each later confirmed
+    # low is 2 if it is lower than the immediately previous confirmed low,
+    # otherwise 1 if it is higher. Equal lows are not relabeled.
+    chart_highs = [p for p in sorted(highs, key=lambda p: p["idx"])
+                   if offset <= p["idx"] < offset + len(view)]
+    numbered_highs = []
+    last_high_price = None
+    for p in chart_highs:
+        px = float(p["price"])
+        if last_high_price is None or px > last_high_price:
+            numbered_highs.append(p)
+            last_high_price = px
 
-        # Show only the currently open 1-2 cycle. When node 3 forms,
-        # all three labels disappear; the next qualifying pivot starts at 1.
-        open_nodes = len(numbered) % 3
-        visible_nodes = 0
-        if open_nodes:
-            start_idx = len(numbered) - open_nodes
-            for pos, p in enumerate(numbered[start_idx:], start=start_idx):
-                label = str(pos % 3 + 1)
-                x = p["idx"] - offset
-                ax.scatter([x], [p["price"]], s=125, marker="D", color=color,
-                           edgecolors="white", linewidths=1.1, zorder=8)
-                dy = 22 if is_high else -22
-                ax.annotate(label, (x, p["price"]), xytext=(0, dy),
-                            textcoords="offset points", ha="center",
-                            va="bottom" if dy > 0 else "top",
-                            fontsize=19, fontweight="bold", color=color,
-                            bbox={"boxstyle":"round,pad=.28","fc":"white","ec":color,"lw":1.5,"alpha":.98},
-                            zorder=12)
-                visible_nodes += 1
-        log.info("%s directional numbering: chart_pivots=%s numbered=%s ignored=%s completed_cycles=%s open_cycle_nodes=%s visible_nodes=%s",
-                 side_name, len(chart_pivots), len(numbered), len(chart_pivots)-len(numbered),
-                 len(numbered)//3, open_nodes, visible_nodes)
+    open_nodes = len(numbered_highs) % 3
+    if open_nodes:
+        first = len(numbered_highs) - open_nodes
+        for pos, p in enumerate(numbered_highs[first:], start=first):
+            label = str(pos % 3 + 1)
+            x = p["idx"] - offset
+            ax.scatter([x], [p["price"]], s=125, marker="D", color="#16a34a",
+                       edgecolors="white", linewidths=1.1, zorder=8)
+            ax.annotate(label, (x, p["price"]), xytext=(0, 22),
+                        textcoords="offset points", ha="center", va="bottom",
+                        fontsize=19, fontweight="bold", color="#16a34a",
+                        bbox={"boxstyle":"round,pad=.28","fc":"white","ec":"#16a34a","lw":1.5,"alpha":.98},
+                        zorder=12)
+
+    chart_lows = [p for p in sorted(lows, key=lambda p: p["idx"])
+                  if offset <= p["idx"] < offset + len(view)]
+    visible_lows = 0
+    previous_low_price = None
+    for p in chart_lows:
+        current_price = float(p["price"])
+        if previous_low_price is None:
+            label = "1"
+        elif current_price < previous_low_price:
+            label = "2"
+        elif current_price > previous_low_price:
+            label = "1"
+        else:
+            # Equal-price pivots are not assigned a duplicate node number.
+            previous_low_price = current_price
+            continue
+
+        x = p["idx"] - offset
+        ax.scatter([x], [p["price"]], s=125, marker="D", color="#dc2626",
+                   edgecolors="white", linewidths=1.1, zorder=8)
+        ax.annotate(label, (x, p["price"]), xytext=(0, -22),
+                    textcoords="offset points", ha="center", va="top",
+                    fontsize=19, fontweight="bold", color="#dc2626",
+                    bbox={"boxstyle":"round,pad=.28","fc":"white","ec":"#dc2626","lw":1.5,"alpha":.98},
+                    zorder=12)
+        previous_low_price = current_price
+        visible_lows += 1
+
+    log.info("HIGH numbering: chart_pivots=%s numbered=%s visible_open_cycle_nodes=%s",
+             len(chart_highs), len(numbered_highs), open_nodes)
+    log.info("LOW numbering: chart_pivots=%s visible_numbered=%s (lower=2, higher=1; red numeric labels only)",
+             len(chart_lows), visible_lows)
     # Show ONLY the exact pre-ND1 open 1-2 structure selected as this setup's target.
     # Do not draw the latest unrelated structure as if it were the trade target.
     if target:
