@@ -237,37 +237,52 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
         body_low = min(row["open"], row["close"])
         body_h = max(abs(row["close"]-row["open"]), (row["high"]-row["low"])*0.012, 0.01)
         ax.add_patch(Rectangle((i-width/2, body_low), width, body_h, facecolor=color, edgecolor=color, linewidth=.9, zorder=3))
-    # Number EVERY confirmed pivot in chronological leg order (both HIGH and LOW).
-    # Count 1, 2, then label the third pivot F1; repeat as 1, 2, F2; then F3, etc.
-    # This is chart annotation only: trade structures and entry logic remain unchanged.
-    all_pivots = (
-        [(p, "#16a34a", "HIGH") for p in highs] +
-        [(p, "#dc2626", "LOW") for p in lows]
-    )
-    all_pivots.sort(key=lambda item: (item[0]["idx"], 0 if item[2] == "HIGH" else 1))
-    visible_nodes = 0
-    completed_flags = 0
-    for pivot_index, (p, color, side_name) in enumerate(all_pivots):
-        position_in_group = pivot_index % 3
-        group_number = pivot_index // 3 + 1
-        label = str(position_in_group + 1) if position_in_group < 2 else f"F{group_number}"
-        x = p["idx"] - offset
-        if 0 <= x < len(view):
-            ax.scatter([x], [p["price"]], s=125, marker="D", color=color,
-                       edgecolors="white", linewidths=.9, zorder=8)
-            dy = 17 if side_name == "HIGH" else -17
-            ax.annotate(label, (x, p["price"]), xytext=(0, dy),
-                        textcoords="offset points", ha="center",
-                        va="bottom" if dy > 0 else "top",
-                        fontsize=15 if label.startswith("F") else 16,
-                        fontweight="bold", color=color,
-                        bbox={"boxstyle":"round,pad=.22","fc":"white","ec":color,"lw":1.2,"alpha":.96},
-                        zorder=12)
-            visible_nodes += 1
-        if position_in_group == 2:
-            completed_flags += 1
-    log.info("ALL-PIVOT LEG NUMBERING: all_pivots=%s completed_flags=%s visible_nodes=%s latest_flag=F%s",
-             len(all_pivots), completed_flags, visible_nodes, completed_flags)
+    # Independently number directional HIGH and LOW pivots.
+    # HIGH: accept a pivot only when it is higher than the last numbered HIGH.
+    # LOW: accept a pivot only when it is lower than the last numbered LOW.
+    # Keep labels 1 and 2 while a cycle is open. When point 3 is reached,
+    # hide all three labels (1, 2 and 3); the next qualifying pivot starts at 1.
+    for pivots, color, side_name, is_high in (
+        (sorted(highs, key=lambda p: p["idx"]), "#16a34a", "HIGH", True),
+        (sorted(lows, key=lambda p: p["idx"]), "#dc2626", "LOW", False),
+    ):
+        numbered = []
+        last_numbered_price = None
+        for p in pivots:
+            current_price = float(p["price"])
+            if last_numbered_price is None:
+                numbered.append(p)
+                last_numbered_price = current_price
+                continue
+            qualifies = (current_price > last_numbered_price) if is_high else (current_price < last_numbered_price)
+            if qualifies:
+                numbered.append(p)
+                last_numbered_price = current_price
+
+        visible_nodes = 0
+        hidden_completed_nodes = 0
+        for pivot_index, p in enumerate(numbered):
+            position_in_cycle = pivot_index % 3
+            # The third node closes the cycle, so hide all labels for that triplet.
+            if position_in_cycle == 2:
+                hidden_completed_nodes += 3
+                continue
+            label = str(position_in_cycle + 1)
+            x = p["idx"] - offset
+            if 0 <= x < len(view):
+                ax.scatter([x], [p["price"]], s=125, marker="D", color=color,
+                           edgecolors="white", linewidths=.9, zorder=8)
+                dy = 17 if is_high else -17
+                ax.annotate(label, (x, p["price"]), xytext=(0, dy),
+                            textcoords="offset points", ha="center",
+                            va="bottom" if dy > 0 else "top",
+                            fontsize=16, fontweight="bold", color=color,
+                            bbox={"boxstyle":"round,pad=.22","fc":"white","ec":color,"lw":1.2,"alpha":.96},
+                            zorder=12)
+                visible_nodes += 1
+        log.info("%s directional numbering: all_pivots=%s numbered=%s ignored=%s completed_cycles=%s hidden_completed_nodes=%s open_cycle_nodes=%s visible_nodes=%s",
+                 side_name, len(pivots), len(numbered), len(pivots)-len(numbered),
+                 len(numbered)//3, hidden_completed_nodes, len(numbered)%3, visible_nodes)
     # Show ONLY the exact pre-ND1 open 1-2 structure selected as this setup's target.
     # Do not draw the latest unrelated structure as if it were the trade target.
     if target:
