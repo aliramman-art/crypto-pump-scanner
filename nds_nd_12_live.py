@@ -186,9 +186,12 @@ def detect_nd(df, highs, lows):
 def latest_open_target(structures, nd1_confirm, nd2_confirm):
     # The target 1-2 must already exist before ND1 and remain open through ND2.
     # A later point-3 confirmation invalidates it, even if it happens after ND1.
+    # A 1-2 pair is usable only while it is still open now.
+    # Once point 3 is confirmed, the market has completed that structure:
+    # hide it from the chart and never reuse it as a future trade target.
     eligible = [s for s in structures
                 if s["p2"]["confirm"] < nd1_confirm
-                and (s["p3"] is None or s["p3"]["confirm"] > nd2_confirm)]
+                and s["p3"] is None]
     return max(eligible, key=lambda s: s["p2"]["confirm"]) if eligible else None
 
 def make_chart(df, highs, lows, setup, short_structures, long_structures, target=None):
