@@ -258,10 +258,21 @@ def tg_message(text):
 
 def tg_photo(path, caption):
     if not TOKEN or not CHAT: return
-    with open(path,"rb") as f:
-        r=requests.post(f"https://api.telegram.org/bot{TOKEN}/sendPhoto",
-                        data={"chat_id":CHAT,"caption":caption[:1000]},
-                        files={"photo":f},timeout=45)
+    # Telegram rejects photos when width + height exceeds 10000 pixels.
+    # Keep the full-resolution PNG for the GitHub artifact, and send a resized JPEG copy.
+    from PIL import Image
+    from io import BytesIO
+    image = Image.open(path).convert("RGB")
+    image.thumbnail((6000, 3500), Image.Resampling.LANCZOS)
+    photo = BytesIO()
+    image.save(photo, format="JPEG", quality=92, optimize=True)
+    photo.seek(0)
+    r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendPhoto",
+                      data={"chat_id": CHAT, "caption": caption[:1000]},
+                      files={"photo": ("nds_nd_12_m1_live.jpg", photo, "image/jpeg")},
+                      timeout=45)
+    if not r.ok:
+        log.error("Telegram sendPhoto rejected the chart: %s", r.text)
     r.raise_for_status()
 
 def price(x): return f"{float(x):,.2f}"
