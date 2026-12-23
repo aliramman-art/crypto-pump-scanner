@@ -437,7 +437,7 @@ def update_paper_trades(con, df):
     con.commit()
 
 def close_open_trades_for_replacement(con, new_direction, exit_price, exit_time, new_key):
-    """Close every older paper position when a distinct, valid ND2 signal activates."""
+    """Close every older paper position when a distinct ND2 signal activates, even if its new TP is invalid."""
     rows = con.execute(
         "SELECT event_key,direction,entry FROM paper_trades WHERE status='OPEN' AND event_key<>?",
         (new_key,)
@@ -492,26 +492,29 @@ def main():
                 key=f"M5|{setup['direction']}|{setup['nd1']['time'].isoformat()}|{setup['nd2']['time'].isoformat()}"
                 row=con.execute("SELECT 1 FROM sent_signals WHERE event_key=?",(key,)).fetchone()
                 valid=tp is not None and ((sl>entry and tp<entry) if setup["direction"]=="SHORT" else (sl<entry and tp>entry))
-                if not row and valid:
-                    # A distinct valid ND2 activation replaces any currently open paper trade.
-                    # Close the old position at the same M1 open used for the new entry.
+                if not row:
+                    # ND2 activation itself replaces the old position. This is deliberately
+                    # independent of new-trade SL/TP validity.
                     close_open_trades_for_replacement(
                         con, setup["direction"], entry, entry_time, key
                     )
-                    signal=(key,entry,sl,tp)
+                    # Persist the activation even when its target geometry is invalid,
+                    # so later 3-minute scans cannot close another trade for this same ND2.
                     con.execute("INSERT OR IGNORE INTO sent_signals VALUES(?,?,?,?,?,?)",
                                 (key,setup["direction"],setup["nd1"]["time"].isoformat(),setup["nd2"]["time"].isoformat(),entry,datetime.now(timezone.utc).isoformat()))
-                    con.execute("""INSERT OR IGNORE INTO paper_trades
-                                   (event_key,direction,entry,sl,tp,entry_time,status)
-                                   VALUES(?,?,?,?,?,?,'OPEN')""",(key,setup["direction"],entry,sl,tp,entry_time))
+                    if valid:
+                        signal=(key,entry,sl,tp)
+                        con.execute("""INSERT OR IGNORE INTO paper_trades
+                                       (event_key,direction,entry,sl,tp,entry_time,status)
+                                       VALUES(?,?,?,?,?,?,'OPEN')""",(key,setup["direction"],entry,sl,tp,entry_time))
+                        log.info("PAPER ENTRY OPENED immediately after new ND2: %s entry=%s SL=%s TP=%s (latest open opposite-side node 2)",
+                                 setup["direction"],price(entry),price(sl),price(tp))
+                    else:
+                        log.warning("OLD PAPER TRADE CLOSED on new ND2 activation; NEW TRADE SKIPPED: direction=%s entry=%s SL=%s TP=%s target_found=%s",
+                                    setup["direction"],price(entry),price(sl),price(tp) if tp is not None else "NONE",bool(target))
                     con.commit()
-                    log.info("PAPER ENTRY OPENED immediately after new ND2: %s entry=%s SL=%s TP=%s",
-                             setup["direction"],price(entry),price(sl),price(tp))
-                elif row:
-                    log.info("ND2 setup already processed; duplicate entry skipped: %s",key)
                 else:
-                    log.warning("ND2 confirmed but entry blocked by invalid/missing SL/TP geometry: direction=%s entry=%s SL=%s TP=%s target_found=%s",
-                                setup["direction"],price(entry),price(sl),price(tp) if tp is not None else "NONE",bool(target))
+                    log.info("ND2 setup already processed; replacement/entry skipped: %s",key)
             else:
                 entry_waiting=True
                 log.info("ND2 confirmed; waiting for first closed M1 candle at/after %s",confirm_close.isoformat())
