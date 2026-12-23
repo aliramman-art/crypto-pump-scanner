@@ -131,7 +131,7 @@ def detect_nd(df, highs, lows):
                     and lows[-1]["price"] < lows[-2]["price"])
     candidates = []
 
-    if current_down:
+    if len(lows) >= 2:
         # Select the latest lower-low pivot formed in a confirmed downtrend.
         anchors = [p for i, p in enumerate(lows[1:], start=1)
                    if p["price"] < lows[i-1]["price"]
@@ -151,7 +151,7 @@ def detect_nd(df, highs, lows):
                     break
                 # Keep ND1 until a strictly higher pivot LOW forms.
 
-    if current_up:
+    if len(highs) >= 2:
         # Exact inverse: latest higher-high pivot, then two successively lower HIGH pivots.
         anchors = [p for i, p in enumerate(highs[1:], start=1)
                    if p["price"] > highs[i-1]["price"]
