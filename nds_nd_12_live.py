@@ -252,20 +252,23 @@ def detect_nd(df, highs, lows):
         return None
     return setup
 
-def latest_open_target(structures, direction, entry):
-    # Select the newest still-open opposite-side 1-2 structure.
-    # Point 2 may form before OR after ND1; only a confirmed point 3
-    # invalidates the target. The target must also be beyond the entry
-    # in the profitable direction.
+def latest_open_target(structures, direction, entry, nd1):
+    # TP must be the point 2 of an opposite-side 1-2 structure
+    # located LEFT of the new ND1/ND2 sequence (earlier in time).
+    # It must have been open when ND1 formed: a point 3 confirmed
+    # before ND1 disqualifies it; a later point 3 does not erase the
+    # historical target that existed to the left of the ND setup.
     if direction == "SHORT":
         eligible = [s for s in structures
                     if s.get("p2") is not None
-                    and s.get("p3") is None
+                    and s["p2"]["idx"] < nd1["idx"]
+                    and (s.get("p3") is None or s["p3"]["confirm"] > nd1["confirm"])
                     and float(s["p2"]["price"]) < float(entry)]
     else:
         eligible = [s for s in structures
                     if s.get("p2") is not None
-                    and s.get("p3") is None
+                    and s["p2"]["idx"] < nd1["idx"]
+                    and (s.get("p3") is None or s["p3"]["confirm"] > nd1["confirm"])
                     and float(s["p2"]["price"]) > float(entry)]
     return max(eligible, key=lambda s: s["p2"]["confirm"]) if eligible else None
 
@@ -491,7 +494,7 @@ def main():
                 entry_bar=entry_candidates.iloc[0]
                 entry=float(entry_bar["open"])
                 entry_time=entry_bar["time"].isoformat()
-                target=latest_open_target(structures,setup["direction"],entry)
+                target=latest_open_target(structures,setup["direction"],entry,setup["nd1"])
                 sl=float(setup["nd1"]["price"])
                 tp=float(target["p2"]["price"]) if target else None
                 key=f"M5|{setup['direction']}|{setup['nd1']['time'].isoformat()}|{setup['nd2']['time'].isoformat()}"
