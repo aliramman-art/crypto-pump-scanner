@@ -91,30 +91,52 @@ def trend_down(highs, lows, before_idx):
     return len(h) >= 2 and len(l) >= 2 and h[-1]["price"] < h[-2]["price"] and l[-1]["price"] < l[-2]["price"]
 
 def build_open_structures(highs, lows):
-    """Build every consecutive same-side 1-2 pair; close it only when a later 3 pivot breaks point 2."""
+    """Build non-overlapping 1-2-3 cycles.
+
+    After point 3 completes a structure, the NEXT same-side pivot is
+    reserved as point 1 of the next cycle. No pivot is reused.
+    LOW cycle: point 2 < point 1, then point 3 < point 2.
+    HIGH cycle: point 2 > point 1, then point 3 > point 2.
+    """
     short_structures, long_structures = [], []
 
-    # LOW structures: point 2 is a lower pivot low than point 1.
-    # Any later pivot low below point 2 becomes point 3 and closes that pair.
-    for i, p in enumerate(lows):
-        for st in short_structures:
-            if st["p3"] is None and p["idx"] > st["p2"]["idx"] and p["price"] < st["p2"]["price"]:
-                st["p3"] = p
-        if i > 0:
-            p1 = lows[i - 1]
+    # LOW structures: after a completed 1-2-3, the next LOW pivot is
+    # the new point 1. Search forward for a lower point 2, then a lower point 3.
+    p1 = None
+    active = None
+    for p in sorted(lows, key=lambda x: x["idx"]):
+        if p1 is None:
+            p1 = p
+            continue
+        if active is None:
             if p["price"] < p1["price"]:
-                short_structures.append({"p1": p1, "p2": p, "p3": None})
+                active = {"p1": p1, "p2": p, "p3": None}
+                short_structures.append(active)
+            continue
+        if p["idx"] > active["p2"]["idx"] and p["price"] < active["p2"]["price"]:
+            active["p3"] = p
+            # The next LOW pivot, not point 2 or point 3 again, starts
+            # the next independent structure as its point 1.
+            p1 = None
+            active = None
 
-    # HIGH structures: point 2 is a higher pivot high than point 1.
-    # Any later pivot high above point 2 becomes point 3 and closes that pair.
-    for i, p in enumerate(highs):
-        for st in long_structures:
-            if st["p3"] is None and p["idx"] > st["p2"]["idx"] and p["price"] > st["p2"]["price"]:
-                st["p3"] = p
-        if i > 0:
-            p1 = highs[i - 1]
+    # HIGH structures: exact inverse, with the same non-overlapping cycle rule.
+    p1 = None
+    active = None
+    for p in sorted(highs, key=lambda x: x["idx"]):
+        if p1 is None:
+            p1 = p
+            continue
+        if active is None:
             if p["price"] > p1["price"]:
-                long_structures.append({"p1": p1, "p2": p, "p3": None})
+                active = {"p1": p1, "p2": p, "p3": None}
+                long_structures.append(active)
+            continue
+        if p["idx"] > active["p2"]["idx"] and p["price"] > active["p2"]["price"]:
+            active["p3"] = p
+            # The next HIGH pivot becomes point 1 of the next cycle.
+            p1 = None
+            active = None
 
     return short_structures, long_structures
 
