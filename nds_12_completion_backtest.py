@@ -153,7 +153,7 @@ def report(results,start,end):
         lines.append("")
     lines += ["## Notes",
       "This is a structural pivot-frequency study, not a PnL/trading strategy backtest. A pivot is only known after the two right-side candles close. Kraken may omit minutes with no trades; elapsed time uses timestamps and candle counts use returned candles.",""]
-    return "\\n".join(lines)
+    return "\n".join(lines)
 
 def main():
     end_dt=datetime.now(timezone.utc).replace(second=0,microsecond=0)
@@ -170,10 +170,10 @@ def main():
     (OUT/"results.json").write_text(json.dumps(obj,indent=2),encoding="utf-8")
     text=report(results,start,end)
     (OUT/"report.md").write_text(text,encoding="utf-8")
-    print("\\n"+text,flush=True)
+    print("\n"+text,flush=True)
     summary=os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
-        with open(summary,"a",encoding="utf-8") as f: f.write(text+"\\n")
+        with open(summary,"a",encoding="utf-8") as f: f.write(text+"\n")
 
 if __name__=="__main__":
     try: main()
