@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kraken Futures PF_XAUUSD: NDS 1-2 to 3 completion study."""
+"""NDS study: two open lower-low 1-2 structures during an established uptrend."""
 import json, os, sys, time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -14,7 +14,7 @@ MAX_CANDLES = 5000
 OUT = Path("nds_12_backtest_output")
 OUT.mkdir(exist_ok=True)
 S = requests.Session()
-S.headers["User-Agent"] = "NDS-12-Completion-Backtest/1.0"
+S.headers["User-Agent"] = "NDS-12-Completion-Backtest/2.0"
 
 def stamp(ts):
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -25,18 +25,17 @@ def get_candles(interval, start, end):
     while cursor <= end:
         stop = min(end, cursor + (MAX_CANDLES-1)*seconds)
         params = {"from":cursor, "to":stop, "count":MAX_CANDLES}
-        payload, error = None, None
+        payload = None
         for attempt in range(5):
             try:
                 response = S.get(f"{BASE}/{SYMBOL}/{interval}", params=params, timeout=45)
                 response.raise_for_status()
                 payload = response.json()
                 break
-            except Exception as exc:
-                error = exc
+            except Exception:
+                if attempt == 4:
+                    raise
                 time.sleep(2*(attempt+1))
-        if payload is None:
-            raise RuntimeError(f"Kraken API failed ({interval}, from={cursor}): {error}")
         rows = payload.get("candles", payload.get("data", [])) if isinstance(payload,dict) else []
         if not isinstance(rows,list):
             raise RuntimeError(f"Unexpected Kraken response: {str(payload)[:400]}")
@@ -53,7 +52,7 @@ def get_candles(interval, start, end):
         time.sleep(0.15)
     result = [data[t] for t in sorted(data)]
     if not result:
-        raise RuntimeError(f"No {interval} candles returned for {SYMBOL}; verify the contract symbol.")
+        raise RuntimeError(f"No {interval} candles returned for {SYMBOL}.")
     return result
 
 def pivots(candles, side):
@@ -66,93 +65,106 @@ def pivots(candles, side):
             out.append((i, values[i]))
     return out
 
-def analyze_side(candles, side):
+def trend_was_up_before(index, highs, lows):
+    h=[p for p in highs if p[0] < index]
+    l=[p for p in lows if p[0] < index]
+    return len(h)>=2 and len(l)>=2 and h[-1][1]>h[-2][1] and l[-1][1]>l[-2][1]
+
+def trend_was_down_before(index, highs, lows):
+    h=[p for p in highs if p[0] < index]
+    l=[p for p in lows if p[0] < index]
+    return len(h)>=2 and len(l)>=2 and h[-1][1]<h[-2][1] and l[-1][1]<l[-2][1]
+
+def analyze_side(candles, side, highs, lows):
     ps = pivots(candles, side)
     active, completed = [], []
     previous = None
     opened = 0
     for idx, price in ps:
         remain = []
-        # Complete existing setups before counting any setup opened at this same pivot.
         for c in active:
             hit = price > c["p2"] if side=="high" else price < c["p2"]
             if hit and idx > c["p2_idx"]:
-                minutes = (candles[idx]["time"]-candles[c["p2_idx"]]["time"])/60
+                # Reversal confirmation: after point 3, a candle CLOSE reclaims point 2.
+                reclaim = any(
+                    candles[j]["close"] < c["p2"] if side=="high" else candles[j]["close"] > c["p2"]
+                    for j in range(idx+1, len(candles))
+                )
                 completed.append({**c,"completed":True,"opens_before":c["opens_after"],
-                                  "elapsed_candles":idx-c["p2_idx"],"elapsed_minutes":minutes})
+                                  "reclaimed":reclaim})
             else:
                 remain.append(c)
         active = remain
         if previous is not None:
             prev_idx, prev_price = previous
             extends = price > prev_price if side=="high" else price < prev_price
-            if extends:
+            # Only count patterns whose first point formed after a confirmed trend:
+            # downtrend for rising-high structures; uptrend for falling-low structures.
+            trend_ok = trend_was_down_before(prev_idx, highs, lows) if side=="high" else trend_was_up_before(prev_idx, highs, lows)
+            if extends and trend_ok:
                 for c in active:
                     c["opens_after"] += 1
                 active.append({"p1_idx":prev_idx,"p1":prev_price,"p2_idx":idx,"p2":price,
                                "opens_after":0})
                 opened += 1
         previous = (idx, price)
-    unresolved = [{**c,"completed":False,"opens_before":c["opens_after"],
-                   "elapsed_candles":None,"elapsed_minutes":None} for c in active]
-    groups = defaultdict(lambda:{"opened":0,"completed":0,"unresolved":0,"candles":[],"minutes":[]})
+    unresolved = [{**c,"completed":False,"opens_before":c["opens_after"],"reclaimed":False}
+                  for c in active]
+    groups = defaultdict(lambda:{"opened":0,"completed":0,"unresolved":0,"reclaimed":0})
     for c in completed+unresolved:
         g=groups[c["opens_before"]]
         g["opened"]+=1
         if c["completed"]:
             g["completed"]+=1
-            g["candles"].append(c["elapsed_candles"])
-            g["minutes"].append(c["elapsed_minutes"])
+            g["reclaimed"]+=int(c["reclaimed"])
         else:
             g["unresolved"]+=1
     packed={}
     for n,g in sorted(groups.items()):
-        packed[str(n)]={"opened":g["opened"],"completed":g["completed"],"unresolved":g["unresolved"],
+        packed[str(n)]={**g,
           "completion_pct":round(100*g["completed"]/g["opened"],2) if g["opened"] else 0,
-          "avg_candles_to_3":round(sum(g["candles"])/len(g["candles"]),2) if g["candles"] else None,
-          "avg_minutes_to_3":round(sum(g["minutes"])/len(g["minutes"]),2) if g["minutes"] else None}
+          "reversal_after_3_pct":round(100*g["reclaimed"]/g["completed"],2) if g["completed"] else None}
     return {"pivot_count":len(ps),"opened_count":opened,"completed_count":len(completed),
             "unresolved_count":len(unresolved),"groups":packed}
 
 def analyze_frame(label, interval, start, end):
     cs=get_candles(interval,start,end)
-    up=analyze_side(cs,"high")
-    down=analyze_side(cs,"low")
-    total_open=up["opened_count"]+down["opened_count"]
-    total_done=up["completed_count"]+down["completed_count"]
+    highs, lows=pivots(cs,"high"),pivots(cs,"low")
+    # Low 1-2 structures inside an established uptrend are the primary hypothesis.
+    # High 1-2 structures inside an established downtrend are the mirrored control.
+    down=analyze_side(cs,"low",highs,lows)
+    up=analyze_side(cs,"high",highs,lows)
     return {"timeframe":label,"interval":interval,"candles":len(cs),
       "first_candle":stamp(cs[0]["time"]),"last_candle":stamp(cs[-1]["time"]),
-      "bullish_higher_high":up,"bearish_lower_low":down,
-      "total_opened":total_open,"total_completed":total_done,
-      "total_unresolved":up["unresolved_count"]+down["unresolved_count"],
-      "overall_completion_pct":round(100*total_done/total_open,2) if total_open else 0}
+      "uptrend_two_low_12":down,"downtrend_two_high_12":up}
 
 def report(results,start,end):
-    lines=["# NDS 1-2 to 3 completion backtest","",
+    lines=["# NDS: two open 1-2 structures to 3",
       f"- Symbol: {SYMBOL} (Kraken Futures trade candles)",
       f"- Period: {stamp(start)} to {stamp(end)}",
-      f"- Confirmed pivot: {LEFT} candles left and {RIGHT} candles right",
-      "- Bullish setup: consecutive confirmed swing highs make a higher high; it completes when a later confirmed swing high exceeds point 2.",
-      "- Bearish setup: mirrored lower-low logic.",
-      "- Overlap: each new higher-high/lower-low pair opens another candidate; older candidates stay active until price passes their point 2.",
-      "- Completion rate: completed inside this sample / all candidates opened inside this sample. Candidates still open at the end are shown separately as unresolved.",""]
+      f"- Confirmed pivots: {LEFT} candles left and {RIGHT} candles right.",
+      "- Uptrend filter: before the first point of the setup, the last two confirmed swing highs AND lows must both be rising (HH+HL).",
+      "- Downtrend mirror: last two confirmed highs AND lows must both be falling (LH+LL).",
+      "- A low 1-2 opens when a confirmed swing low is below the preceding confirmed swing low; it becomes 3 when a later confirmed swing low is below its point 2.",
+      "- The group '1' is the key test: one additional 1-2 opens while the candidate remains open, so two structures have been open in sequence/overlap. Group '2' means two further openings before completion.",
+      "- Reversal after 3 is confirmed when a later candle CLOSE reclaims the setup's point-2 price (mirrored close below point 2 for the downtrend case).",
+      "- Unresolved setups at the end of the sample are reported separately and are not counted as completed.",
+      ""]
     for r in results:
-        lines += [f"## {r['timeframe']}",
-          f"- Candles: {r['candles']:,} ({r['first_candle']} to {r['last_candle']})",
-          f"- Total: {r['total_completed']:,}/{r['total_opened']:,} completed ({r['overall_completion_pct']}%); unresolved: {r['total_unresolved']:,}","",
-          "| Direction | New 1-2 openings before completion | Opened | Completed | Unresolved | Completion % | Avg candles to 3 | Avg elapsed minutes |",
-          "|---|---:|---:|---:|---:|---:|---:|---:|"]
-        for title,key in [("Bullish HH","bullish_higher_high"),("Bearish LL","bearish_lower_low")]:
+        lines += [f"## {r['timeframe']} ({r['candles']:,} candles; {r['first_candle']} to {r['last_candle']})","",
+          "| Scenario | Extra 1-2 openings while waiting | Samples | Completed to 3 | Still open | Completion % | Reversal after 3 % |",
+          "|---|---:|---:|---:|---:|---:|---:|"]
+        for title,key in [("Uptrend: lower-low correction","uptrend_two_low_12"),("Downtrend mirror: higher-high correction","downtrend_two_high_12")]:
             groups=r[key]["groups"]
             if not groups:
-                lines.append(f"| {title} | — | 0 | 0 | 0 | — | — | — |")
+                lines.append(f"| {title} | — | 0 | 0 | 0 | — | — |")
             for n,g in groups.items():
-                ac="—" if g["avg_candles_to_3"] is None else str(g["avg_candles_to_3"])
-                am="—" if g["avg_minutes_to_3"] is None else str(g["avg_minutes_to_3"])
-                lines.append(f"| {title} | {n} | {g['opened']} | {g['completed']} | {g['unresolved']} | {g['completion_pct']}% | {ac} | {am} |")
+                rev="—" if g["reversal_after_3_pct"] is None else f"{g['reversal_after_3_pct']}%"
+                lines.append(f"| {title} | {n} | {g['opened']} | {g['completed']} | {g['unresolved']} | {g['completion_pct']}% | {rev} |")
         lines.append("")
-    lines += ["## Notes",
-      "This is a structural pivot-frequency study, not a PnL/trading strategy backtest. A pivot is only known after the two right-side candles close. Kraken may omit minutes with no trades; elapsed time uses timestamps and candle counts use returned candles.",""]
+    lines += ["## Important reading note",
+      "The primary answer is the Uptrend row with 'Extra 1-2 openings' = 1. The percentage is descriptive, not a trading guarantee. Pivot confirmation uses two right-side candles, so a pivot is only known after those candles close.",
+      ""]
     return "\n".join(lines)
 
 def main():
@@ -161,10 +173,11 @@ def main():
     start,end=int(start_dt.timestamp()),int(end_dt.timestamp())
     results=[]
     for label,interval in FRAMES.items():
-        print(f"Downloading and analyzing {SYMBOL} {label} ({interval}) ...",flush=True)
+        print(f"Downloading/analyzing {SYMBOL} {label} ...",flush=True)
         r=analyze_frame(label,interval,start,end)
         results.append(r)
-        print(f"{label}: candles={r['candles']} opened={r['total_opened']} completed={r['total_completed']} unresolved={r['total_unresolved']} rate={r['overall_completion_pct']}%",flush=True)
+        g=r["uptrend_two_low_12"]["groups"].get("1",{})
+        print(f"{label}: key samples={g.get('opened',0)}, completed={g.get('completed',0)}, unresolved={g.get('unresolved',0)}, completion={g.get('completion_pct','—')}%, reversal={g.get('reversal_after_3_pct','—')}%",flush=True)
     obj={"symbol":SYMBOL,"source":"Kraken Futures Charts API trade candles","start_utc":stamp(start),
          "end_utc":stamp(end),"pivot_left":LEFT,"pivot_right":RIGHT,"results":results}
     (OUT/"results.json").write_text(json.dumps(obj,indent=2),encoding="utf-8")
