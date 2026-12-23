@@ -146,7 +146,8 @@ def main():
         print(f"{label}: ND={r['nd_count']} | latest 1-2 open={r['nd_with_latest_12_open']} | same-confirmation close={r['nd_same_time_12_closed']} | all ND={r['same_time_pct_all_nd']}% | with open={r['same_time_pct_nd_with_open_12']}%",flush=True)
     obj={"symbol":SYMBOL,"source":"Kraken Futures trade candles","start_utc":stamp(start),"end_utc":stamp(end),
          "pivot_left":LEFT,"pivot_right":RIGHT,"nd_definition":"confirmed swing high lower than immediately preceding confirmed swing high, gated by established HH+HL uptrend",
-         "same_time_definition":"the latest active low 1-2 immediately before the confirmation bar is closed by a lower third swing low confirmed on the same candle as ND confirmation; low events are processed before ND highs on that confirmation bar",\n         "structure_assumption":"a low pivot that closes an active 1-2 as point 3 cannot also open a new 1-2",
+         "same_time_definition":"the latest active low 1-2 immediately before the confirmation bar is closed by a lower third swing low confirmed on the same candle as ND confirmation; low events are processed before ND highs on that confirmation bar",
+         "structure_assumption":"a low pivot that closes an active 1-2 as point 3 cannot also open a new 1-2",
          "results":results}
     (OUT/"results.json").write_text(json.dumps(obj,indent=2),encoding="utf-8")
     lines=["# NDS ND vs latest open low 1-2",f"- Symbol: {SYMBOL} (Kraken Futures)",f"- Period: {stamp(start)} to {stamp(end)}",
