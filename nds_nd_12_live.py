@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""NDS ND1/ND2 live monitor: M1, 1/1 wick pivots, Telegram chart, paper signals only."""
+"""NDS ND1/ND2 live monitor: M5 structure, M1 entry, 1/1 wick pivots, paper signals only."""
 # Workflow validation update: Telegram credentials are read from Actions secrets.
 import os, sqlite3, logging
 from datetime import datetime, timezone
@@ -14,7 +14,7 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
 
 SYMBOL = "PF_XAUUSD"
-API = f"https://futures.kraken.com/api/charts/v1/trade/{SYMBOL}/1m"
+API_BASE = f"https://futures.kraken.com/api/charts/v1/trade/{SYMBOL}"
 HISTORY = 700
 CHART_BARS = 150
 LEFT = RIGHT = 1
@@ -26,7 +26,7 @@ CHAT = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_CHAT", "")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 log = logging.getLogger("NDS-ND-LIVE")
 S = requests.Session()
-S.headers["User-Agent"] = "NDS-ND-12-Live-M1/1.0"
+S.headers["User-Agent"] = "NDS-ND-12-Live-M5-M1/1.0"
 
 def db_init():
     con = sqlite3.connect(DB)
@@ -41,10 +41,11 @@ def db_init():
     con.commit()
     return con
 
-def fetch_candles():
+def fetch_candles(timeframe="1m"):
+    bar_seconds = 300 if timeframe == "5m" else 60
     now = int(datetime.now(timezone.utc).timestamp())
-    start = now - HISTORY * 60
-    r = S.get(API, params={"from": start, "to": now, "count": HISTORY}, timeout=30)
+    start = now - HISTORY * bar_seconds
+    r = S.get(f"{API_BASE}/{timeframe}", params={"from": start, "to": now, "count": HISTORY}, timeout=30)
     r.raise_for_status()
     payload = r.json()
     rows = payload.get("candles", payload.get("data", []))
@@ -60,11 +61,11 @@ def fetch_candles():
             continue
     df = pd.DataFrame(data).drop_duplicates("time").sort_values("time").reset_index(drop=True)
     if df.empty:
-        raise RuntimeError("Kraken returned no M1 candles")
+        raise RuntimeError(f"Kraken returned no {timeframe} candles")
     now_ts = pd.Timestamp.now(tz="UTC")
-    df = df[df["time"] + pd.Timedelta(minutes=1) <= now_ts].reset_index(drop=True)
+    df = df[df["time"] + pd.Timedelta(seconds=bar_seconds) <= now_ts].reset_index(drop=True)
     if len(df) < 30:
-        raise RuntimeError(f"Not enough closed M1 candles: {len(df)}")
+        raise RuntimeError(f"Not enough closed {timeframe} candles: {len(df)}")
     return df.tail(HISTORY).reset_index(drop=True)
 
 def find_pivots(df, side):
@@ -284,13 +285,13 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
                             color=color,bbox={"boxstyle":"round,pad=.18","fc":"white","ec":color,"lw":1.0,"alpha":.85},
                             arrowprops={"arrowstyle":"-","color":color,"lw":1.0})
         ax.axhline(setup["nd2"]["price"],color="#dc2626",linestyle="--",alpha=.45,linewidth=1)
-    ax.set_title(f"NDS ND1 / ND2 LIVE | {SYMBOL} | M1 | PIVOT 1/1 | LAST {len(view)} CLOSED CANDLES",fontsize=19,fontweight="bold")
+    ax.set_title(f"NDS ND1 / ND2 LIVE | {SYMBOL} | M5 STRUCTURE / M1 ENTRY | PIVOT 1/1 | LAST {len(view)} CLOSED CANDLES",fontsize=19,fontweight="bold")
     ax.set_ylabel("Price"); ax.set_xlabel("UTC time")
     ticks=list(range(0,len(view),max(1,len(view)//12)))
     ax.set_xticks(ticks)
     ax.set_xticklabels([view.loc[i,"time"].strftime("%m-%d %H:%M") for i in ticks],rotation=35,ha="right")
     ax.grid(True,alpha=.18); ax.margins(x=.02); fig.tight_layout()
-    path=CHART_DIR/"nds_nd_12_m1_live.png"
+    path=CHART_DIR/"nds_nd_12_m5_structure_m1_entry.png"
     fig.savefig(path,dpi=240,bbox_inches="tight",facecolor="white",pil_kwargs={"compress_level":1}); plt.close(fig)
     return path
 
@@ -315,7 +316,7 @@ def tg_photo(path, caption):
     photo.seek(0)
     r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendPhoto",
                       data={"chat_id": CHAT, "caption": caption[:1000]},
-                      files={"photo": ("nds_nd_12_m1_live.jpg", photo, "image/jpeg")},
+                      files={"photo": ("nds_nd_12_m5_structure_m1_entry.jpg", photo, "image/jpeg")},
                       timeout=45)
     if not r.ok:
         log.error("Telegram sendPhoto rejected the chart: %s", r.text)
@@ -362,87 +363,88 @@ def performance_summary(con, last_price):
 def main():
     con=db_init()
     try:
-        df=fetch_candles()
-        highs,lows=find_pivots(df,"H"),find_pivots(df,"L")
+        # M5 defines structure and ND nodes; M1 determines entry and manages paper trades.
+        structure_df=fetch_candles("5m")
+        entry_df=fetch_candles("1m")
+        highs,lows=find_pivots(structure_df,"H"),find_pivots(structure_df,"L")
         short_structures,long_structures=build_open_structures(highs,lows)
-        setup=detect_nd(df,highs,lows)
-        last=float(df.iloc[-1]["close"])
+        setup=detect_nd(structure_df,highs,lows)
+        last=float(entry_df.iloc[-1]["close"])
         signal=None
         target=None
+        entry_waiting=False
         if setup:
             structures=short_structures if setup["direction"]=="SHORT" else long_structures
             target=latest_open_target(structures,setup["nd1"]["confirm"],setup["nd2"]["confirm"])
-            entry=float(df.iloc[setup["nd2"]["confirm"]]["close"])
-            sl=float(setup["nd1"]["price"])
-            tp=float(target["p2"]["price"]) if target else None
-            key=f"{setup['direction']}|{setup['nd1']['time'].isoformat()}|{setup['nd2']['time'].isoformat()}"
-            row=con.execute("SELECT 1 FROM sent_signals WHERE event_key=?",(key,)).fetchone()
-            fresh = (len(df) - 1 - setup["nd2"]["confirm"]) <= 3
-            if not row and fresh:
+            confirm_bar=structure_df.iloc[setup["nd2"]["confirm"]]
+            confirm_close=confirm_bar["time"]+pd.Timedelta(minutes=5)
+            entry_candidates=entry_df[entry_df["time"]>=confirm_close]
+            if not entry_candidates.empty:
+                entry_bar=entry_candidates.iloc[0]
+                entry=float(entry_bar["close"])
+                entry_time=entry_bar["time"].isoformat()
+                sl=float(setup["nd1"]["price"])
+                tp=float(target["p2"]["price"]) if target else None
+                key=f"M5|{setup['direction']}|{setup['nd1']['time'].isoformat()}|{setup['nd2']['time'].isoformat()}"
+                row=con.execute("SELECT 1 FROM sent_signals WHERE event_key=?",(key,)).fetchone()
+                fresh=(len(structure_df)-1-setup["nd2"]["confirm"])<=3
                 valid=tp is not None and ((sl>entry and tp<entry) if setup["direction"]=="SHORT" else (sl<entry and tp>entry))
-                if valid:
+                if not row and fresh and valid:
                     signal=(key,entry,sl,tp)
                     con.execute("INSERT OR IGNORE INTO sent_signals VALUES(?,?,?,?,?,?)",
                                 (key,setup["direction"],setup["nd1"]["time"].isoformat(),setup["nd2"]["time"].isoformat(),entry,datetime.now(timezone.utc).isoformat()))
                     con.execute("""INSERT OR IGNORE INTO paper_trades
                                    (event_key,direction,entry,sl,tp,entry_time,status)
-                                   VALUES(?,?,?,?,?,?,'OPEN')""",
-                                (key,setup["direction"],entry,sl,tp,
-                                 df.iloc[setup["nd2"]["confirm"]]["time"].isoformat()))
+                                   VALUES(?,?,?,?,?,?,'OPEN')""",(key,setup["direction"],entry,sl,tp,entry_time))
                     con.commit()
-
-        update_paper_trades(con, df)
-        total_trades, closed_trades, win_rate, active_trade, current_pnl = performance_summary(con, last)
-
-        chart=make_chart(df,highs,lows,setup,short_structures,long_structures,target)
-
+            else:
+                entry_waiting=True
+        update_paper_trades(con,entry_df)
+        total_trades,closed_trades,win_rate,active_trade,current_pnl=performance_summary(con,last)
+        chart=make_chart(structure_df,highs,lows,setup,short_structures,long_structures,target)
         if active_trade:
-            side, entry, sl, tp = active_trade
-            sl_pct, tp_pct = risk_reward_pcts(side, entry, sl, tp)
-            pnl_text = f"{current_pnl:+.2f}%"
-            report=(f"📊 <b>NDS PERFORMANCE | {SYMBOL} | M1</b>\n"
-                    f"🔹 جهت: <b>{'LONG 🟢' if side == 'LONG' else 'SHORT 🔴'}</b>\n"
+            side,entry,sl,tp=active_trade
+            sl_pct,tp_pct=risk_reward_pcts(side,entry,sl,tp)
+            report=(f"📊 <b>NDS PERFORMANCE | {SYMBOL} | M5 STRUCTURE / M1 ENTRY</b>\n"
+                    f"🔹 جهت: <b>{'LONG 🟢' if side=='LONG' else 'SHORT 🔴'}</b>\n"
                     f"🛑 حد ضرر: {price(sl)} ({sl_pct:.2f}%)\n"
                     f"🎯 حد سود: {price(tp)} ({tp_pct:.2f}%)\n"
-                    f"📍 نقطه ورود: {price(entry)}\n"
-                    f"💹 سود/زیان فعلی: <b>{pnl_text}</b>\n"
+                    f"📍 نقطه ورود M1: {price(entry)}\n"
+                    f"💹 سود/زیان فعلی: <b>{current_pnl:+.2f}%</b>\n"
                     f"🔢 تعداد معاملات: {total_trades} (بسته‌شده: {closed_trades})\n"
                     f"🏆 وین‌ریت: <b>{win_rate:.1f}%</b>")
         elif setup and target:
             side=setup["direction"]
-            entry=float(df.iloc[setup["nd2"]["confirm"]]["close"])
-            sl=float(setup["nd1"]["price"])
-            tp=float(target["p2"]["price"])
-            sl_pct,tp_pct=risk_reward_pcts(side,entry,sl,tp)
-            report=(f"📊 <b>NDS SETUP | {SYMBOL} | M1</b>\n"
-                    f"🔹 جهت: <b>{'LONG 🟢' if side == 'LONG' else 'SHORT 🔴'}</b>\n"
-                    f"🛑 حد ضرر: {price(sl)} ({sl_pct:.2f}%)\n"
-                    f"🎯 حد سود: {price(tp)} ({tp_pct:.2f}%)\n"
-                    f"📍 نقطه ورود: {price(entry)}\n"
+            report=(f"📊 <b>NDS SETUP | {SYMBOL} | M5 STRUCTURE / M1 ENTRY</b>\n"
+                    f"🔹 جهت: <b>{'LONG 🟢' if side=='LONG' else 'SHORT 🔴'}</b>\n"
+                    f"🛑 حد ضرر: {price(setup['nd1']['price'])}\n"
+                    f"🎯 حد سود: {price(target['p2']['price'])}\n"
+                    f"📍 ورود: اولین کندل بسته‌شده M1 پس از تأیید ND2\n"
                     f"💹 سود/زیان فعلی: بدون معامله باز\n"
                     f"🔢 تعداد معاملات: {total_trades}\n"
                     f"🏆 وین‌ریت: <b>{win_rate:.1f}%</b>")
+            if entry_waiting:
+                report+="\n⏳ در انتظار اولین کندل بسته‌شده M1 پس از تأیید ND2."
         else:
-            report=(f"📊 <b>NDS PERFORMANCE | {SYMBOL} | M1</b>\n"
+            report=(f"📊 <b>NDS PERFORMANCE | {SYMBOL} | M5 STRUCTURE / M1 ENTRY</b>\n"
                     f"وضعیت: <b>بدون معامله باز</b>\n"
                     f"💹 سود/زیان فعلی: --\n"
                     f"🔢 تعداد معاملات: {total_trades} (بسته‌شده: {closed_trades})\n"
                     f"🏆 وین‌ریت: <b>{win_rate:.1f}%</b>")
             if setup and not target:
-                report += "\n🚫 ستاپ رد شد: هدف معتبر 1-2 قبل از ND1 وجود ندارد."
+                report+="\n🚫 ستاپ رد شد: هدف معتبر 1-2 قبل از ND1 وجود ندارد."
             else:
-                report += f"\nآخرین قیمت: {price(last)}"
-
+                report+=f"\nآخرین قیمت M1: {price(last)}"
         if signal:
-            report += "\n\n🚨 <b>سیگنال کاغذی جدید ثبت شد</b>"
-
-        print("\n" + report.replace("<b>","").replace("</b>",""), flush=True)
+            report+="\n\n🚨 <b>سیگنال کاغذی جدید ثبت شد</b>"
+        print("\n"+report.replace("<b>","").replace("</b>",""),flush=True)
         try:
             tg_message(report)
-            tg_photo(chart,f"NDS ND1/ND2 M1 | {SYMBOL} | 1/1 wick pivots | 1-2 + ND nodes")
+            tg_photo(chart,f"NDS ND1/ND2 | M5 structure + M1 entry | {SYMBOL}")
         except Exception as exc:
-            log.exception("Telegram delivery failed; scan and chart generation remain successful: %s", exc)
-        log.info("Scan complete: candles=%s highs=%s lows=%s new_signal=%s",len(df),len(highs),len(lows),bool(signal))
+            log.exception("Telegram delivery failed; scan and chart generation remain successful: %s",exc)
+        log.info("Scan complete: M5 candles=%s M1 candles=%s highs=%s lows=%s new_signal=%s",
+                 len(structure_df),len(entry_df),len(highs),len(lows),bool(signal))
     finally:
         con.close()
 
