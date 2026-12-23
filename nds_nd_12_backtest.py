@@ -106,27 +106,26 @@ def analyze(label,interval,start,end,left,right):
                     nd1=pending_long["nd1"]
                     if p["price"]>nd1["price"]:
                         target=max(active_long,key=lambda x:x["opened_confirm"]) if active_long else None
-                    events.append({"direction":"LONG",
-                        "nd1_pivot_time":stamp(cs[nd1["idx"]]["time"]),
-                        "nd1_confirmed_time":stamp(cs[nd1["confirm"]]["time"]),
-                        "nd1_price":nd1["price"],
-                        "nd2_pivot_time":stamp(cs[p["idx"]]["time"]),
-                        "nd2_confirmed_time":stamp(cs[p["confirm"]]["time"]),
-                        "nd2_price":p["price"],"anchor_price":anchor["price"],
-                        "entry_price":cs[confirm]["close"],"entry_time":stamp(cs[confirm]["time"]),
-                        "entry_idx":confirm,"sl":min(nd1["price"],p["price"]),
-                        "tp":target["p2"]["price"] if target else None,
-                        "has_open_12":target is not None,
-                        "target_p1_idx":target["p1"]["idx"] if target else None,
-                        "target_p2_idx":target["p2"]["idx"] if target else None,
-                        "target_p2_confirm_idx":target["p2"]["confirm"] if target else None,
-                        "target_p2_price":target["p2"]["price"] if target else None,
-                        "target_opened_confirm_idx":target["opened_confirm"] if target else None,
-                        "p3_idx":None,"p3_confirm_idx":None,"_target":target})
+                        events.append({"direction":"LONG",
+                            "nd1_pivot_time":stamp(cs[nd1["idx"]]["time"]),
+                            "nd1_confirmed_time":stamp(cs[nd1["confirm"]]["time"]),
+                            "nd1_price":nd1["price"],
+                            "nd2_pivot_time":stamp(cs[p["idx"]]["time"]),
+                            "nd2_confirmed_time":stamp(cs[p["confirm"]]["time"]),
+                            "nd2_price":p["price"],"anchor_price":anchor["price"],
+                            "entry_price":cs[confirm]["close"],"entry_time":stamp(cs[confirm]["time"]),
+                            "entry_idx":confirm,"sl":min(nd1["price"],p["price"]),
+                            "tp":target["p2"]["price"] if target else None,
+                            "has_open_12":target is not None,
+                            "target_p1_idx":target["p1"]["idx"] if target else None,
+                            "target_p2_idx":target["p2"]["idx"] if target else None,
+                            "target_p2_confirm_idx":target["p2"]["confirm"] if target else None,
+                            "target_p2_price":target["p2"]["price"] if target else None,
+                            "target_opened_confirm_idx":target["opened_confirm"] if target else None,
+                            "p3_idx":None,"p3_confirm_idx":None,"_target":target})
                         pending_long=None
                     else:
-                        # ND2 did not make a higher low than ND1; restart the pair
-                        # from this pivot while retaining the original downtrend anchor.
+                        # ND2 failed the higher-low condition; use it as the next ND1.
                         pending_long={"nd1":p,"anchor":anchor}
                 else:
                     pending_long=None
@@ -165,27 +164,26 @@ def analyze(label,interval,start,end,left,right):
                     nd1=pending_short["nd1"]
                     if p["price"]<nd1["price"]:
                         target=max(active_short,key=lambda x:x["opened_confirm"]) if active_short else None
-                    events.append({"direction":"SHORT",
-                        "nd1_pivot_time":stamp(cs[nd1["idx"]]["time"]),
-                        "nd1_confirmed_time":stamp(cs[nd1["confirm"]]["time"]),
-                        "nd1_price":nd1["price"],
-                        "nd2_pivot_time":stamp(cs[p["idx"]]["time"]),
-                        "nd2_confirmed_time":stamp(cs[p["confirm"]]["time"]),
-                        "nd2_price":p["price"],"anchor_price":anchor["price"],
-                        "entry_price":cs[confirm]["close"],"entry_time":stamp(cs[confirm]["time"]),
-                        "entry_idx":confirm,"sl":max(nd1["price"],p["price"]),
-                        "tp":target["p2"]["price"] if target else None,
-                        "has_open_12":target is not None,
-                        "target_p1_idx":target["p1"]["idx"] if target else None,
-                        "target_p2_idx":target["p2"]["idx"] if target else None,
-                        "target_p2_confirm_idx":target["p2"]["confirm"] if target else None,
-                        "target_p2_price":target["p2"]["price"] if target else None,
-                        "target_opened_confirm_idx":target["opened_confirm"] if target else None,
-                        "p3_idx":None,"p3_confirm_idx":None,"_target":target})
+                        events.append({"direction":"SHORT",
+                            "nd1_pivot_time":stamp(cs[nd1["idx"]]["time"]),
+                            "nd1_confirmed_time":stamp(cs[nd1["confirm"]]["time"]),
+                            "nd1_price":nd1["price"],
+                            "nd2_pivot_time":stamp(cs[p["idx"]]["time"]),
+                            "nd2_confirmed_time":stamp(cs[p["confirm"]]["time"]),
+                            "nd2_price":p["price"],"anchor_price":anchor["price"],
+                            "entry_price":cs[confirm]["close"],"entry_time":stamp(cs[confirm]["time"]),
+                            "entry_idx":confirm,"sl":max(nd1["price"],p["price"]),
+                            "tp":target["p2"]["price"] if target else None,
+                            "has_open_12":target is not None,
+                            "target_p1_idx":target["p1"]["idx"] if target else None,
+                            "target_p2_idx":target["p2"]["idx"] if target else None,
+                            "target_p2_confirm_idx":target["p2"]["confirm"] if target else None,
+                            "target_p2_price":target["p2"]["price"] if target else None,
+                            "target_opened_confirm_idx":target["opened_confirm"] if target else None,
+                            "p3_idx":None,"p3_confirm_idx":None,"_target":target})
                         pending_short=None
                     else:
-                        # ND2 did not make a lower high than ND1; restart the pair
-                        # from this pivot while retaining the original uptrend anchor.
+                        # ND2 failed the lower-high condition; use it as the next ND1.
                         pending_short={"nd1":p,"anchor":anchor}
                 else:
                     pending_short=None
