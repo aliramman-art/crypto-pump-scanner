@@ -54,7 +54,7 @@ def pivots(cs,side,left,right):
     for i in range(left,len(vals)-right):
         left_vals,right_vals=vals[i-left:i],vals[i+1:i+right+1]
         ok=(vals[i]>max(left_vals) and vals[i]>=max(right_vals)) if side=="high" else (vals[i]<min(left_vals) and vals[i]<=min(right_vals))
-        if ok: out.append({"idx":i,"price":vals[i],"confirm":i+right,"time":cs[i]["time"],"confirm_time":cs[i+RIGHT]["time"]})
+        if ok: out.append({"idx":i,"price":vals[i],"confirm":i+right,"time":cs[i]["time"],"confirm_time":cs[i+right]["time"]})
     return out
 
 def analyze(label,interval,start,end,left,right):
