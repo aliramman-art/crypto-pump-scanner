@@ -9,6 +9,7 @@ on:
     paths:
       - "nds_nd_12_live.py"
       - ".github/workflows/nds_nd_12_live.yml"
+      - "manual_run.txt"
 
 permissions:
   contents: read
