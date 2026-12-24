@@ -288,64 +288,60 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
         body_low = min(row["open"], row["close"])
         body_h = max(abs(row["close"]-row["open"]), (row["high"]-row["low"])*0.012, 0.01)
         ax.add_patch(Rectangle((i-width/2, body_low), width, body_h, facecolor=color, edgecolor=color, linewidth=.9, zorder=3))
-    # Number HIGH and LOW pivots independently inside the visible chart window.
-    # Each new higher high / lower low advances its own 1-2-3 cycle.
-    # When node 3 forms, the completed cycle is consumed and ALL its labels
-    # are hidden; the next qualifying pivot starts a fresh cycle at 1.
-    chart_highs = [p for p in sorted(highs, key=lambda p: p["idx"])
-                   if offset <= p["idx"] < offset + len(view)]
-    numbered_highs = []
-    last_high_price = None
-    for p in chart_highs:
-        px = float(p["price"])
-        if last_high_price is None or px > last_high_price:
-            numbered_highs.append(p)
-            last_high_price = px
+    # Number ONLY the latest unfinished directional leg for each side.
+    # Process the full available pivot history, not just the visible 150-bar window,
+    # so scrolling the chart cannot change a pivot's node number.
+    # HIGH leg: each strictly higher pivot advances 1 -> 2 -> 3.
+    # After node 3, hide the whole completed leg; the next pivot starts at 1.
+    # A non-higher high starts a fresh leg at 1.
+    def latest_unfinished_leg(pivots, side):
+        ordered = sorted(pivots, key=lambda p: p["idx"])
+        active = []
+        previous_price = None
+        for p in ordered:
+            px = float(p["price"])
+            if previous_price is None:
+                active = [p]
+            elif (px > previous_price if side == "H" else px < previous_price):
+                active.append(p)
+            else:
+                active = [p]
 
-    open_nodes = len(numbered_highs) % 3
-    if open_nodes:
-        first = len(numbered_highs) - open_nodes
-        for pos, p in enumerate(numbered_highs[first:], start=first):
-            label = str(pos % 3 + 1)
-            x = p["idx"] - offset
+            if len(active) == 3:
+                # A completed 1-2-3 leg is consumed: show none of its labels.
+                active = []
+            previous_price = px
+        return active
+
+    latest_high_leg = latest_unfinished_leg(highs, "H")
+    latest_low_leg = latest_unfinished_leg(lows, "L")
+
+    for pos, p in enumerate(latest_high_leg, start=1):
+        x = p["idx"] - offset
+        if 0 <= x < len(view):
             ax.scatter([x], [p["price"]], s=125, marker="D", color="#16a34a",
                        edgecolors="white", linewidths=1.1, zorder=8)
-            ax.annotate(label, (x, p["price"]), xytext=(0, 22),
+            ax.annotate(str(pos), (x, p["price"]), xytext=(0, 22),
                         textcoords="offset points", ha="center", va="bottom",
                         fontsize=19, fontweight="bold", color="#16a34a",
                         bbox={"boxstyle":"round,pad=.28","fc":"white","ec":"#16a34a","lw":1.5,"alpha":.98},
                         zorder=12)
 
-    chart_lows = [p for p in sorted(lows, key=lambda p: p["idx"])
-                  if offset <= p["idx"] < offset + len(view)]
-    numbered_lows = []
-    last_low_price = None
-    for p in chart_lows:
-        px = float(p["price"])
-        if last_low_price is None or px < last_low_price:
-            numbered_lows.append(p)
-            last_low_price = px
-
-    open_low_nodes = len(numbered_lows) % 3
-    visible_lows = 0
-    if open_low_nodes:
-        first = len(numbered_lows) - open_low_nodes
-        for pos, p in enumerate(numbered_lows[first:], start=first):
-            label = str(pos % 3 + 1)
-            x = p["idx"] - offset
+    for pos, p in enumerate(latest_low_leg, start=1):
+        x = p["idx"] - offset
+        if 0 <= x < len(view):
             ax.scatter([x], [p["price"]], s=125, marker="D", color="#dc2626",
                        edgecolors="white", linewidths=1.1, zorder=8)
-            ax.annotate(label, (x, p["price"]), xytext=(0, -22),
+            ax.annotate(str(pos), (x, p["price"]), xytext=(0, -22),
                         textcoords="offset points", ha="center", va="top",
                         fontsize=19, fontweight="bold", color="#dc2626",
                         bbox={"boxstyle":"round,pad=.28","fc":"white","ec":"#dc2626","lw":1.5,"alpha":.98},
                         zorder=12)
-            visible_lows += 1
 
-    log.info("HIGH numbering: chart_pivots=%s numbered=%s visible_open_cycle_nodes=%s",
-             len(chart_highs), len(numbered_highs), open_nodes)
-    log.info("LOW numbering: chart_pivots=%s numbered=%s visible_open_cycle_nodes=%s (lower lows advance 1-2-3; red numeric labels only)",
-             len(chart_lows), len(numbered_lows), open_low_nodes)
+    log.info("LATEST HIGH LEG: pivots=%s visible=%s (only latest unfinished 1-2 leg labeled)",
+             len(latest_high_leg), sum(offset <= p["idx"] < offset + len(view) for p in latest_high_leg))
+    log.info("LATEST LOW LEG: pivots=%s visible=%s (only latest unfinished 1-2 leg labeled)",
+             len(latest_low_leg), sum(offset <= p["idx"] < offset + len(view) for p in latest_low_leg))
     # Show ONLY the exact pre-ND1 open 1-2 structure selected as this setup's target.
     # Do not draw the latest unrelated structure as if it were the trade target.
     if target:
