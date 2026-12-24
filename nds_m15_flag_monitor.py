@@ -277,90 +277,70 @@ def valid_leg_balance(legs):
 
 
 def detect_flags(pivots, df):
-    """Detect flags from pivot-bounded legs, then anchor A/B/C/D to true candle extremes."""
+    """Detect major A-B-C-D flags while allowing minor pivots between main swing points."""
     flags = []
     atr = df["atr"].to_numpy(float)
     max_pivot_gap = 12
 
-    def extreme_point(start, end, column, kind, confirm_idx=None):
-        # The interval comes from the confirmed swing pivots; the actual flag
-        # point is the most extreme candle wick inside that interval.
-        segment = df.iloc[start:end + 1]
-        if segment.empty:
-            return None
-        idx = int(segment[column].idxmin() if column == "low"
-                  else segment[column].idxmax())
-        point = {
-            "idx": idx,
-            "kind": kind,
-            "price": float(df.iloc[idx][column]),
-        }
-        if "time" in df.columns:
-            point["time"] = df.iloc[idx]["time"]
-        if confirm_idx is not None:
-            point["confirm_idx"] = int(confirm_idx)
-        return point
+    def is_extreme(points, i, j, kind, want_high):
+        vals = [p["price"] for p in points[i:j+1] if p["kind"] == kind]
+        if not vals:
+            return False
+        target = points[i if want_high else j]["price"]
+        return target >= max(vals) - DBL if want_high else target <= min(vals) + DBL
 
-    for i, a0 in enumerate(pivots):
+    for i, a in enumerate(pivots):
         for j in range(i + 1, min(len(pivots), i + max_pivot_gap + 1)):
-            b0 = pivots[j]
-            if b0["kind"] == a0["kind"]:
+            b = pivots[j]
+            if b["kind"] == a["kind"]:
                 continue
             for k in range(j + 1, min(len(pivots), j + max_pivot_gap + 1)):
-                c0 = pivots[k]
-                if c0["kind"] != a0["kind"]:
+                c = pivots[k]
+                if c["kind"] != a["kind"]:
                     continue
                 for l in range(k + 1, min(len(pivots), k + max_pivot_gap + 1)):
-                    d0 = pivots[l]
-                    if d0["kind"] != b0["kind"]:
+                    d = pivots[l]
+                    if d["kind"] != b["kind"]:
                         continue
-                    if d0["idx"] - a0["idx"] < MIN_PIVOT_SPAN_BARS:
+                    if d["idx"] - a["idx"] < MIN_PIVOT_SPAN_BARS:
                         continue
                     if any(not (0 <= p["idx"] < len(atr)) or not pd.notna(atr[p["idx"]])
-                           or atr[p["idx"]] <= DBL for p in (a0, b0, c0, d0)):
+                           or atr[p["idx"]] <= DBL for p in (a, b, c, d)):
                         continue
 
-                    if a0["kind"] == "L":
-                        # Bull flag: A=lowest low, B=highest high,
-                        # C=lowest correction low, D=highest second-leg high.
-                        a = extreme_point(a0["idx"], b0["idx"], "low", "L")
-                        b = extreme_point(a0["idx"], b0["idx"], "high", "H")
-                        c = extreme_point(b0["idx"], c0["idx"], "low", "L")
-                        d = extreme_point(c0["idx"], d0["idx"], "high", "H",
-                                          confirm_idx=d0["idx"])
-                        flag_type = "POSITIVE"
-                        if not all((a, b, c, d)):
-                            continue
-                        if not (a["idx"] < b["idx"] < c["idx"] < d["idx"]):
-                            continue
+                    segment = pivots[i:l+1]
+                    if a["kind"] == "L":
+                        pattern = "LHLH"
                         first = b["price"] - a["price"]
                         correction = b["price"] - c["price"]
                         second = d["price"] - c["price"]
+                        # Allow internal minor pivots; validate the main flag geometry.
+                        # C must hold above A and the second impulse must clear B.
                         if c["price"] <= a["price"] or d["price"] <= b["price"]:
                             continue
+                        if not (c["price"] <= min(p["price"] for p in segment[j-i:] if p["kind"] == "L") + DBL):
+                            continue
+                        if not (d["price"] >= max(p["price"] for p in segment[k-i:] if p["kind"] == "H") - DBL):
+                            continue
                         target = d["price"] - 0.86 * second
+                        flag_type = "POSITIVE"
                     else:
-                        # Bear flag: exact inverse of the bullish structure.
-                        a = extreme_point(a0["idx"], b0["idx"], "high", "H")
-                        b = extreme_point(a0["idx"], b0["idx"], "low", "L")
-                        c = extreme_point(b0["idx"], c0["idx"], "high", "H")
-                        d = extreme_point(c0["idx"], d0["idx"], "low", "L",
-                                          confirm_idx=d0["idx"])
-                        flag_type = "NEGATIVE"
-                        if not all((a, b, c, d)):
-                            continue
-                        if not (a["idx"] < b["idx"] < c["idx"] < d["idx"]):
-                            continue
+                        pattern = "HLHL"
                         first = a["price"] - b["price"]
                         correction = c["price"] - b["price"]
                         second = c["price"] - d["price"]
+                        # Allow internal minor pivots; validate the mirrored main geometry.
+                        # C must stay below A and the second impulse must break below B.
                         if c["price"] >= a["price"] or d["price"] >= b["price"]:
                             continue
+                        if not (c["price"] >= max(p["price"] for p in segment[j-i:] if p["kind"] == "H") - DBL):
+                            continue
+                        if not (d["price"] <= min(p["price"] for p in segment[k-i:] if p["kind"] == "L") + DBL):
+                            continue
                         target = d["price"] + 0.86 * second
+                        flag_type = "NEGATIVE"
 
-                    base_atr = float(pd.Series(
-                        atr[a["idx"]:b["idx"] + 1]
-                    ).dropna().mean())
+                    base_atr = float(pd.Series(atr[a["idx"]:b["idx"]+1]).dropna().mean())
                     if base_atr <= DBL or first <= DBL or first / base_atr < MIN_FIRST_LEG_ATR:
                         continue
                     if correction < first / 3.0 or second <= DBL:
@@ -382,7 +362,6 @@ def detect_flags(pivots, df):
         key = (flag["type"], tuple(p["idx"] for p in flag["points"]))
         unique[key] = flag
     return prune_nested_flags(list(unique.values()))
-
 def trade_levels(df, flag):
     """Use the same confirmed-pivot entry and 86% TP / half-distance SL as the backtest."""
     d = flag["points"][-1]
