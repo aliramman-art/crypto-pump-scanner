@@ -34,8 +34,8 @@ jobs:
           pip install requests pandas matplotlib pillow
       - name: Run M15 flag monitor
         env:
-          TELEGRAM_BOT_TOKEN: \${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: \${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python -u nds_m15_flag_monitor.py
       - name: Upload M15 flag chart
         if: always()
