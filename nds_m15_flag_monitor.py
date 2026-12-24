@@ -188,27 +188,44 @@ def diagnose_candidates(pivots, df, out_path):
     return summary, nearest, len(rows)
 
 def prune_nested_flags(flags):
-    """Keep the strongest major structure when several flags overlap heavily."""
+    """Select strong flags as a strictly chronological, non-overlapping sequence.
+
+    A new flag may begin only after the previous selected flag's D candle.
+    If several candidates compete for the same price interval, keep the
+    strongest one; never keep nested or partially overlapping structures.
+    """
     ranked = sorted(
         flags,
-        key=lambda f: (f["first_atr"], f["first"], f["points"][-1]["idx"]-f["points"][0]["idx"]),
+        key=lambda f: (
+            f["first_atr"],
+            f["first"],
+            f["points"][-1]["idx"] - f["points"][0]["idx"],
+        ),
         reverse=True,
     )
     selected = []
     for candidate in ranked:
-        ca, cd = candidate["points"][0]["idx"], candidate["points"][-1]["idx"]
-        cspan = max(1, cd-ca)
-        nested = False
-        for kept in selected:
-            ka, kd = kept["points"][0]["idx"], kept["points"][-1]["idx"]
-            overlap = max(0, min(cd, kd)-max(ca, ka))
-            shorter = max(1, min(cspan, kd-ka))
-            if overlap / shorter >= 0.50:
-                nested = True
-                break
-        if not nested:
-            selected.append(candidate)
-    return sorted(selected, key=lambda f: f["points"][-1]["idx"])
+        ca = candidate["points"][0]["idx"]
+        cd = candidate["points"][-1]["idx"]
+        # Strict inequality: sharing even one candle means overlap.
+        if any(
+            not (cd < kept["points"][0]["idx"] or ca > kept["points"][-1]["idx"])
+            for kept in selected
+        ):
+            continue
+        selected.append(candidate)
+
+    selected.sort(key=lambda f: f["points"][0]["idx"])
+    # Enforce forward continuation explicitly after ranking.
+    sequence = []
+    last_d = -1
+    for candidate in selected:
+        a_idx = candidate["points"][0]["idx"]
+        d_idx = candidate["points"][-1]["idx"]
+        if a_idx > last_d:
+            sequence.append(candidate)
+            last_d = d_idx
+    return sequence
 
 
 def find_pivots(df):
