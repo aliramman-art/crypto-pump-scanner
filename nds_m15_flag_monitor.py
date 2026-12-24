@@ -287,7 +287,7 @@ def main():
         f"🖼️ Chart: last {min(len(df), CHART_BARS)} closed M15 candles; all detected flags labeled.",
         "🧪 Visual study only | No orders or trade execution",
     ]
-    for idx, flag in enumerate(flags[-8:], start=max(1, len(flags)-7)):
+    for idx, flag in enumerate(flags, start=1):
         pts = flag["points"]
         lines.append(
             f"\n<b>FLAG {idx} {flag['type']}</b> | "
