@@ -115,6 +115,8 @@ def detect_flags(pivots):
     # positive L-H-L-H, negative H-L-H-L.
     for i in range(len(pivots) - 3):
         p = pivots[i:i+4]
+        if len({x["idx"] for x in p}) != 4:
+            continue
         kinds = "".join(x["kind"] for x in p)
         if kinds == "LHLH":
             a, b, c, d = p
