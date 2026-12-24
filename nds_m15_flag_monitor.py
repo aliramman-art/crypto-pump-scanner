@@ -159,8 +159,18 @@ def detect_flags(pivots):
     return sorted(unique.values(), key=lambda f: f["points"][-1]["idx"])
 
 def make_chart(df, flags):
-    start = max(0, len(df) - CHART_BARS)
-    view = df.iloc[start:].reset_index(drop=True)
+    latest_flag = max(flags, key=lambda f: f["points"][-1]["idx"]) if flags else None
+    if latest_flag:
+        first_idx = latest_flag["points"][0]["idx"]
+        last_idx = latest_flag["points"][-1]["idx"]
+        start = max(0, first_idx - 35)
+        end = min(len(df), max(last_idx + 45, start + 90))
+        if end - start < 90:
+            start = max(0, end - 90)
+    else:
+        end = len(df)
+        start = max(0, end - CHART_BARS)
+    view = df.iloc[start:end].reset_index(drop=True)
     fig, ax = plt.subplots(figsize=(25, 14), dpi=170)
     width = 0.68
     for i, row in view.iterrows():
@@ -211,8 +221,7 @@ def make_chart(df, flags):
         visible_count += 1
 
     ax.set_title(
-        f"NDS M15 VALID FLAGS | {SYMBOL} | CORRECTION >= 1/3 | LEG2/LEG1 0.86–1.14 | "
-        f"LAST {len(view)} CLOSED CANDLES", fontsize=18, fontweight="bold"
+        f"NDS M15 LAST VALID FLAG | {SYMBOL} | CORRECTION >= 1/3 | LEG2/LEG1 0.86–1.14", fontsize=18, fontweight="bold"
     )
     ax.set_ylabel("Price")
     ax.set_xlabel("UTC time")
