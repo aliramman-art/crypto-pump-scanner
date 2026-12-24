@@ -299,7 +299,7 @@ def main():
         "📏 Correction >= 1/3 of leg 1; leg 2 must be 86%-114% of leg 1",
         "🎯 Positive flag: SHORT target = 86% retracement of leg 2",
         "🎯 Negative flag: LONG target = 86% retracement of leg 2",
-        "🖼️ Chart: last 220 closed M15 candles; only the latest valid flag is marked with a curved line.",
+        "🖼️ Chart: focused around the latest valid flag only; A-B-C-D is drawn with a curved line.",
         "🧪 Visual study only | No orders or trade execution",
     ]
     latest_flags = [max(flags, key=lambda f: f['points'][-1]['idx'])] if flags else []
