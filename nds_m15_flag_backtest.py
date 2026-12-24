@@ -131,20 +131,34 @@ def diagnose_candidates(pivots, df, out_path):
                             reject("CORRECTION_BROKE_A",pts); continue
                         if d["price"] <= b["price"]:
                             reject("SECOND_LEG_DID_NOT_CLEAR_B",pts); continue
-                        if not (c["price"] <= min(p["price"] for p in segment[j-i:] if p["kind"]=="L")+DBL):
-                            reject("C_NOT_DOMINANT_LOW",pts); continue
-                        if not (d["price"] >= max(p["price"] for p in segment[k-i:] if p["kind"]=="H")-DBL):
-                            reject("D_NOT_DOMINANT_HIGH",pts); continue
+                        first_leg=df.iloc[a["idx"]:b["idx"]+1]
+                        correction_leg=df.iloc[b["idx"]:c["idx"]+1]
+                        second_leg=df.iloc[c["idx"]:d["idx"]+1]
+                        if a["price"] > float(first_leg["low"].min())+DBL:
+                            reject("A_NOT_LOWEST_LOW",pts); continue
+                        if b["price"] < float(first_leg["high"].max())-DBL:
+                            reject("B_NOT_HIGHEST_HIGH",pts); continue
+                        if c["price"] > float(correction_leg["low"].min())+DBL:
+                            reject("C_NOT_LOWEST_LOW",pts); continue
+                        if d["price"] < float(second_leg["high"].max())-DBL:
+                            reject("D_NOT_HIGHEST_HIGH",pts); continue
                     else:
                         first=a["price"]-b["price"]; correction=c["price"]-b["price"]; second=c["price"]-d["price"]
                         if c["price"] >= a["price"]:
                             reject("CORRECTION_BROKE_A",pts); continue
                         if d["price"] >= b["price"]:
                             reject("SECOND_LEG_DID_NOT_CLEAR_B",pts); continue
-                        if not (c["price"] >= max(p["price"] for p in segment[j-i:] if p["kind"]=="H")-DBL):
-                            reject("C_NOT_DOMINANT_HIGH",pts); continue
-                        if not (d["price"] <= min(p["price"] for p in segment[k-i:] if p["kind"]=="L")+DBL):
-                            reject("D_NOT_DOMINANT_LOW",pts); continue
+                        first_leg=df.iloc[a["idx"]:b["idx"]+1]
+                        correction_leg=df.iloc[b["idx"]:c["idx"]+1]
+                        second_leg=df.iloc[c["idx"]:d["idx"]+1]
+                        if a["price"] < float(first_leg["high"].max())-DBL:
+                            reject("A_NOT_HIGHEST_HIGH",pts); continue
+                        if b["price"] > float(first_leg["low"].min())+DBL:
+                            reject("B_NOT_LOWEST_LOW",pts); continue
+                        if c["price"] < float(correction_leg["high"].max())-DBL:
+                            reject("C_NOT_HIGHEST_HIGH",pts); continue
+                        if d["price"] > float(second_leg["low"].min())+DBL:
+                            reject("D_NOT_LOWEST_LOW",pts); continue
                     base=float(pd.Series(atr[a["idx"]:b["idx"]+1]).dropna().mean())
                     if base <= DBL or first <= DBL or first/base < MIN_FIRST_LEG_ATR:
                         reject("LEG1_BELOW_ATR_FILTER",pts,{"leg1":first,"leg1_atr":first/base if base>DBL else 0}); continue
@@ -255,34 +269,36 @@ def detect_flags(pivots, df):
                            or atr[p["idx"]] <= DBL for p in (a, b, c, d)):
                         continue
 
-                    segment = pivots[i:l+1]
+                    first_leg = df.iloc[a["idx"]:b["idx"]+1]
+                    correction_leg = df.iloc[b["idx"]:c["idx"]+1]
+                    second_leg = df.iloc[c["idx"]:d["idx"]+1]
                     if a["kind"] == "L":
                         pattern = "LHLH"
+                        # Exact candle extremes define all four main points.
+                        if (a["price"] > float(first_leg["low"].min()) + DBL or
+                            b["price"] < float(first_leg["high"].max()) - DBL or
+                            c["price"] > float(correction_leg["low"].min()) + DBL or
+                            d["price"] < float(second_leg["high"].max()) - DBL):
+                            continue
                         first = b["price"] - a["price"]
                         correction = b["price"] - c["price"]
                         second = d["price"] - c["price"]
-                        # Allow internal minor pivots; validate the main flag geometry.
-                        # C must hold above A and the second impulse must clear B.
                         if c["price"] <= a["price"] or d["price"] <= b["price"]:
-                            continue
-                        if not (c["price"] <= min(p["price"] for p in segment[j-i:] if p["kind"] == "L") + DBL):
-                            continue
-                        if not (d["price"] >= max(p["price"] for p in segment[k-i:] if p["kind"] == "H") - DBL):
                             continue
                         target = d["price"] - 0.86 * second
                         flag_type = "POSITIVE"
                     else:
                         pattern = "HLHL"
+                        # Exact mirrored candle extremes define all four main points.
+                        if (a["price"] < float(first_leg["high"].max()) - DBL or
+                            b["price"] > float(first_leg["low"].min()) + DBL or
+                            c["price"] < float(correction_leg["high"].max()) - DBL or
+                            d["price"] > float(second_leg["low"].min()) + DBL):
+                            continue
                         first = a["price"] - b["price"]
                         correction = c["price"] - b["price"]
                         second = c["price"] - d["price"]
-                        # Allow internal minor pivots; validate the mirrored main geometry.
-                        # C must stay below A and the second impulse must break below B.
                         if c["price"] >= a["price"] or d["price"] >= b["price"]:
-                            continue
-                        if not (c["price"] >= max(p["price"] for p in segment[j-i:] if p["kind"] == "H") - DBL):
-                            continue
-                        if not (d["price"] <= min(p["price"] for p in segment[k-i:] if p["kind"] == "L") + DBL):
                             continue
                         target = d["price"] + 0.86 * second
                         flag_type = "NEGATIVE"
@@ -388,6 +404,10 @@ def main():
     gp = sum(float(t["net_points"]) for t in wins)
     gl = abs(sum(float(t["net_points"]) for t in losses))
     pf = gp/gl if gl > DBL else (float("inf") if gp > 0 else 0.0)
+    win_r = sum(float(t["R"]) for t in wins)
+    loss_r = abs(sum(float(t["R"]) for t in losses))
+    pf_r = win_r/loss_r if loss_r > DBL else (float("inf") if win_r > 0 else 0.0)
+    net_r = sum(float(t["R"]) for t in closed)
     eq, peak, maxdd = 0.0, 0.0, 0.0
     for t in closed:
         eq += float(t["R"]); peak = max(peak,eq); maxdd=max(maxdd,peak-eq)
@@ -398,9 +418,9 @@ def main():
         f"Period: {df.iloc[0].time} to {df.iloc[-1].time}\n"
         f"Detected flags: {len(flags)} | Trades: {len(trades)} | Closed: {len(closed)} | Open: {len(trades)-len(closed)}\n"
         f"Wins: {len(wins)} | Losses: {len(losses)} | Win rate: {wr:.2f}%\n"
-        f"Net PnL: {net:.2f} price points | Net R: {sum(float(t['R']) for t in closed):.2f}R\n"
-        f"Profit factor: {pf:.2f} | Max drawdown: {maxdd:.2f}R\n"
-        f"Rules: entry next bar after 3/3 pivot confirmation; leg 1 >= {MIN_FIRST_LEG_ATR:.1f} ATR; correction >= 1/3; leg 2 = 86%-114% of leg 1; overlapping smaller flags removed; take profit at the 86% retracement of leg 2 from D toward C; stop distance is half the entry-to-target distance (RR 1:2).\n"
+        f"Net PnL: {net:.2f} price points | Net R: {net_r:.2f}R\n"
+        f"Profit factor (price points): {pf:.2f} | Profit factor (R): {pf_r:.2f} | Max drawdown: {maxdd:.2f}R\n"
+        f"Rules: exact candle extremes for A/B/C/D; entry next bar after 3/3 pivot confirmation; leg 1 >= {MIN_FIRST_LEG_ATR:.1f} ATR; correction >= 1/3; leg 2 = 86%-114% of leg 1; overlapping smaller flags removed; take profit at the 86% retracement of leg 2 from D toward C; stop distance is half the entry-to-target distance (RR 1:2).\n"
         f"Costs assumed: fee 0.05% + slippage 0.02% per side. Same-bar stop/target is stop-first.\n"
         "Research-only simulation. Results depend on these assumptions."
     )
