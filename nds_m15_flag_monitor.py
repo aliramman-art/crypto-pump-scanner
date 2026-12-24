@@ -138,20 +138,34 @@ def diagnose_candidates(pivots, df, out_path):
                             reject("CORRECTION_BROKE_A",pts); continue
                         if d["price"] <= b["price"]:
                             reject("SECOND_LEG_DID_NOT_CLEAR_B",pts); continue
-                        if not (c["price"] <= min(p["price"] for p in segment[j-i:] if p["kind"]=="L")+DBL):
-                            reject("C_NOT_DOMINANT_LOW",pts); continue
-                        if not (d["price"] >= max(p["price"] for p in segment[k-i:] if p["kind"]=="H")-DBL):
-                            reject("D_NOT_DOMINANT_HIGH",pts); continue
+                        first_leg=df.iloc[a["idx"]:b["idx"]+1]
+                        correction_leg=df.iloc[b["idx"]:c["idx"]+1]
+                        second_leg=df.iloc[c["idx"]:d["idx"]+1]
+                        if a["price"] > float(first_leg["low"].min())+DBL:
+                            reject("A_NOT_LOWEST_LOW",pts); continue
+                        if b["price"] < float(first_leg["high"].max())-DBL:
+                            reject("B_NOT_HIGHEST_HIGH",pts); continue
+                        if c["price"] > float(correction_leg["low"].min())+DBL:
+                            reject("C_NOT_LOWEST_LOW",pts); continue
+                        if d["price"] < float(second_leg["high"].max())-DBL:
+                            reject("D_NOT_HIGHEST_HIGH",pts); continue
                     else:
                         first=a["price"]-b["price"]; correction=c["price"]-b["price"]; second=c["price"]-d["price"]
                         if c["price"] >= a["price"]:
                             reject("CORRECTION_BROKE_A",pts); continue
                         if d["price"] >= b["price"]:
                             reject("SECOND_LEG_DID_NOT_CLEAR_B",pts); continue
-                        if not (c["price"] >= max(p["price"] for p in segment[j-i:] if p["kind"]=="H")-DBL):
-                            reject("C_NOT_DOMINANT_HIGH",pts); continue
-                        if not (d["price"] <= min(p["price"] for p in segment[k-i:] if p["kind"]=="L")+DBL):
-                            reject("D_NOT_DOMINANT_LOW",pts); continue
+                        first_leg=df.iloc[a["idx"]:b["idx"]+1]
+                        correction_leg=df.iloc[b["idx"]:c["idx"]+1]
+                        second_leg=df.iloc[c["idx"]:d["idx"]+1]
+                        if a["price"] < float(first_leg["high"].max())-DBL:
+                            reject("A_NOT_HIGHEST_HIGH",pts); continue
+                        if b["price"] > float(first_leg["low"].min())+DBL:
+                            reject("B_NOT_LOWEST_LOW",pts); continue
+                        if c["price"] < float(correction_leg["high"].max())-DBL:
+                            reject("C_NOT_HIGHEST_HIGH",pts); continue
+                        if d["price"] > float(second_leg["low"].min())+DBL:
+                            reject("D_NOT_LOWEST_LOW",pts); continue
                     base=float(pd.Series(atr[a["idx"]:b["idx"]+1]).dropna().mean())
                     if base <= DBL or first <= DBL or first/base < MIN_FIRST_LEG_ATR:
                         reject("LEG1_BELOW_ATR_FILTER",pts,{"leg1":first,"leg1_atr":first/base if base>DBL else 0}); continue
@@ -277,34 +291,36 @@ def detect_flags(pivots, df):
                            or atr[p["idx"]] <= DBL for p in (a, b, c, d)):
                         continue
 
-                    segment = pivots[i:l+1]
+                    first_leg = df.iloc[a["idx"]:b["idx"]+1]
+                    correction_leg = df.iloc[b["idx"]:c["idx"]+1]
+                    second_leg = df.iloc[c["idx"]:d["idx"]+1]
                     if a["kind"] == "L":
                         pattern = "LHLH"
+                        # Exact candle extremes define all four main points.
+                        if (a["price"] > float(first_leg["low"].min()) + DBL or
+                            b["price"] < float(first_leg["high"].max()) - DBL or
+                            c["price"] > float(correction_leg["low"].min()) + DBL or
+                            d["price"] < float(second_leg["high"].max()) - DBL):
+                            continue
                         first = b["price"] - a["price"]
                         correction = b["price"] - c["price"]
                         second = d["price"] - c["price"]
-                        # Allow internal minor pivots; validate the main flag geometry.
-                        # C must hold above A and the second impulse must clear B.
                         if c["price"] <= a["price"] or d["price"] <= b["price"]:
-                            continue
-                        if not (c["price"] <= min(p["price"] for p in segment[j-i:] if p["kind"] == "L") + DBL):
-                            continue
-                        if not (d["price"] >= max(p["price"] for p in segment[k-i:] if p["kind"] == "H") - DBL):
                             continue
                         target = d["price"] - 0.86 * second
                         flag_type = "POSITIVE"
                     else:
                         pattern = "HLHL"
+                        # Exact mirrored candle extremes define all four main points.
+                        if (a["price"] < float(first_leg["high"].max()) - DBL or
+                            b["price"] > float(first_leg["low"].min()) + DBL or
+                            c["price"] < float(correction_leg["high"].max()) - DBL or
+                            d["price"] > float(second_leg["low"].min()) + DBL):
+                            continue
                         first = a["price"] - b["price"]
                         correction = c["price"] - b["price"]
                         second = c["price"] - d["price"]
-                        # Allow internal minor pivots; validate the mirrored main geometry.
-                        # C must stay below A and the second impulse must break below B.
                         if c["price"] >= a["price"] or d["price"] >= b["price"]:
-                            continue
-                        if not (c["price"] >= max(p["price"] for p in segment[j-i:] if p["kind"] == "H") - DBL):
-                            continue
-                        if not (d["price"] <= min(p["price"] for p in segment[k-i:] if p["kind"] == "L") + DBL):
                             continue
                         target = d["price"] + 0.86 * second
                         flag_type = "NEGATIVE"
