@@ -138,7 +138,11 @@ def simulate(df, flags):
         dprice = d["price"]
         pad = max(f["second"] * STOP_BUFFER_RATIO, 0.01)
         stop = dprice + pad if side == "SHORT" else dprice - pad
-        target = f["target"]
+        risk = abs(entry - stop)
+        if risk <= DBL:
+            continue
+        # Fixed 2:1 reward-to-risk: target distance is twice entry-to-stop distance.
+        target = entry - 2.0 * risk if side == "SHORT" else entry + 2.0 * risk
         if side == "SHORT" and not target < entry < stop:
             continue
         if side == "LONG" and not stop < entry < target:
