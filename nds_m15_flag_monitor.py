@@ -15,7 +15,7 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle, FancyArrowPatch
 
 VERSION = "2.0.0"
-SYMBOL = "PF_XAUUSD"
+SYMBOLS = ("PF_XAUUSD", "PF_XBTUSD")
 TIMEFRAME = "15m"
 BAR_SECONDS = 900
 HISTORY = 700
@@ -31,7 +31,6 @@ DBL = 1e-10
 
 CHART_DIR = Path("nds_m15_flag_charts")
 CHART_DIR.mkdir(exist_ok=True)
-CHART_PATH = CHART_DIR / "nds_m15_flags.png"
 DIAG_PATH = CHART_DIR / "nds_m15_flag_diagnostics.csv"
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN", "")
 CHAT = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_CHAT", "")
@@ -42,10 +41,10 @@ SESSION = requests.Session()
 SESSION.headers["User-Agent"] = "NDS-M15-Flag-Monitor/1.0"
 
 
-def fetch_candles():
+def fetch_candles(symbol):
     now = int(datetime.now(timezone.utc).timestamp())
     start = now - HISTORY * BAR_SECONDS
-    url = f"https://futures.kraken.com/api/charts/v1/trade/{SYMBOL}/{TIMEFRAME}"
+    url = f"https://futures.kraken.com/api/charts/v1/trade/{symbol}/{TIMEFRAME}"
     response = SESSION.get(
         url, params={"from": start, "to": now, "count": HISTORY}, timeout=30
     )
@@ -69,7 +68,7 @@ def fetch_candles():
     df = (pd.DataFrame(data).drop_duplicates("time").sort_values("time")
           .reset_index(drop=True))
     if df.empty:
-        raise RuntimeError(f"Kraken returned no {TIMEFRAME} candles for {SYMBOL}")
+        raise RuntimeError(f"Kraken returned no {TIMEFRAME} candles for {symbol}")
     now_ts = pd.Timestamp.now(tz="UTC")
     df = df[df["time"] + pd.Timedelta(seconds=BAR_SECONDS) <= now_ts].reset_index(drop=True)
     if len(df) < 20:
@@ -332,18 +331,19 @@ def detect_flags(pivots, df):
         key = (flag["type"], tuple(p["idx"] for p in flag["points"]))
         unique[key] = flag
     return prune_nested_flags(list(unique.values()))
-def make_chart(df, flags):
-    latest_flag = max(flags, key=lambda f: f["points"][-1]["idx"]) if flags else None
-    if latest_flag:
-        first_idx = latest_flag["points"][0]["idx"]
-        last_idx = latest_flag["points"][-1]["idx"]
+def make_chart(df, flags, symbol):
+    latest_flags = sorted(flags, key=lambda f: f["points"][-1]["idx"])[-2:]
+    if latest_flags:
+        first_idx = min(f["points"][0]["idx"] for f in latest_flags)
+        last_idx = max(f["points"][-1]["idx"] for f in latest_flags)
         start = max(0, first_idx - 35)
-        end = min(len(df), max(last_idx + 45, start + 90))
+        end = min(len(df), max(last_idx + 35, start + 90))
         if end - start < 90:
             start = max(0, end - 90)
     else:
         end = len(df)
         start = max(0, end - CHART_BARS)
+    chart_path = CHART_DIR / f"nds_m15_flags_{symbol.lower()}.png"
     view = df.iloc[start:end].reset_index(drop=True)
     fig, ax = plt.subplots(figsize=(25, 14), dpi=170)
     width = 0.68
@@ -358,7 +358,6 @@ def make_chart(df, flags):
                                linewidth=0.8, zorder=3))
 
     visible_count = 0
-    latest_flags = [max(flags, key=lambda f: f['points'][-1]['idx'])] if flags else []
     for n, flag in enumerate(latest_flags, start=1):
         pts = flag["points"]
         if pts[-1]["idx"] < start or pts[0]["idx"] >= len(df):
@@ -374,7 +373,7 @@ def make_chart(df, flags):
             )
             ax.add_patch(arc)
         ax.scatter(xs, ys, s=125, color=color, edgecolors="white",
-                   linewidths=1.8, zorder=10, label=f"LAST FLAG {flag['type']}")
+                   linewidths=1.8, zorder=10, label=f"FLAG {n} {flag['type']}")
         for label, x, y, p in zip(("A", "B", "C", "D"), xs, ys, pts):
             ax.annotate(f"{label}  {y:.2f}", (x, y),
                         xytext=(0, 15 if p["kind"] == "L" else -22),
@@ -395,7 +394,7 @@ def make_chart(df, flags):
         visible_count += 1
 
     ax.set_title(
-        f"NDS M15 MAJOR FLAG | {SYMBOL} | LEG1 >= {MIN_FIRST_LEG_ATR:.1f} ATR | LEG2/LEG1 0.86–1.14", fontsize=18, fontweight="bold"
+        f"NDS M15 MAJOR FLAGS (LAST 2) | {symbol} | LEG1 >= {MIN_FIRST_LEG_ATR:.1f} ATR | LEG2/LEG1 0.86–1.14", fontsize=18, fontweight="bold"
     )
     ax.set_ylabel("Price")
     ax.set_xlabel("UTC time")
@@ -406,16 +405,16 @@ def make_chart(df, flags):
     ax.grid(True, alpha=.18)
     ax.margins(x=.025)
     ax.text(0.01, 0.985,
-            "Only the latest valid flag is displayed",
+            "Only the last two valid flags are displayed",
             transform=ax.transAxes, ha="left", va="top", fontsize=11,
             bbox={"boxstyle": "round,pad=.35", "fc": "white", "ec": "#555555", "alpha": .95})
     if visible_count:
         ax.legend(loc="upper right", fontsize=9, ncol=2)
     fig.tight_layout()
-    fig.savefig(CHART_PATH, dpi=220, bbox_inches="tight", facecolor="white",
+    fig.savefig(chart_path, dpi=220, bbox_inches="tight", facecolor="white",
                 pil_kwargs={"compress_level": 1})
     plt.close(fig)
-    return CHART_PATH
+    return chart_path
 
 
 def send_telegram(text):
@@ -457,50 +456,66 @@ def send_photo(path, caption):
 
 
 def main():
-    log.info("NDS M15 FLAG MONITOR v%s starting | %s", VERSION, SYMBOL)
-    df = add_atr(fetch_candles())
-    pivots = find_pivots(df)
-    flags = detect_flags(pivots, df)
-    diag_summary, nearest, diag_total = diagnose_candidates(pivots, df, DIAG_PATH)
-    chart = make_chart(df, flags)
-    positive = [f for f in flags if f["type"] == "POSITIVE"]
-    negative = [f for f in flags if f["type"] == "NEGATIVE"]
-    lines = [
-        f"📊 <b>NDS M15 FLAG MONITOR v{VERSION}</b>",
-        f"🪙 Symbol: <b>{SYMBOL}</b>",
-        f"🕒 Timeframe: <b>M15</b>",
-        f"🟢 Positive valid flags: <b>{len(positive)}</b>",
-        f"🔎 Diagnostic candidates: <b>{diag_total}</b>",
-        f"🧾 Rejection stages: {diag_summary}",
-        f"🔴 Negative valid flags: <b>{len(negative)}</b>",
-        "📏 Major structure: leg 1 >= 3 ATR; correction >= 1/3; leg 2 = 86%-114% of leg 1",
-        "🎯 Positive flag: SHORT target = 86% retracement of leg 2",
-        "🎯 Negative flag: LONG target = 86% retracement of leg 2",
-        "🖼️ Chart: focused around the latest valid flag only; A-B-C-D is drawn with a curved line.",
-        "🧪 Visual study only | No orders or trade execution",
-    ]
-    latest_flags = [max(flags, key=lambda f: f['points'][-1]['idx'])] if flags else []
-    for idx, flag in enumerate(latest_flags, start=1):
-        pts = flag["points"]
-        lines.append(
-            f"\n<b>LAST FLAG {flag['type']}</b> | "
-            f"A {pts[0]['price']:.2f} → B {pts[1]['price']:.2f} → "
-            f"C {pts[2]['price']:.2f} → D {pts[3]['price']:.2f} | "
-            f"correction {flag['correction_pct']:.1f}% of leg1 | "
-            f"leg2/leg1 {flag['second_ratio']:.3f} | leg1 size {flag['first_atr']:.2f} ATR"
-        )
-        lines.append(
-            f"{'SHORT' if flag['type']=='POSITIVE' else 'LONG'} target (86% leg2): "
-            f"<b>{flag['target_86']:.2f}</b>"
-        )
-    report = "\n".join(lines)
-    print(report.replace("<b>", "").replace("</b>", ""), flush=True)
-    print("DIAGNOSTIC SUMMARY:", diag_summary, flush=True)
-    print("NEAREST REFERENCE CANDIDATES:", nearest[:5], flush=True)
-    send_telegram(report)
-    send_photo(chart, f"NDS M15 LAST VALID FLAG | {SYMBOL} | positive {len(positive)} / negative {len(negative)}")
-    log.info("Completed: candles=%d pivots=%d flags=%d", len(df), len(pivots), len(flags))
-
+    log.info("NDS M15 FLAG MONITOR v%s starting | %s", VERSION, ", ".join(SYMBOLS))
+    for symbol in SYMBOLS:
+        try:
+            log.info("Scanning %s", symbol)
+            df = add_atr(fetch_candles(symbol))
+            pivots = find_pivots(df)
+            flags = detect_flags(pivots, df)
+            positive = [f for f in flags if f["type"] == "POSITIVE"]
+            negative = [f for f in flags if f["type"] == "NEGATIVE"]
+            latest_flags = sorted(flags, key=lambda f: f["points"][-1]["idx"])[-2:]
+            diag_summary, nearest, diag_total = ("gold-reference diagnostics only", [], 0)
+            if symbol == "PF_XAUUSD":
+                diag_summary, nearest, diag_total = diagnose_candidates(pivots, df, DIAG_PATH)
+            chart = make_chart(df, flags, symbol)
+            lines = [
+                f"📊 <b>NDS M15 FLAG MONITOR v{VERSION}</b>",
+                f"🪙 Symbol: <b>{symbol}</b>",
+                "🕒 Timeframe: <b>M15</b>",
+                f"🟢 Positive valid flags: <b>{len(positive)}</b>",
+                f"🔴 Negative valid flags: <b>{len(negative)}</b>",
+                f"🧭 Last valid flags displayed: <b>{len(latest_flags)}</b>",
+                "📏 Major structure: leg 1 >= 3 ATR; correction >= 1/3; leg 2 = 86%-114% of leg 1",
+                "🎯 Positive flag: SHORT target = 86% retracement of leg 2",
+                "🎯 Negative flag: LONG target = 86% retracement of leg 2",
+                "🖼️ Chart: last two valid flags, A-B-C-D curved lines.",
+                "🧪 Visual study only | No orders or trade execution",
+            ]
+            if symbol == "PF_XAUUSD":
+                lines.extend([
+                    f"🔎 Diagnostic candidates: <b>{diag_total}</b>",
+                    f"🧾 Rejection stages: {diag_summary}",
+                ])
+            for idx, flag in enumerate(latest_flags, start=1):
+                pts = flag["points"]
+                lines.append(
+                    f"\\n<b>FLAG {idx} {flag['type']}</b> | "
+                    f"A {pts[0]['price']:.2f} → B {pts[1]['price']:.2f} → "
+                    f"C {pts[2]['price']:.2f} → D {pts[3]['price']:.2f} | "
+                    f"correction {flag['correction_pct']:.1f}% of leg1 | "
+                    f"leg2/leg1 {flag['second_ratio']:.3f} | leg1 size {flag['first_atr']:.2f} ATR"
+                )
+                lines.append(
+                    f"{'SHORT' if flag['type']=='POSITIVE' else 'LONG'} target (86% leg2): "
+                    f"<b>{flag['target_86']:.2f}</b>"
+                )
+            report = "\\n".join(lines)
+            print(report.replace("<b>", "").replace("</b>", ""), flush=True)
+            if symbol == "PF_XAUUSD":
+                print("DIAGNOSTIC SUMMARY:", diag_summary, flush=True)
+                print("NEAREST REFERENCE CANDIDATES:", nearest[:5], flush=True)
+            send_telegram(report)
+            send_photo(
+                chart,
+                f"NDS M15 LAST TWO FLAGS | {symbol} | positive {len(positive)} / negative {len(negative)}"
+            )
+            log.info("%s completed: candles=%d pivots=%d flags=%d",
+                     symbol, len(df), len(pivots), len(flags))
+        except Exception:
+            log.exception("Failed to scan %s", symbol)
+            send_telegram(f"⚠️ <b>NDS M15 FLAG MONITOR</b> | {symbol} scan failed. Check GitHub Actions logs.")
 
 if __name__ == "__main__":
     main()
