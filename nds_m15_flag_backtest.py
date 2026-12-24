@@ -118,9 +118,9 @@ def find_pivots(df):
     expected = positive.mode().iloc[0]
     raw = []
     for i in range(PIVOT_LEFT, len(df) - PIVOT_RIGHT):
-        if times.iloc[i] - times.iloc[i-PIVOT_LEFT] != expected:
+        if times.iloc[i] - times.iloc[i-PIVOT_LEFT] != expected * PIVOT_LEFT:
             continue
-        if times.iloc[i+PIVOT_RIGHT] - times.iloc[i] != expected:
+        if times.iloc[i+PIVOT_RIGHT] - times.iloc[i] != expected * PIVOT_RIGHT:
             continue
         ih = highs[i] >= max(highs[i-PIVOT_LEFT:i]) and highs[i] > max(highs[i+1:i+PIVOT_RIGHT+1])
         il = lows[i] <= min(lows[i-PIVOT_LEFT:i]) and lows[i] < min(lows[i+1:i+PIVOT_RIGHT+1])
