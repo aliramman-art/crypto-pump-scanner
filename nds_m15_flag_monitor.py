@@ -383,7 +383,7 @@ def trade_levels(df, flag):
     return {"side": side, "entry": entry, "target": target, "stop": stop, "risk": risk}
 
 def make_chart(df, flags, symbol):
-    latest_flags = sorted(flags, key=lambda f: f["points"][-1]["idx"])[-2:]
+    latest_flags = sorted(flags, key=lambda f: f["points"][-1]["idx"])[-3:]
     if latest_flags:
         first_idx = min(f["points"][0]["idx"] for f in latest_flags)
         last_idx = max(f["points"][-1]["idx"] for f in latest_flags)
@@ -455,7 +455,7 @@ def make_chart(df, flags, symbol):
         visible_count += 1
 
     ax.set_title(
-        f"NDS M15 MAJOR FLAGS (LAST 2) | {symbol} | LEG1 >= {MIN_FIRST_LEG_ATR:.1f} ATR | LEG2/LEG1 0.86–1.14", fontsize=18, fontweight="bold"
+        f"NDS M15 MAJOR FLAGS (LAST 3) | {symbol} | LEG1 >= {MIN_FIRST_LEG_ATR:.1f} ATR | LEG2/LEG1 0.86–1.14", fontsize=18, fontweight="bold"
     )
     ax.set_ylabel("Price")
     ax.set_xlabel("UTC time")
@@ -466,7 +466,7 @@ def make_chart(df, flags, symbol):
     ax.grid(True, alpha=.18)
     ax.margins(x=.025)
     ax.text(0.01, 0.985,
-            "Only the last two valid flags are displayed",
+            "Only the last three valid flags are displayed",
             transform=ax.transAxes, ha="left", va="top", fontsize=11,
             bbox={"boxstyle": "round,pad=.35", "fc": "white", "ec": "#555555", "alpha": .95})
     if visible_count:
@@ -526,7 +526,7 @@ def main():
             flags = detect_flags(pivots, df)
             positive = [f for f in flags if f["type"] == "POSITIVE"]
             negative = [f for f in flags if f["type"] == "NEGATIVE"]
-            latest_flags = sorted(flags, key=lambda f: f["points"][-1]["idx"])[-2:]
+            latest_flags = sorted(flags, key=lambda f: f["points"][-1]["idx"])[-3:]
             diag_summary, nearest, diag_total = ("gold-reference diagnostics only", [], 0)
             if symbol == "PF_XAUUSD":
                 diag_summary, nearest, diag_total = diagnose_candidates(pivots, df, DIAG_PATH)
@@ -541,7 +541,7 @@ def main():
                 "📏 Major structure: leg 1 >= 3 ATR; correction >= 1/3; leg 2 = 86%-114% of leg 1",
                 "🎯 Positive flag: SHORT target = 86% retracement of leg 2",
                 "🎯 Negative flag: LONG target = 86% retracement of leg 2",
-                "🖼️ Chart: last two valid flags, A-B-C-D curved lines.",
+                "🖼️ Chart: last three valid flags, A-B-C-D curved lines.",
                 "🧪 Visual study only | No orders or trade execution",
             ]
             if symbol == "PF_XAUUSD":
