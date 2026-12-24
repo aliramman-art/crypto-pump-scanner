@@ -12,14 +12,14 @@ import pandas as pd
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.patches import Rectangle
+from matplotlib.patches import Rectangle, FancyArrowPatch
 
 VERSION = "2.0.0"
 SYMBOL = "PF_XAUUSD"
 TIMEFRAME = "15m"
 BAR_SECONDS = 900
 HISTORY = 700
-CHART_BARS = 700
+CHART_BARS = 220
 PIVOT_LEFT = 1
 PIVOT_RIGHT = 1
 MIN_PAIR_RATIO = 0.86
@@ -174,18 +174,25 @@ def make_chart(df, flags):
                                linewidth=0.8, zorder=3))
 
     visible_count = 0
-    for n, flag in enumerate(flags, start=1):
+    latest_flags = [max(flags, key=lambda f: f['points'][-1]['idx'])] if flags else []
+    for n, flag in enumerate(latest_flags, start=1):
         pts = flag["points"]
         if pts[-1]["idx"] < start or pts[0]["idx"] >= len(df):
             continue
         color = plt.cm.hsv((n * 0.61803398875) % 1.0)
         xs = [p["idx"] - start for p in pts]
         ys = [p["price"] for p in pts]
-        ax.plot(xs, ys, color=color, linewidth=3.0, marker="o",
-                markersize=8, markeredgecolor="white", markeredgewidth=1.2,
-                zorder=7, label=f"FLAG {n} {flag['type']}")
+        for j in range(3):
+            arc = FancyArrowPatch(
+                (xs[j], ys[j]), (xs[j+1], ys[j+1]),
+                arrowstyle="-", connectionstyle="arc3,rad=0.13",
+                linewidth=4.0, color=color, zorder=8
+            )
+            ax.add_patch(arc)
+        ax.scatter(xs, ys, s=125, color=color, edgecolors="white",
+                   linewidths=1.8, zorder=10, label=f"LAST FLAG {flag['type']}")
         for label, x, y, p in zip(("A", "B", "C", "D"), xs, ys, pts):
-            ax.annotate(f"{n}{label}", (x, y),
+            ax.annotate(f"{label}  {y:.2f}", (x, y),
                         xytext=(0, 15 if p["kind"] == "L" else -22),
                         textcoords="offset points", ha="center",
                         va="bottom" if p["kind"] == "L" else "top",
@@ -216,8 +223,7 @@ def make_chart(df, flags):
     ax.grid(True, alpha=.18)
     ax.margins(x=.025)
     ax.text(0.01, 0.985,
-            f"Valid flags visible: {visible_count} | Positive: {sum(f['type']=='POSITIVE' for f in flags)}"
-            f" | Negative: {sum(f['type']=='NEGATIVE' for f in flags)}",
+            "Only the latest valid flag is displayed",
             transform=ax.transAxes, ha="left", va="top", fontsize=11,
             bbox={"boxstyle": "round,pad=.35", "fc": "white", "ec": "#555555", "alpha": .95})
     if visible_count:
@@ -284,13 +290,14 @@ def main():
         "📏 Correction >= 1/3 of leg 1; leg 2 must be 86%-114% of leg 1",
         "🎯 Positive flag: SHORT target = 86% retracement of leg 2",
         "🎯 Negative flag: LONG target = 86% retracement of leg 2",
-        f"🖼️ Chart: last {min(len(df), CHART_BARS)} closed M15 candles; all detected flags labeled.",
+        "🖼️ Chart: last 220 closed M15 candles; only the latest valid flag is marked with a curved line.",
         "🧪 Visual study only | No orders or trade execution",
     ]
-    for idx, flag in enumerate(flags, start=1):
+    latest_flags = [max(flags, key=lambda f: f['points'][-1]['idx'])] if flags else []
+    for idx, flag in enumerate(latest_flags, start=1):
         pts = flag["points"]
         lines.append(
-            f"\n<b>FLAG {idx} {flag['type']}</b> | "
+            f"\n<b>LAST FLAG {flag['type']}</b> | "
             f"A {pts[0]['price']:.2f} → B {pts[1]['price']:.2f} → "
             f"C {pts[2]['price']:.2f} → D {pts[3]['price']:.2f} | "
             f"correction {flag['correction_pct']:.1f}% of leg1 | "
@@ -303,7 +310,7 @@ def main():
     report = "\n".join(lines)
     print(report.replace("<b>", "").replace("</b>", ""), flush=True)
     send_telegram(report)
-    send_photo(chart, f"NDS M15 VALID FLAGS | {SYMBOL} | positive {len(positive)} / negative {len(negative)}")
+    send_photo(chart, f"NDS M15 LAST VALID FLAG | {SYMBOL} | positive {len(positive)} / negative {len(negative)}")
     log.info("Completed: candles=%d pivots=%d flags=%d", len(df), len(pivots), len(flags))
 
 
