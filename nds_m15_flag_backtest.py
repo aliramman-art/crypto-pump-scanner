@@ -238,47 +238,61 @@ def find_pivots(df):
 
 
 def detect_flags(pivots, df):
-    """Detect major A-B-C-D flags while allowing minor pivots between main swing points."""
+    """Detect flags from pivot-bounded legs, then anchor A/B/C/D to true candle extremes."""
     flags = []
     atr = df["atr"].to_numpy(float)
     max_pivot_gap = 12
 
-    def is_extreme(points, i, j, kind, want_high):
-        vals = [p["price"] for p in points[i:j+1] if p["kind"] == kind]
-        if not vals:
-            return False
-        target = points[i if want_high else j]["price"]
-        return target >= max(vals) - DBL if want_high else target <= min(vals) + DBL
+    def extreme_point(start, end, column, kind, confirm_idx=None):
+        # The interval comes from the confirmed swing pivots; the actual flag
+        # point is the most extreme candle wick inside that interval.
+        segment = df.iloc[start:end + 1]
+        if segment.empty:
+            return None
+        idx = int(segment[column].idxmin() if column == "low"
+                  else segment[column].idxmax())
+        point = {
+            "idx": idx,
+            "kind": kind,
+            "price": float(df.iloc[idx][column]),
+        }
+        if "time" in df.columns:
+            point["time"] = df.iloc[idx]["time"]
+        if confirm_idx is not None:
+            point["confirm_idx"] = int(confirm_idx)
+        return point
 
-    for i, a in enumerate(pivots):
+    for i, a0 in enumerate(pivots):
         for j in range(i + 1, min(len(pivots), i + max_pivot_gap + 1)):
-            b = pivots[j]
-            if b["kind"] == a["kind"]:
+            b0 = pivots[j]
+            if b0["kind"] == a0["kind"]:
                 continue
             for k in range(j + 1, min(len(pivots), j + max_pivot_gap + 1)):
-                c = pivots[k]
-                if c["kind"] != a["kind"]:
+                c0 = pivots[k]
+                if c0["kind"] != a0["kind"]:
                     continue
                 for l in range(k + 1, min(len(pivots), k + max_pivot_gap + 1)):
-                    d = pivots[l]
-                    if d["kind"] != b["kind"]:
+                    d0 = pivots[l]
+                    if d0["kind"] != b0["kind"]:
                         continue
-                    if d["idx"] - a["idx"] < MIN_PIVOT_SPAN_BARS:
+                    if d0["idx"] - a0["idx"] < MIN_PIVOT_SPAN_BARS:
                         continue
                     if any(not (0 <= p["idx"] < len(atr)) or not pd.notna(atr[p["idx"]])
-                           or atr[p["idx"]] <= DBL for p in (a, b, c, d)):
+                           or atr[p["idx"]] <= DBL for p in (a0, b0, c0, d0)):
                         continue
 
-                    first_leg = df.iloc[a["idx"]:b["idx"]+1]
-                    correction_leg = df.iloc[b["idx"]:c["idx"]+1]
-                    second_leg = df.iloc[c["idx"]:d["idx"]+1]
-                    if a["kind"] == "L":
-                        pattern = "LHLH"
-                        # Exact candle extremes define all four main points.
-                        if (a["price"] > float(first_leg["low"].min()) + DBL or
-                            b["price"] < float(first_leg["high"].max()) - DBL or
-                            c["price"] > float(correction_leg["low"].min()) + DBL or
-                            d["price"] < float(second_leg["high"].max()) - DBL):
+                    if a0["kind"] == "L":
+                        # Bull flag: A=lowest low, B=highest high,
+                        # C=lowest correction low, D=highest second-leg high.
+                        a = extreme_point(a0["idx"], b0["idx"], "low", "L")
+                        b = extreme_point(a0["idx"], b0["idx"], "high", "H")
+                        c = extreme_point(b0["idx"], c0["idx"], "low", "L")
+                        d = extreme_point(c0["idx"], d0["idx"], "high", "H",
+                                          confirm_idx=d0["idx"])
+                        flag_type = "POSITIVE"
+                        if not all((a, b, c, d)):
+                            continue
+                        if not (a["idx"] < b["idx"] < c["idx"] < d["idx"]):
                             continue
                         first = b["price"] - a["price"]
                         correction = b["price"] - c["price"]
@@ -286,14 +300,17 @@ def detect_flags(pivots, df):
                         if c["price"] <= a["price"] or d["price"] <= b["price"]:
                             continue
                         target = d["price"] - 0.86 * second
-                        flag_type = "POSITIVE"
                     else:
-                        pattern = "HLHL"
-                        # Exact mirrored candle extremes define all four main points.
-                        if (a["price"] < float(first_leg["high"].max()) - DBL or
-                            b["price"] > float(first_leg["low"].min()) + DBL or
-                            c["price"] < float(correction_leg["high"].max()) - DBL or
-                            d["price"] > float(second_leg["low"].min()) + DBL):
+                        # Bear flag: exact inverse of the bullish structure.
+                        a = extreme_point(a0["idx"], b0["idx"], "high", "H")
+                        b = extreme_point(a0["idx"], b0["idx"], "low", "L")
+                        c = extreme_point(b0["idx"], c0["idx"], "high", "H")
+                        d = extreme_point(c0["idx"], d0["idx"], "low", "L",
+                                          confirm_idx=d0["idx"])
+                        flag_type = "NEGATIVE"
+                        if not all((a, b, c, d)):
+                            continue
+                        if not (a["idx"] < b["idx"] < c["idx"] < d["idx"]):
                             continue
                         first = a["price"] - b["price"]
                         correction = c["price"] - b["price"]
@@ -301,9 +318,10 @@ def detect_flags(pivots, df):
                         if c["price"] >= a["price"] or d["price"] >= b["price"]:
                             continue
                         target = d["price"] + 0.86 * second
-                        flag_type = "NEGATIVE"
 
-                    base_atr = float(pd.Series(atr[a["idx"]:b["idx"]+1]).dropna().mean())
+                    base_atr = float(pd.Series(
+                        atr[a["idx"]:b["idx"] + 1]
+                    ).dropna().mean())
                     if base_atr <= DBL or first <= DBL or first / base_atr < MIN_FIRST_LEG_ATR:
                         continue
                     if correction < first / 3.0 or second <= DBL:
@@ -325,12 +343,13 @@ def detect_flags(pivots, df):
         key = (flag["type"], tuple(p["idx"] for p in flag["points"]))
         unique[key] = flag
     return prune_nested_flags(list(unique.values()))
+
 def simulate(df, flags):
     # D is only confirmed after its right-hand candle closes. Entry is next candle open.
     candidates = []
     for f in flags:
         d = f["points"][-1]
-        entry_i = d["idx"] + PIVOT_RIGHT + 1
+        entry_i = d.get("confirm_idx", d["idx"]) + PIVOT_RIGHT + 1
         if entry_i >= len(df):
             continue
         side = "SHORT" if f["type"] == "POSITIVE" else "LONG"
