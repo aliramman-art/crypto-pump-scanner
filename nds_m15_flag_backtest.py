@@ -18,7 +18,6 @@ MIN_FIRST_LEG_ATR = 3.0
 MIN_PIVOT_SPAN_BARS = 6
 MIN_PAIR_RATIO = 0.86
 MAX_PAIR_RATIO = 1.14
-STOP_BUFFER_RATIO = 0.0005
 FEE_PER_SIDE = 0.0005
 SLIPPAGE_PER_SIDE = 0.0002
 DBL = 1e-10
@@ -320,14 +319,14 @@ def simulate(df, flags):
             continue
         side = "SHORT" if f["type"] == "POSITIVE" else "LONG"
         entry = float(df.iloc[entry_i].open)
-        dprice = d["price"]
-        pad = max(f["second"] * STOP_BUFFER_RATIO, 0.01)
-        stop = dprice + pad if side == "SHORT" else dprice - pad
-        risk = abs(entry - stop)
-        if risk <= DBL:
+        # TP is fixed at the 86% retracement of leg 2 from D toward C.
+        target = float(f["target_86"])
+        reward = entry - target if side == "SHORT" else target - entry
+        if reward <= DBL:
             continue
-        # Fixed 2:1 reward-to-risk: target distance is twice entry-to-stop distance.
-        target = entry - 2.0 * risk if side == "SHORT" else entry + 2.0 * risk
+        # SL distance is half the TP distance (reward:risk = 2:1).
+        risk = reward * 0.5
+        stop = entry + risk if side == "SHORT" else entry - risk
         if side == "SHORT" and not target < entry < stop:
             continue
         if side == "LONG" and not stop < entry < target:
@@ -401,7 +400,7 @@ def main():
         f"Wins: {len(wins)} | Losses: {len(losses)} | Win rate: {wr:.2f}%\n"
         f"Net PnL: {net:.2f} price points | Net R: {sum(float(t['R']) for t in closed):.2f}R\n"
         f"Profit factor: {pf:.2f} | Max drawdown: {maxdd:.2f}R\n"
-        f"Rules: entry next bar after 3/3 pivot confirmation; leg 1 >= {MIN_FIRST_LEG_ATR:.1f} ATR; correction >= 1/3; leg 2 = 86%-114% of leg 1; overlapping smaller flags removed; stop beyond D by 0.05% of leg 2; take profit at 2x entry-to-stop risk (RR 1:2).\n"
+        f"Rules: entry next bar after 3/3 pivot confirmation; leg 1 >= {MIN_FIRST_LEG_ATR:.1f} ATR; correction >= 1/3; leg 2 = 86%-114% of leg 1; overlapping smaller flags removed; take profit at the 86% retracement of leg 2 from D toward C; stop distance is half the entry-to-target distance (RR 1:2).\n"
         f"Costs assumed: fee 0.05% + slippage 0.02% per side. Same-bar stop/target is stop-first.\n"
         "Research-only simulation. Results depend on these assumptions."
     )
