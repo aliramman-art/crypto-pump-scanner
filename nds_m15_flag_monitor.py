@@ -18,7 +18,7 @@ VERSION = "2.0.0"
 SYMBOL = "PF_XAUUSD"
 TIMEFRAME = "15m"
 BAR_SECONDS = 900
-HISTORY = 700
+HISTORY = 3000
 CHART_BARS = 220
 PIVOT_LEFT = 1
 PIVOT_RIGHT = 1
@@ -39,39 +39,50 @@ SESSION.headers["User-Agent"] = "NDS-M15-Flag-Monitor/1.0"
 
 
 def fetch_candles():
+    """Fetch up to 30 days of closed M15 candles in bounded API windows."""
     now = int(datetime.now(timezone.utc).timestamp())
     start = now - HISTORY * BAR_SECONDS
     url = f"https://futures.kraken.com/api/charts/v1/trade/{SYMBOL}/{TIMEFRAME}"
-    response = SESSION.get(
-        url, params={"from": start, "to": now, "count": HISTORY}, timeout=30
-    )
-    response.raise_for_status()
-    payload = response.json()
-    rows = payload.get("candles", payload.get("data", []))
     data = []
-    for candle in rows:
-        try:
-            raw_time = int(candle["time"])
-            ts = raw_time // 1000 if raw_time > 10_000_000_000 else raw_time
-            data.append({
-                "time": pd.to_datetime(ts, unit="s", utc=True),
-                "open": float(candle["open"]),
-                "high": float(candle["high"]),
-                "low": float(candle["low"]),
-                "close": float(candle["close"]),
-            })
-        except (KeyError, TypeError, ValueError):
-            continue
+    # Keep each request bounded; some chart endpoints cap the returned candle count.
+    chunk_seconds = 700 * BAR_SECONDS
+    cursor = start
+    while cursor < now:
+        chunk_end = min(now, cursor + chunk_seconds)
+        response = SESSION.get(
+            url, params={"from": cursor, "to": chunk_end, "count": 700}, timeout=30
+        )
+        response.raise_for_status()
+        payload = response.json()
+        rows = payload.get("candles", payload.get("data", []))
+        for candle in rows:
+            try:
+                raw_time = int(candle["time"])
+                ts = raw_time // 1000 if raw_time > 10_000_000_000 else raw_time
+                data.append({
+                    "time": pd.to_datetime(ts, unit="s", utc=True),
+                    "open": float(candle["open"]),
+                    "high": float(candle["high"]),
+                    "low": float(candle["low"]),
+                    "close": float(candle["close"]),
+                })
+            except (KeyError, TypeError, ValueError):
+                continue
+        cursor = chunk_end
     df = (pd.DataFrame(data).drop_duplicates("time").sort_values("time")
           .reset_index(drop=True))
     if df.empty:
         raise RuntimeError(f"Kraken returned no {TIMEFRAME} candles for {SYMBOL}")
     now_ts = pd.Timestamp.now(tz="UTC")
     df = df[df["time"] + pd.Timedelta(seconds=BAR_SECONDS) <= now_ts].reset_index(drop=True)
-    if len(df) < 20:
-        raise RuntimeError(f"Not enough closed M15 candles: {len(df)}")
+    if len(df) < 2000:
+        raise RuntimeError(
+            f"Insufficient one-month history: received {len(df)} closed candles; "
+            "need at least 2000 to evaluate a 30-day sample."
+        )
+    log.info("Loaded %d closed M15 candles from %s to %s",
+             len(df), df.iloc[0]["time"], df.iloc[-1]["time"])
     return df.tail(HISTORY).reset_index(drop=True)
-
 
 def find_pivots(df):
     """Confirmed 1/1 wick pivots, reduced to one clean alternating swing sequence."""
@@ -157,6 +168,121 @@ def detect_flags(pivots):
         key = (flag["type"], tuple(x["idx"] for x in flag["points"]))
         unique[key] = flag
     return sorted(unique.values(), key=lambda f: f["points"][-1]["idx"])
+
+
+def backtest_flags(df, flags):
+    """Causal bar-by-bar simulation. D is known after its right confirmation candle;
+    entry is next candle open. Stop is 0.05% of leg 2 beyond D.
+    Both touched in one candle => conservative stop-first. Costs are assumptions:
+    0.05% fee + 0.02% slippage per side.
+    """
+    FEE_PER_SIDE = 0.0005
+    SLIPPAGE_PER_SIDE = 0.0002
+    STOP_BUFFER = 0.0005
+    candidates = []
+    for flag in flags:
+        d_idx = int(flag["points"][-1]["idx"])
+        entry_idx = d_idx + PIVOT_RIGHT + 1
+        if entry_idx >= len(df):
+            continue
+        direction = "SHORT" if flag["type"] == "POSITIVE" else "LONG"
+        d_price = float(flag["points"][-1]["price"])
+        buffer = max(float(flag["second"]) * STOP_BUFFER, 0.05)
+        stop = d_price + buffer if direction == "SHORT" else d_price - buffer
+        target = float(flag["target_86"])
+        entry = float(df.iloc[entry_idx]["open"])
+        if direction == "SHORT" and not (target < entry < stop):
+            continue
+        if direction == "LONG" and not (stop < entry < target):
+            continue
+        candidates.append({
+            "entry_idx": entry_idx, "direction": direction, "entry": entry,
+            "stop": stop, "target": target, "flag": flag,
+        })
+    candidates.sort(key=lambda x: (x["entry_idx"], x["flag"]["points"][-1]["idx"]))
+    trades = []
+    next_free_idx = 0
+    for candidate in candidates:
+        if candidate["entry_idx"] < next_free_idx:
+            continue
+        direction = candidate["direction"]
+        entry_idx = candidate["entry_idx"]
+        entry = candidate["entry"]
+        stop = candidate["stop"]
+        target = candidate["target"]
+        exit_idx = None
+        exit_price = None
+        result = "OPEN"
+        for j in range(entry_idx, len(df)):
+            bar = df.iloc[j]
+            o, h, l = float(bar["open"]), float(bar["high"]), float(bar["low"])
+            if direction == "SHORT":
+                stop_hit, target_hit = h >= stop, l <= target
+                if stop_hit and target_hit:
+                    exit_idx, exit_price, result = j, max(o, stop), "LOSS"
+                    break
+                if stop_hit:
+                    exit_idx, exit_price, result = j, max(o, stop), "LOSS"
+                    break
+                if target_hit:
+                    exit_idx, exit_price, result = j, min(o, target), "WIN"
+                    break
+            else:
+                stop_hit, target_hit = l <= stop, h >= target
+                if stop_hit and target_hit:
+                    exit_idx, exit_price, result = j, min(o, stop), "LOSS"
+                    break
+                if stop_hit:
+                    exit_idx, exit_price, result = j, min(o, stop), "LOSS"
+                    break
+                if target_hit:
+                    exit_idx, exit_price, result = j, max(o, target), "WIN"
+                    break
+        if exit_idx is None:
+            trades.append({
+                "direction": direction, "entry_time": df.iloc[entry_idx]["time"],
+                "entry": entry, "stop": stop, "target": target,
+                "exit_time": None, "exit": float(df.iloc[-1]["close"]),
+                "status": "OPEN", "net_pnl": None, "r_multiple": None,
+            })
+            next_free_idx = len(df)
+            continue
+        # Apply adverse slippage and round-trip percentage fees to the raw price PnL.
+        gross = (entry - exit_price) if direction == "SHORT" else (exit_price - entry)
+        costs = (entry + exit_price) * (FEE_PER_SIDE + SLIPPAGE_PER_SIDE)
+        net = gross - costs
+        risk = abs(entry - stop)
+        r_mult = net / risk if risk > DBL else 0.0
+        trades.append({
+            "direction": direction, "entry_time": df.iloc[entry_idx]["time"],
+            "entry": entry, "stop": stop, "target": target,
+            "exit_time": df.iloc[exit_idx]["time"], "exit": exit_price,
+            "status": "WIN" if net > 0 else "LOSS", "net_pnl": net,
+            "r_multiple": r_mult,
+        })
+        next_free_idx = exit_idx + 1
+    closed = [t for t in trades if t["status"] != "OPEN"]
+    wins = [t for t in closed if t["net_pnl"] > 0]
+    losses = [t for t in closed if t["net_pnl"] <= 0]
+    gross_profit = sum(t["net_pnl"] for t in wins)
+    gross_loss = abs(sum(t["net_pnl"] for t in losses))
+    equity = 0.0
+    peak = 0.0
+    max_dd = 0.0
+    for t in closed:
+        equity += t["r_multiple"]
+        peak = max(peak, equity)
+        max_dd = max(max_dd, peak - equity)
+    return {
+        "trades": trades, "closed": closed, "open": [t for t in trades if t["status"] == "OPEN"],
+        "count": len(closed), "wins": len(wins),
+        "win_rate": (len(wins) / len(closed) * 100.0) if closed else 0.0,
+        "net_points": sum(t["net_pnl"] for t in closed),
+        "profit_factor": (gross_profit / gross_loss) if gross_loss > DBL else (float("inf") if gross_profit > 0 else 0.0),
+        "max_drawdown_r": max_dd,
+        "net_r": sum(t["r_multiple"] for t in closed),
+    }
+
 
 def make_chart(df, flags):
     latest_flag = max(flags, key=lambda f: f["points"][-1]["idx"]) if flags else None
@@ -287,6 +413,7 @@ def main():
     df = fetch_candles()
     pivots = find_pivots(df)
     flags = detect_flags(pivots)
+    bt = backtest_flags(df, flags)
     chart = make_chart(df, flags)
     positive = [f for f in flags if f["type"] == "POSITIVE"]
     negative = [f for f in flags if f["type"] == "NEGATIVE"]
@@ -294,6 +421,12 @@ def main():
         f"📊 <b>NDS M15 FLAG MONITOR v{VERSION}</b>",
         f"🪙 Symbol: <b>{SYMBOL}</b>",
         f"🕒 Timeframe: <b>M15</b>",
+        f"🗓️ Backtest: <b>{len(df)} closed candles</b> | {df.iloc[0]['time'].strftime('%Y-%m-%d')} to {df.iloc[-1]['time'].strftime('%Y-%m-%d')}",
+        f"🧪 Closed trades: <b>{bt['count']}</b> | Wins: <b>{bt['wins']}</b> | Win rate: <b>{bt['win_rate']:.1f}%</b>",
+        f"💰 Net PnL: <b>{bt['net_points']:.2f} price points</b> | Net R: <b>{bt['net_r']:.2f}R</b>",
+        f"📈 Profit factor: <b>{bt['profit_factor']:.2f}</b> | Max drawdown: <b>{bt['max_drawdown_r']:.2f}R</b> | Open at end: <b>{len(bt['open'])}</b>",
+        "🛑 Stop: 0.05% of leg 2 beyond D | Costs assumed: 0.05% fee + 0.02% slippage per side",
+        "⚠️ Research backtest, not a guarantee; win is counted after estimated costs.",
         f"🟢 Positive valid flags: <b>{len(positive)}</b>",
         f"🔴 Negative valid flags: <b>{len(negative)}</b>",
         "📏 Correction >= 1/3 of leg 1; leg 2 must be 86%-114% of leg 1",
@@ -320,7 +453,7 @@ def main():
     print(report.replace("<b>", "").replace("</b>", ""), flush=True)
     send_telegram(report)
     send_photo(chart, f"NDS M15 LAST VALID FLAG | {SYMBOL} | positive {len(positive)} / negative {len(negative)}")
-    log.info("Completed: candles=%d pivots=%d flags=%d", len(df), len(pivots), len(flags))
+    log.info("Backtest: closed=%d wins=%d win_rate=%.1f%% net=%.2f PF=%.2f maxDD=%.2fR", bt["count"], bt["wins"], bt["win_rate"], bt["net_points"], bt["profit_factor"], bt["max_drawdown_r"])\n    log.info("Completed: candles=%d pivots=%d flags=%d", len(df), len(pivots), len(flags))
 
 
 if __name__ == "__main__":
