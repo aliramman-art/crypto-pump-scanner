@@ -215,7 +215,7 @@ def main():
         f"Wins: {len(wins)} | Losses: {len(losses)} | Win rate: {wr:.2f}%\n"
         f"Net PnL: {net:.2f} price points | Net R: {sum(float(t['R']) for t in closed):.2f}R\n"
         f"Profit factor: {pf:.2f} | Max drawdown: {maxdd:.2f}R\n"
-        f"Rules: entry next bar after 1/1 pivot confirmation; stop beyond D by 0.05% of leg 2; target 86% retracement of leg 2.\n"
+        f"Rules: entry next bar after 1/1 pivot confirmation; stop beyond D by 0.05% of leg 2; take profit at 2x entry-to-stop risk (RR 1:2).\n"
         f"Costs assumed: fee 0.05% + slippage 0.02% per side. Same-bar stop/target is stop-first.\n"
         "Research-only simulation. Results depend on these assumptions."
     )
