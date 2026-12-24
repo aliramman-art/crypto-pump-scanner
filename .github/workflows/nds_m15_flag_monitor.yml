@@ -1,14 +1,6 @@
 name: NDS M15 Flag Monitor
 on:
-  schedule:
-    - cron: "*/15 * * * *"
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths:
-      - "nds_m15_flag_monitor.py"
-      - ".github/workflows/nds_m15_flag_monitor.yml"
 
 permissions:
   contents: read
