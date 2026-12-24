@@ -331,6 +331,22 @@ def detect_flags(pivots, df):
         key = (flag["type"], tuple(p["idx"] for p in flag["points"]))
         unique[key] = flag
     return prune_nested_flags(list(unique.values()))
+def trade_levels(df, flag):
+    """Use the same confirmed-pivot entry and 86% TP / half-distance SL as the backtest."""
+    d = flag["points"][-1]
+    entry_i = d["idx"] + PIVOT_RIGHT + 1
+    if entry_i >= len(df):
+        return None
+    entry = float(df.iloc[entry_i].open)
+    side = "SHORT" if flag["type"] == "POSITIVE" else "LONG"
+    target = float(flag["target_86"])
+    reward = entry - target if side == "SHORT" else target - entry
+    if reward <= DBL:
+        return None
+    risk = reward * 0.5
+    stop = entry + risk if side == "SHORT" else entry - risk
+    return {"side": side, "entry": entry, "target": target, "stop": stop, "risk": risk}
+
 def make_chart(df, flags, symbol):
     latest_flags = sorted(flags, key=lambda f: f["points"][-1]["idx"])[-2:]
     if latest_flags:
@@ -382,15 +398,25 @@ def make_chart(df, flags, symbol):
                         fontsize=10, fontweight="bold", color=color,
                         bbox={"boxstyle": "round,pad=.22", "fc": "white",
                               "ec": color, "lw": 1.2, "alpha": .96}, zorder=10)
-        target = flag["target_86"]
-        ax.hlines(target, xs[-1], min(len(view)-1, xs[-1] + 24),
+        target = float(flag["target_86"])
+        x_right = min(len(view)-1, xs[-1] + 24)
+        ax.hlines(target, xs[-1], x_right,
                   color=color, linestyle="--", linewidth=2.2, zorder=6)
-        direction = "SHORT target 86% of leg 2" if flag["type"] == "POSITIVE" else "LONG target 86% of leg 2"
-        ax.annotate(f"{n} | {direction}\n{target:.2f}", (xs[-1], target),
+        levels = trade_levels(df, flag)
+        direction = "SHORT" if flag["type"] == "POSITIVE" else "LONG"
+        ax.annotate(f"{n} | {direction} TP 86%\\n{target:.2f}", (xs[-1], target),
                     xytext=(10, 0), textcoords="offset points", ha="left", va="center",
                     fontsize=9, color=color,
                     bbox={"boxstyle": "round,pad=.25", "fc": "white",
                           "ec": color, "lw": 1.0, "alpha": .96}, zorder=11)
+        if levels:
+            stop = levels["stop"]
+            ax.hlines(stop, xs[-1], x_right, color=color, linestyle=":", linewidth=2.0, zorder=6)
+            ax.annotate(f"SL half TP distance\\n{stop:.2f}", (xs[-1], stop),
+                        xytext=(10, 0), textcoords="offset points", ha="left", va="center",
+                        fontsize=8, color=color,
+                        bbox={"boxstyle": "round,pad=.22", "fc": "white",
+                              "ec": color, "lw": 1.0, "alpha": .94}, zorder=11)
         visible_count += 1
 
     ax.set_title(
@@ -497,10 +523,19 @@ def main():
                     f"correction {flag['correction_pct']:.1f}% of leg1 | "
                     f"leg2/leg1 {flag['second_ratio']:.3f} | leg1 size {flag['first_atr']:.2f} ATR"
                 )
-                lines.append(
-                    f"{'SHORT' if flag['type']=='POSITIVE' else 'LONG'} target (86% leg2): "
-                    f"<b>{flag['target_86']:.2f}</b>"
-                )
+                levels = trade_levels(df, flag)
+                if levels:
+                    lines.append(
+                        f"{levels['side']} | Entry: <b>{levels['entry']:.2f}</b> | "
+                        f"TP (86% retracement of leg 2): <b>{levels['target']:.2f}</b> | "
+                        f"SL (half TP distance): <b>{levels['stop']:.2f}</b>"
+                    )
+                else:
+                    lines.append(
+                        f"{'SHORT' if flag['type']=='POSITIVE' else 'LONG'} | "
+                        f"TP (86% retracement of leg 2): <b>{flag['target_86']:.2f}</b> | "
+                        "SL unavailable: entry candle missing or TP already passed."
+                    )
             report = "\\n".join(lines)
             print(report.replace("<b>", "").replace("</b>", ""), flush=True)
             if symbol == "PF_XAUUSD":
