@@ -381,18 +381,36 @@ def make_chart(df, highs, lows, setup, short_structures, long_structures, target
     fig.savefig(path,dpi=240,bbox_inches="tight",facecolor="white",pil_kwargs={"compress_level":1}); plt.close(fig)
     return path
 
+def telegram_confirm_response(response, operation):
+    response.raise_for_status()
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise RuntimeError(f"Telegram {operation}: response was not valid JSON") from exc
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        description = payload.get("description", "unknown Telegram API error") if isinstance(payload, dict) else "invalid Telegram API response"
+        error_code = payload.get("error_code") if isinstance(payload, dict) else None
+        raise RuntimeError(f"Telegram {operation} rejected: error_code={error_code}, description={description}")
+    result = payload.get("result") or {}
+    message_id = result.get("message_id", "unknown")
+    chat = result.get("chat") or {}
+    log.info("Telegram %s delivered: message_id=%s chat_type=%s",
+             operation, message_id, chat.get("type", "unknown"))
+    return result
+
 def tg_message(text):
     if not TOKEN or not CHAT:
         log.warning("Telegram secrets are not configured; report printed only.")
         print(text); return
-    r=requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                    data={"chat_id":CHAT,"text":text,"parse_mode":"HTML"},timeout=30)
-    r.raise_for_status()
+    r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+                      data={"chat_id": CHAT, "text": text, "parse_mode": "HTML"}, timeout=30)
+    telegram_confirm_response(r, "sendMessage")
 
 def tg_photo(path, caption):
-    if not TOKEN or not CHAT: return
-    # Telegram rejects photos when width + height exceeds 10000 pixels.
-    # Keep the full-resolution PNG for the GitHub artifact, and send a resized JPEG copy.
+    if not TOKEN or not CHAT:
+        log.warning("Telegram secrets are not configured; chart not sent.")
+        return
+    # Keep the full-resolution chart artifact and send a Telegram-compatible JPEG copy.
     from PIL import Image
     from io import BytesIO
     image = Image.open(path).convert("RGB")
@@ -404,9 +422,7 @@ def tg_photo(path, caption):
                       data={"chat_id": CHAT, "caption": caption[:1000]},
                       files={"photo": ("nds_nd_12_m5_only.jpg", photo, "image/jpeg")},
                       timeout=45)
-    if not r.ok:
-        log.error("Telegram sendPhoto rejected the chart: %s", r.text)
-    r.raise_for_status()
+    telegram_confirm_response(r, "sendPhoto")
 
 def price(x): return f"{float(x):,.2f}"
 
@@ -589,9 +605,12 @@ def main():
         print("\n"+report.replace("<b>","").replace("</b>",""),flush=True)
         try:
             tg_message(report)
-            tg_photo(chart,f"NDS ND1/ND2 | M5 only | {SYMBOL}")
         except Exception as exc:
-            log.exception("Telegram delivery failed; scan and chart generation remain successful: %s",exc)
+            log.exception("Telegram report delivery failed: %s", exc)
+        try:
+            tg_photo(chart, f"NDS ND1/ND2 | M5 only | {SYMBOL}")
+        except Exception as exc:
+            log.exception("Telegram chart delivery failed: %s", exc)
         log.info("Scan complete: M5 candles=%s highs=%s lows=%s new_signal=%s",
                  len(structure_df),len(highs),len(lows),bool(signal))
     finally:
