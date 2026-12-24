@@ -42,7 +42,7 @@ SESSION.headers["User-Agent"] = "NDS-M15-Flag-Monitor/1.0"
 
 
 def fetch_candles(symbol, timeframe=TIMEFRAME):
-    bar_seconds = {"15m": 900, "4h": 14400}[timeframe]
+    bar_seconds = {"5m": 300, "15m": 900, "4h": 14400}[timeframe]
     now = int(datetime.now(timezone.utc).timestamp())
     start = now - HISTORY * bar_seconds
     url = f"https://futures.kraken.com/api/charts/v1/trade/{symbol}/{timeframe}"
@@ -514,9 +514,9 @@ def send_photo(path):
 
 
 def main():
-    log.info("NDS FLAG CHARTS starting | symbols=%s | timeframes=M15,H4", ", ".join(SYMBOLS))
-    for symbol in SYMBOLS:
-        for timeframe in ("15m", "4h"):
+    log.info("NDS FLAG CHARTS starting | timeframes=M5,M15,H4 | symbols=%s", ", ".join(SYMBOLS))
+    for timeframe in ("5m", "15m", "4h"):
+        for symbol in SYMBOLS:
             try:
                 log.info("Building %s %s chart", symbol, timeframe.upper())
                 df = add_atr(fetch_candles(symbol, timeframe))
