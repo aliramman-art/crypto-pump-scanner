@@ -11,8 +11,11 @@ SYMBOL = "PF_XAUUSD"
 TIMEFRAME = "15m"
 BAR_SECONDS = 900
 HISTORY = 2880
-PIVOT_LEFT = 1
-PIVOT_RIGHT = 1
+PIVOT_LEFT = 3
+PIVOT_RIGHT = 3
+ATR_PERIOD = 14
+MIN_FIRST_LEG_ATR = 3.0
+MIN_PIVOT_SPAN_BARS = 6
 MIN_PAIR_RATIO = 0.86
 MAX_PAIR_RATIO = 1.14
 STOP_BUFFER_RATIO = 0.0005
@@ -66,6 +69,45 @@ def fetch_candles():
     return df.tail(HISTORY).reset_index(drop=True)
 
 
+
+def add_atr(df):
+    """Add Wilder-style ATR used to reject small, insignificant swings."""
+    prev_close = df["close"].shift(1)
+    tr = pd.concat([
+        df["high"] - df["low"],
+        (df["high"] - prev_close).abs(),
+        (df["low"] - prev_close).abs(),
+    ], axis=1).max(axis=1)
+    df = df.copy()
+    df["atr"] = tr.ewm(alpha=1.0 / ATR_PERIOD, adjust=False,
+                       min_periods=ATR_PERIOD).mean()
+    return df
+
+
+def prune_nested_flags(flags):
+    """Keep the strongest major structure when several flags overlap heavily."""
+    ranked = sorted(
+        flags,
+        key=lambda f: (f["first_atr"], f["first"], f["points"][-1]["idx"]-f["points"][0]["idx"]),
+        reverse=True,
+    )
+    selected = []
+    for candidate in ranked:
+        ca, cd = candidate["points"][0]["idx"], candidate["points"][-1]["idx"]
+        cspan = max(1, cd-ca)
+        nested = False
+        for kept in selected:
+            ka, kd = kept["points"][0]["idx"], kept["points"][-1]["idx"]
+            overlap = max(0, min(cd, kd)-max(ca, ka))
+            shorter = max(1, min(cspan, kd-ka))
+            if overlap / shorter >= 0.50:
+                nested = True
+                break
+        if not nested:
+            selected.append(candidate)
+    return sorted(selected, key=lambda f: f["points"][-1]["idx"])
+
+
 def find_pivots(df):
     highs, lows = df.high.to_numpy(float), df.low.to_numpy(float)
     times = pd.to_datetime(df.time, utc=True)
@@ -99,31 +141,48 @@ def find_pivots(df):
     return clean
 
 
-def detect_flags(pivots):
+def detect_flags(pivots, df):
+    """Detect only major flags; reject small swings and nested alternatives."""
     found = []
+    atr = df["atr"].to_numpy(float)
     for i in range(len(pivots)-3):
         a,b,c,d = pivots[i:i+4]
+        if d["idx"] - a["idx"] < MIN_PIVOT_SPAN_BARS:
+            continue
+        if any(not (0 <= p["idx"] < len(atr)) or not pd.notna(atr[p["idx"]])
+               or atr[p["idx"]] <= DBL for p in (a,b,c,d)):
+            continue
         pattern = a["kind"] + b["kind"] + c["kind"] + d["kind"]
         if pattern == "LHLH":
             first, correction, second = b["price"]-a["price"], b["price"]-c["price"], d["price"]-c["price"]
-            if first <= DBL or correction < first/3 or second <= DBL or c["price"] <= a["price"]:
-                continue
-            ratio = second/first
-            if MIN_PAIR_RATIO <= ratio <= MAX_PAIR_RATIO:
-                found.append({"type":"POSITIVE","points":[a,b,c,d],"first":first,
-                              "correction":correction,"second":second,
-                              "target":d["price"]-0.86*second})
         elif pattern == "HLHL":
             first, correction, second = a["price"]-b["price"], c["price"]-b["price"], c["price"]-d["price"]
-            if first <= DBL or correction < first/3 or second <= DBL or c["price"] >= a["price"]:
-                continue
-            ratio = second/first
-            if MIN_PAIR_RATIO <= ratio <= MAX_PAIR_RATIO:
-                found.append({"type":"NEGATIVE","points":[a,b,c,d],"first":first,
-                              "correction":correction,"second":second,
-                              "target":d["price"]+0.86*second})
-    return sorted(found, key=lambda f:f["points"][-1]["idx"])
-
+        else:
+            continue
+        base_atr = float(pd.Series(atr[a["idx"]:b["idx"]+1]).dropna().mean())
+        if base_atr <= DBL or first / base_atr < MIN_FIRST_LEG_ATR:
+            continue
+        if first <= DBL or correction < first/3.0 or second <= DBL:
+            continue
+        if pattern == "LHLH" and c["price"] <= a["price"]:
+            continue
+        if pattern == "HLHL" and c["price"] >= a["price"]:
+            continue
+        ratio = second/first
+        if not MIN_PAIR_RATIO <= ratio <= MAX_PAIR_RATIO:
+            continue
+        if pattern == "LHLH":
+            found.append({"type":"POSITIVE","points":[a,b,c,d],"first":first,
+                          "correction":correction,"second":second,"first_atr":first/base_atr,
+                          "target":d["price"]-0.86*second})
+        else:
+            found.append({"type":"NEGATIVE","points":[a,b,c,d],"first":first,
+                          "correction":correction,"second":second,"first_atr":first/base_atr,
+                          "target":d["price"]+0.86*second})
+    unique = {}
+    for f in found:
+        unique[(f["type"], tuple(p["idx"] for p in f["points"]))] = f
+    return prune_nested_flags(list(unique.values()))
 
 def simulate(df, flags):
     # D is only confirmed after its right-hand candle closes. Entry is next candle open.
@@ -187,9 +246,9 @@ def simulate(df, flags):
 
 
 def main():
-    df = fetch_candles()
+    df = add_atr(fetch_candles())
     pivots = find_pivots(df)
-    flags = detect_flags(pivots)
+    flags = detect_flags(pivots, df)
     trades = simulate(df, flags)
     fields = ["side","entry_time","entry","stop","target","exit_time","exit","outcome","net_points","R"]
     with CSV_PATH.open("w", newline="", encoding="utf-8") as fh:
@@ -215,7 +274,7 @@ def main():
         f"Wins: {len(wins)} | Losses: {len(losses)} | Win rate: {wr:.2f}%\n"
         f"Net PnL: {net:.2f} price points | Net R: {sum(float(t['R']) for t in closed):.2f}R\n"
         f"Profit factor: {pf:.2f} | Max drawdown: {maxdd:.2f}R\n"
-        f"Rules: entry next bar after 1/1 pivot confirmation; stop beyond D by 0.05% of leg 2; take profit at 2x entry-to-stop risk (RR 1:2).\n"
+        f"Rules: entry next bar after 3/3 pivot confirmation; leg 1 >= {MIN_FIRST_LEG_ATR:.1f} ATR; correction >= 1/3; leg 2 = 86%-114% of leg 1; overlapping smaller flags removed; stop beyond D by 0.05% of leg 2; take profit at 2x entry-to-stop risk (RR 1:2).\n"
         f"Costs assumed: fee 0.05% + slippage 0.02% per side. Same-bar stop/target is stop-first.\n"
         "Research-only simulation. Results depend on these assumptions."
     )
