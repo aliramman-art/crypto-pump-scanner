@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""NDS M15 Flag Monitor: independent visual study of valid positive/negative flags."""
+import os
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+from io import BytesIO
+
+import requests
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.patches import Rectangle
+
+VERSION = "1.0.0"
+SYMBOL = "PF_XAUUSD"
+TIMEFRAME = "15m"
+BAR_SECONDS = 900
+HISTORY = 700
+CHART_BARS = 240
+PIVOT_LEFT = 1
+PIVOT_RIGHT = 1
+MIN_PAIR_RATIO = 0.86
+MAX_PAIR_RATIO = 1.14
+DBL = 1e-10
+
+CHART_DIR = Path("nds_m15_flag_charts")
+CHART_DIR.mkdir(exist_ok=True)
+CHART_PATH = CHART_DIR / "nds_m15_flags.png"
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN", "")
+CHAT = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_CHAT", "")
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+log = logging.getLogger("NDS-M15-FLAG")
+SESSION = requests.Session()
+SESSION.headers["User-Agent"] = "NDS-M15-Flag-Monitor/1.0"
+
+
+def fetch_candles():
+    now = int(datetime.now(timezone.utc).timestamp())
+    start = now - HISTORY * BAR_SECONDS
+    url = f"https://futures.kraken.com/api/charts/v1/trade/{SYMBOL}/{TIMEFRAME}"
+    response = SESSION.get(
+        url, params={"from": start, "to": now, "count": HISTORY}, timeout=30
+    )
+    response.raise_for_status()
+    payload = response.json()
+    rows = payload.get("candles", payload.get("data", []))
+    data = []
+    for candle in rows:
+        try:
+            raw_time = int(candle["time"])
+            ts = raw_time // 1000 if raw_time > 10_000_000_000 else raw_time
+            data.append({
+                "time": pd.to_datetime(ts, unit="s", utc=True),
+                "open": float(candle["open"]),
+                "high": float(candle["high"]),
+                "low": float(candle["low"]),
+                "close": float(candle["close"]),
+            })
+        except (KeyError, TypeError, ValueError):
+            continue
+    df = (pd.DataFrame(data).drop_duplicates("time").sort_values("time")
+          .reset_index(drop=True))
+    if df.empty:
+        raise RuntimeError(f"Kraken returned no {TIMEFRAME} candles for {SYMBOL}")
+    now_ts = pd.Timestamp.now(tz="UTC")
+    df = df[df["time"] + pd.Timedelta(seconds=BAR_SECONDS) <= now_ts].reset_index(drop=True)
+    if len(df) < 20:
+        raise RuntimeError(f"Not enough closed M15 candles: {len(df)}")
+    return df.tail(HISTORY).reset_index(drop=True)
+
+
+def find_pivots(df):
+    """Confirmed 1/1 wick pivots; equal plateaus resolve to their rightmost candle."""
+    highs = df["high"].to_numpy(float)
+    lows = df["low"].to_numpy(float)
+    times = pd.to_datetime(df["time"], utc=True)
+    diffs = times.diff().dropna()
+    positive = diffs[diffs > pd.Timedelta(0)]
+    if positive.empty:
+        return []
+    expected = positive.mode().iloc[0]
+    pivots = []
+    for i in range(PIVOT_LEFT, len(df) - PIVOT_RIGHT):
+        if times.iloc[i] - times.iloc[i-PIVOT_LEFT] != expected:
+            continue
+        if times.iloc[i+PIVOT_RIGHT] - times.iloc[i] != expected:
+            continue
+        left_h, right_h = highs[i-PIVOT_LEFT:i], highs[i+1:i+PIVOT_RIGHT+1]
+        left_l, right_l = lows[i-PIVOT_LEFT:i], lows[i+1:i+PIVOT_RIGHT+1]
+        if highs[i] >= max(left_h) and highs[i] > max(right_h):
+            pivots.append({"idx": i, "kind": "H", "price": float(highs[i]), "time": df.loc[i, "time"]})
+        if lows[i] <= min(left_l) and lows[i] < min(right_l):
+            pivots.append({"idx": i, "kind": "L", "price": float(lows[i]), "time": df.loc[i, "time"]})
+    return sorted(pivots, key=lambda p: (p["idx"], 0 if p["kind"] == "L" else 1))
+
+
+def valid_leg_balance(legs):
+    sizes = [abs(float(x)) for x in legs]
+    if not sizes or min(sizes) <= DBL:
+        return False, None
+    smallest, largest = min(sizes), max(sizes)
+    ratio_min = smallest / largest
+    ratio_max = largest / smallest
+    valid = ratio_min >= MIN_PAIR_RATIO and ratio_max <= MAX_PAIR_RATIO
+    return valid, (ratio_min, ratio_max)
+
+
+def detect_flags(pivots):
+    flags = []
+    # Each candidate is four consecutive alternating confirmed pivots:
+    # positive L-H-L-H, negative H-L-H-L.
+    for i in range(len(pivots) - 3):
+        p = pivots[i:i+4]
+        kinds = "".join(x["kind"] for x in p)
+        if kinds == "LHLH":
+            a, b, c, d = p
+            legs = (b["price"] - a["price"],
+                    b["price"] - c["price"],
+                    d["price"] - c["price"])
+            if not (legs[0] > 0 and legs[1] > 0 and legs[2] > 0):
+                continue
+            valid, ratios = valid_leg_balance(legs)
+            if not valid:
+                continue
+            # 86% of the downward correction measured from B toward C.
+            # This leaves exactly 14% of the B-C distance to the flag waist C.
+            level_86 = b["price"] - 0.86 * (b["price"] - c["price"])
+            flags.append({
+                "type": "POSITIVE", "points": p, "legs": legs,
+                "ratio_min": ratios[0], "ratio_max": ratios[1],
+                "level_86": level_86,
+                "remaining_to_waist": c["price"] + 0.14 * (b["price"] - c["price"]),
+            })
+        elif kinds == "HLHL":
+            a, b, c, d = p
+            legs = (a["price"] - b["price"],
+                    c["price"] - b["price"],
+                    c["price"] - d["price"])
+            if not (legs[0] > 0 and legs[1] > 0 and legs[2] > 0):
+                continue
+            valid, ratios = valid_leg_balance(legs)
+            if not valid:
+                continue
+            flags.append({
+                "type": "NEGATIVE", "points": p, "legs": legs,
+                "ratio_min": ratios[0], "ratio_max": ratios[1],
+                "level_86": None, "remaining_to_waist": None,
+            })
+    # Deduplicate exact point sequences; retain chronological order.
+    unique = {}
+    for flag in flags:
+        key = (flag["type"], tuple(x["idx"] for x in flag["points"]))
+        unique[key] = flag
+    return sorted(unique.values(), key=lambda f: f["points"][-1]["idx"])
+
+
+def make_chart(df, flags):
+    start = max(0, len(df) - CHART_BARS)
+    view = df.iloc[start:].reset_index(drop=True)
+    fig, ax = plt.subplots(figsize=(25, 14), dpi=170)
+    width = 0.68
+    for i, row in view.iterrows():
+        up = row["close"] >= row["open"]
+        candle_color = "#15966b" if up else "#d94b4b"
+        ax.vlines(i, row["low"], row["high"], color=candle_color, linewidth=1.35, zorder=2)
+        body_low = min(row["open"], row["close"])
+        body_h = max(abs(row["close"] - row["open"]), (row["high"] - row["low"]) * 0.008, 0.01)
+        ax.add_patch(Rectangle((i-width/2, body_low), width, body_h,
+                               facecolor=candle_color, edgecolor=candle_color,
+                               linewidth=0.8, zorder=3))
+
+    visible_count = 0
+    for n, flag in enumerate(flags, start=1):
+        pts = flag["points"]
+        if pts[-1]["idx"] < start or pts[0]["idx"] >= len(df):
+            continue
+        color = plt.cm.hsv((n * 0.61803398875) % 1.0)
+        xs = [p["idx"] - start for p in pts]
+        ys = [p["price"] for p in pts]
+        ax.plot(xs, ys, color=color, linewidth=3.0, marker="o",
+                markersize=8, markeredgecolor="white", markeredgewidth=1.2,
+                zorder=7, label=f"FLAG {n} {flag['type']}")
+        for label, x, y, p in zip(("A", "B", "C", "D"), xs, ys, pts):
+            ax.annotate(f"{n}{label}", (x, y),
+                        xytext=(0, 15 if p["kind"] == "L" else -22),
+                        textcoords="offset points", ha="center",
+                        va="bottom" if p["kind"] == "L" else "top",
+                        fontsize=10, fontweight="bold", color=color,
+                        bbox={"boxstyle": "round,pad=.22", "fc": "white",
+                              "ec": color, "lw": 1.2, "alpha": .96}, zorder=10)
+        if flag["type"] == "POSITIVE":
+            level = flag["level_86"]
+            x_b, x_c = xs[1], xs[2]
+            ax.hlines(level, x_b, x_c, color=color, linestyle="--",
+                      linewidth=2.2, zorder=6)
+            ax.annotate(f"{n} | 86% correction\n14% to waist | {level:.2f}",
+                        (x_c, level), xytext=(12, 0), textcoords="offset points",
+                        ha="left", va="center", fontsize=9, color=color,
+                        bbox={"boxstyle": "round,pad=.25", "fc": "white",
+                              "ec": color, "lw": 1.0, "alpha": .96}, zorder=11)
+        visible_count += 1
+
+    ax.set_title(
+        f"NDS M15 VALID FLAGS | {SYMBOL} | 3 LEGS BALANCED 0.86–1.14 | "
+        f"LAST {len(view)} CLOSED CANDLES", fontsize=18, fontweight="bold"
+    )
+    ax.set_ylabel("Price")
+    ax.set_xlabel("UTC time")
+    ticks = list(range(0, len(view), max(1, len(view)//12)))
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([view.loc[i, "time"].strftime("%m-%d %H:%M") for i in ticks],
+                       rotation=35, ha="right")
+    ax.grid(True, alpha=.18)
+    ax.margins(x=.025)
+    ax.text(0.01, 0.985,
+            f"Valid flags visible: {visible_count} | Positive: {sum(f['type']=='POSITIVE' for f in flags)}"
+            f" | Negative: {sum(f['type']=='NEGATIVE' for f in flags)}",
+            transform=ax.transAxes, ha="left", va="top", fontsize=11,
+            bbox={"boxstyle": "round,pad=.35", "fc": "white", "ec": "#555555", "alpha": .95})
+    if visible_count:
+        ax.legend(loc="upper right", fontsize=9, ncol=2)
+    fig.tight_layout()
+    fig.savefig(CHART_PATH, dpi=220, bbox_inches="tight", facecolor="white",
+                pil_kwargs={"compress_level": 1})
+    plt.close(fig)
+    return CHART_PATH
+
+
+def send_telegram(text):
+    if not TOKEN or not CHAT:
+        log.warning("Telegram secrets missing; report printed only.")
+        print(text)
+        return
+    response = SESSION.post(
+        f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+        data={"chat_id": CHAT, "text": text, "parse_mode": "HTML"},
+        timeout=30,
+    )
+    response.raise_for_status()
+    result = response.json()
+    if not result.get("ok"):
+        raise RuntimeError(f"Telegram sendMessage rejected: {result}")
+
+
+def send_photo(path, caption):
+    if not TOKEN or not CHAT:
+        log.warning("Telegram secrets missing; chart not sent.")
+        return
+    from PIL import Image
+    image = Image.open(path).convert("RGB")
+    image.thumbnail((6000, 3500), Image.Resampling.LANCZOS)
+    buffer = BytesIO()
+    image.save(buffer, format="JPEG", quality=91, optimize=True)
+    buffer.seek(0)
+    response = SESSION.post(
+        f"https://api.telegram.org/bot{TOKEN}/sendPhoto",
+        data={"chat_id": CHAT, "caption": caption[:1000]},
+        files={"photo": ("nds_m15_flags.jpg", buffer, "image/jpeg")},
+        timeout=60,
+    )
+    response.raise_for_status()
+    result = response.json()
+    if not result.get("ok"):
+        raise RuntimeError(f"Telegram sendPhoto rejected: {result}")
+
+
+def main():
+    log.info("NDS M15 FLAG MONITOR v%s starting | %s", VERSION, SYMBOL)
+    df = fetch_candles()
+    pivots = find_pivots(df)
+    flags = detect_flags(pivots)
+    chart = make_chart(df, flags)
+    positive = [f for f in flags if f["type"] == "POSITIVE"]
+    negative = [f for f in flags if f["type"] == "NEGATIVE"]
+    lines = [
+        f"📊 <b>NDS M15 FLAG MONITOR v{VERSION}</b>",
+        f"🪙 Symbol: <b>{SYMBOL}</b>",
+        f"🕒 Timeframe: <b>M15</b>",
+        f"🟢 Positive valid flags: <b>{len(positive)}</b>",
+        f"🔴 Negative valid flags: <b>{len(negative)}</b>",
+        "📏 Leg balance: every pair 0.86–1.14",
+        "📌 Positive flag: 86% correction level shown (14% remains to waist)",
+        "🚫 Invalid formations are not drawn.",
+        "🧪 Visual study only | No orders or trade execution",
+    ]
+    for idx, flag in enumerate(flags[-8:], start=max(1, len(flags)-7)):
+        pts = flag["points"]
+        lines.append(
+            f"\n<b>FLAG {idx} {flag['type']}</b> | "
+            f"A {pts[0]['price']:.2f} → B {pts[1]['price']:.2f} → "
+            f"C {pts[2]['price']:.2f} → D {pts[3]['price']:.2f} | "
+            f"leg ratio {flag['ratio_min']:.3f}–{flag['ratio_max']:.3f}"
+        )
+        if flag["type"] == "POSITIVE":
+            lines.append(f"86% correction: <b>{flag['level_86']:.2f}</b>")
+    report = "\n".join(lines)
+    print(report.replace("<b>", "").replace("</b>", ""), flush=True)
+    send_telegram(report)
+    send_photo(chart, f"NDS M15 VALID FLAGS | {SYMBOL} | positive {len(positive)} / negative {len(negative)}")
+    log.info("Completed: candles=%d pivots=%d flags=%d", len(df), len(pivots), len(flags))
+
+
+if __name__ == "__main__":
+    main()
