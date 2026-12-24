@@ -14,12 +14,12 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 SYMBOL = "PF_XAUUSD"
 TIMEFRAME = "15m"
 BAR_SECONDS = 900
 HISTORY = 700
-CHART_BARS = 240
+CHART_BARS = 700
 PIVOT_LEFT = 1
 PIVOT_RIGHT = 1
 MIN_PAIR_RATIO = 0.86
@@ -74,7 +74,7 @@ def fetch_candles():
 
 
 def find_pivots(df):
-    """Confirmed 1/1 wick pivots; equal plateaus resolve to their rightmost candle."""
+    """Confirmed 1/1 wick pivots, reduced to one clean alternating swing sequence."""
     highs = df["high"].to_numpy(float)
     lows = df["low"].to_numpy(float)
     times = pd.to_datetime(df["time"], utc=True)
@@ -83,20 +83,32 @@ def find_pivots(df):
     if positive.empty:
         return []
     expected = positive.mode().iloc[0]
-    pivots = []
+    raw = []
     for i in range(PIVOT_LEFT, len(df) - PIVOT_RIGHT):
         if times.iloc[i] - times.iloc[i-PIVOT_LEFT] != expected:
             continue
         if times.iloc[i+PIVOT_RIGHT] - times.iloc[i] != expected:
             continue
-        left_h, right_h = highs[i-PIVOT_LEFT:i], highs[i+1:i+PIVOT_RIGHT+1]
-        left_l, right_l = lows[i-PIVOT_LEFT:i], lows[i+1:i+PIVOT_RIGHT+1]
-        if highs[i] >= max(left_h) and highs[i] > max(right_h):
-            pivots.append({"idx": i, "kind": "H", "price": float(highs[i]), "time": df.loc[i, "time"]})
-        if lows[i] <= min(left_l) and lows[i] < min(right_l):
-            pivots.append({"idx": i, "kind": "L", "price": float(lows[i]), "time": df.loc[i, "time"]})
-    return sorted(pivots, key=lambda p: (p["idx"], 0 if p["kind"] == "L" else 1))
-
+        lh, rh = highs[i-PIVOT_LEFT:i], highs[i+1:i+PIVOT_RIGHT+1]
+        ll, rl = lows[i-PIVOT_LEFT:i], lows[i+1:i+PIVOT_RIGHT+1]
+        ih = highs[i] >= max(lh) and highs[i] > max(rh)
+        il = lows[i] <= min(ll) and lows[i] < min(rl)
+        if ih and il:
+            kind = "L" if df.loc[i, "close"] >= df.loc[i, "open"] else "H"
+            price = lows[i] if kind == "L" else highs[i]
+            raw.append({"idx": i, "kind": kind, "price": float(price), "time": df.loc[i, "time"]})
+        elif ih:
+            raw.append({"idx": i, "kind": "H", "price": float(highs[i]), "time": df.loc[i, "time"]})
+        elif il:
+            raw.append({"idx": i, "kind": "L", "price": float(lows[i]), "time": df.loc[i, "time"]})
+    clean = []
+    for point in raw:
+        if not clean or clean[-1]["kind"] != point["kind"]:
+            clean.append(point)
+        elif ((point["kind"] == "H" and point["price"] >= clean[-1]["price"]) or
+              (point["kind"] == "L" and point["price"] <= clean[-1]["price"])):
+            clean[-1] = point
+    return clean
 
 def valid_leg_balance(legs):
     sizes = [abs(float(x)) for x in legs]
@@ -110,55 +122,41 @@ def valid_leg_balance(legs):
 
 
 def detect_flags(pivots):
+    """Correction >= one-third of leg 1; leg 2 is 86%-114% of leg 1.
+    The 86% level is the opposite-direction target measured on leg 2."""
     flags = []
-    # Each candidate is four consecutive alternating confirmed pivots:
-    # positive L-H-L-H, negative H-L-H-L.
     for i in range(len(pivots) - 3):
-        p = pivots[i:i+4]
-        if len({x["idx"] for x in p}) != 4:
+        a, b, c, d = pivots[i:i+4]
+        pattern = a["kind"] + b["kind"] + c["kind"] + d["kind"]
+        if len({x["idx"] for x in (a, b, c, d)}) != 4:
             continue
-        kinds = "".join(x["kind"] for x in p)
-        if kinds == "LHLH":
-            a, b, c, d = p
-            legs = (b["price"] - a["price"],
-                    b["price"] - c["price"],
-                    d["price"] - c["price"])
-            if not (legs[0] > 0 and legs[1] > 0 and legs[2] > 0):
+        if pattern == "LHLH":
+            first = b["price"] - a["price"]
+            correction = b["price"] - c["price"]
+            second = d["price"] - c["price"]
+            if first <= DBL or correction < first / 3.0 or second <= DBL or c["price"] <= a["price"]:
                 continue
-            valid, ratios = valid_leg_balance(legs)
-            if not valid:
+            ratio = second / first
+            if MIN_PAIR_RATIO <= ratio <= MAX_PAIR_RATIO:
+                flags.append({"type":"POSITIVE", "points":[a,b,c,d], "first":first,
+                    "correction":correction, "second":second, "correction_pct":correction/first*100,
+                    "second_ratio":ratio, "target_86":d["price"] - 0.86*second})
+        elif pattern == "HLHL":
+            first = a["price"] - b["price"]
+            correction = c["price"] - b["price"]
+            second = c["price"] - d["price"]
+            if first <= DBL or correction < first / 3.0 or second <= DBL or c["price"] >= a["price"]:
                 continue
-            # 86% of the downward correction measured from B toward C.
-            # This leaves exactly 14% of the B-C distance to the flag waist C.
-            level_86 = b["price"] - 0.86 * (b["price"] - c["price"])
-            flags.append({
-                "type": "POSITIVE", "points": p, "legs": legs,
-                "ratio_min": ratios[0], "ratio_max": ratios[1],
-                "level_86": level_86,
-                "remaining_to_waist": c["price"] + 0.14 * (b["price"] - c["price"]),
-            })
-        elif kinds == "HLHL":
-            a, b, c, d = p
-            legs = (a["price"] - b["price"],
-                    c["price"] - b["price"],
-                    c["price"] - d["price"])
-            if not (legs[0] > 0 and legs[1] > 0 and legs[2] > 0):
-                continue
-            valid, ratios = valid_leg_balance(legs)
-            if not valid:
-                continue
-            flags.append({
-                "type": "NEGATIVE", "points": p, "legs": legs,
-                "ratio_min": ratios[0], "ratio_max": ratios[1],
-                "level_86": None, "remaining_to_waist": None,
-            })
-    # Deduplicate exact point sequences; retain chronological order.
+            ratio = second / first
+            if MIN_PAIR_RATIO <= ratio <= MAX_PAIR_RATIO:
+                flags.append({"type":"NEGATIVE", "points":[a,b,c,d], "first":first,
+                    "correction":correction, "second":second, "correction_pct":correction/first*100,
+                    "second_ratio":ratio, "target_86":d["price"] + 0.86*second})
     unique = {}
     for flag in flags:
         key = (flag["type"], tuple(x["idx"] for x in flag["points"]))
         unique[key] = flag
     return sorted(unique.values(), key=lambda f: f["points"][-1]["idx"])
-
 
 def make_chart(df, flags):
     start = max(0, len(df) - CHART_BARS)
@@ -194,16 +192,15 @@ def make_chart(df, flags):
                         fontsize=10, fontweight="bold", color=color,
                         bbox={"boxstyle": "round,pad=.22", "fc": "white",
                               "ec": color, "lw": 1.2, "alpha": .96}, zorder=10)
-        if flag["type"] == "POSITIVE":
-            level = flag["level_86"]
-            x_b, x_c = xs[1], xs[2]
-            ax.hlines(level, x_b, x_c, color=color, linestyle="--",
-                      linewidth=2.2, zorder=6)
-            ax.annotate(f"{n} | 86% correction\n14% to waist | {level:.2f}",
-                        (x_c, level), xytext=(12, 0), textcoords="offset points",
-                        ha="left", va="center", fontsize=9, color=color,
-                        bbox={"boxstyle": "round,pad=.25", "fc": "white",
-                              "ec": color, "lw": 1.0, "alpha": .96}, zorder=11)
+        target = flag["target_86"]
+        ax.hlines(target, xs[-1], min(len(view)-1, xs[-1] + 24),
+                  color=color, linestyle="--", linewidth=2.2, zorder=6)
+        direction = "SHORT target 86% of leg 2" if flag["type"] == "POSITIVE" else "LONG target 86% of leg 2"
+        ax.annotate(f"{n} | {direction}\n{target:.2f}", (xs[-1], target),
+                    xytext=(10, 0), textcoords="offset points", ha="left", va="center",
+                    fontsize=9, color=color,
+                    bbox={"boxstyle": "round,pad=.25", "fc": "white",
+                          "ec": color, "lw": 1.0, "alpha": .96}, zorder=11)
         visible_count += 1
 
     ax.set_title(
@@ -284,9 +281,10 @@ def main():
         f"🕒 Timeframe: <b>M15</b>",
         f"🟢 Positive valid flags: <b>{len(positive)}</b>",
         f"🔴 Negative valid flags: <b>{len(negative)}</b>",
-        "📏 Leg balance: every pair 0.86–1.14",
-        "📌 Positive flag: 86% correction level shown (14% remains to waist)",
-        "🚫 Invalid formations are not drawn.",
+        "📏 Correction >= 1/3 of leg 1; leg 2 must be 86%-114% of leg 1",
+        "🎯 Positive flag: SHORT target = 86% retracement of leg 2",
+        "🎯 Negative flag: LONG target = 86% retracement of leg 2",
+        f"🖼️ Chart: last {min(len(df), CHART_BARS)} closed M15 candles; all detected flags labeled.",
         "🧪 Visual study only | No orders or trade execution",
     ]
     for idx, flag in enumerate(flags[-8:], start=max(1, len(flags)-7)):
@@ -295,10 +293,13 @@ def main():
             f"\n<b>FLAG {idx} {flag['type']}</b> | "
             f"A {pts[0]['price']:.2f} → B {pts[1]['price']:.2f} → "
             f"C {pts[2]['price']:.2f} → D {pts[3]['price']:.2f} | "
-            f"leg ratio {flag['ratio_min']:.3f}–{flag['ratio_max']:.3f}"
+            f"correction {flag['correction_pct']:.1f}% of leg1 | "
+            f"leg2/leg1 {flag['second_ratio']:.3f}"
         )
-        if flag["type"] == "POSITIVE":
-            lines.append(f"86% correction: <b>{flag['level_86']:.2f}</b>")
+        lines.append(
+            f"{'SHORT' if flag['type']=='POSITIVE' else 'LONG'} target (86% leg2): "
+            f"<b>{flag['target_86']:.2f}</b>"
+        )
     report = "\n".join(lines)
     print(report.replace("<b>", "").replace("</b>", ""), flush=True)
     send_telegram(report)
