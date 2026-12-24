@@ -32,6 +32,7 @@ DBL = 1e-10
 CHART_DIR = Path("nds_m15_flag_charts")
 CHART_DIR.mkdir(exist_ok=True)
 CHART_PATH = CHART_DIR / "nds_m15_flags.png"
+DIAG_PATH = CHART_DIR / "nds_m15_flag_diagnostics.csv"
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN", "")
 CHAT = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_CHAT", "")
 
@@ -90,6 +91,92 @@ def add_atr(df):
                        min_periods=ATR_PERIOD).mean()
     return df
 
+
+
+def diagnose_candidates(pivots, df, out_path):
+    """Diagnostic-only enumeration. It never changes detect_flags() or trade rules."""
+    import csv
+    from collections import Counter
+    counts = Counter()
+    rows = []
+    atr = df["atr"].to_numpy(float)
+    max_gap = 12
+    refs = (3578.0, 3628.0, 3607.0, 3658.0)
+
+    def reject(stage, pts, extra=None):
+        counts[stage] += 1
+        prices = [float(p["price"]) for p in pts]
+        score = sum(abs(x-y) for x, y in zip(prices, refs))
+        rows.append({
+            "reject_reason": stage, "pattern": "".join(p["kind"] for p in pts),
+            "A_idx": pts[0]["idx"], "A_time": str(df.iloc[pts[0]["idx"]]["time"]),
+            "A": prices[0], "B_idx": pts[1]["idx"], "B_time": str(df.iloc[pts[1]["idx"]]["time"]),
+            "B": prices[1], "C_idx": pts[2]["idx"], "C_time": str(df.iloc[pts[2]["idx"]]["time"]),
+            "C": prices[2], "D_idx": pts[3]["idx"], "D_time": str(df.iloc[pts[3]["idx"]]["time"]),
+            "D": prices[3], "reference_distance": score,
+            **(extra or {})
+        })
+
+    for i, a in enumerate(pivots):
+        for j in range(i+1, min(len(pivots), i+max_gap+1)):
+            b = pivots[j]
+            for k in range(j+1, min(len(pivots), j+max_gap+1)):
+                c = pivots[k]
+                for l in range(k+1, min(len(pivots), k+max_gap+1)):
+                    d = pivots[l]
+                    pts = (a,b,c,d)
+                    if not (a["kind"] != b["kind"] and c["kind"] == a["kind"] and d["kind"] == b["kind"]):
+                        continue
+                    counts["ALTERNATING_4POINT_SEQUENCES"] += 1
+                    if d["idx"]-a["idx"] < MIN_PIVOT_SPAN_BARS:
+                        reject("POINT_SPAN_TOO_SHORT", pts); continue
+                    if any(p["idx"] >= len(atr) or pd.isna(atr[p["idx"]]) or atr[p["idx"]] <= DBL for p in pts):
+                        reject("ATR_UNAVAILABLE", pts); continue
+                    segment = pivots[i:l+1]
+                    if a["kind"] == "L":
+                        first=b["price"]-a["price"]; correction=b["price"]-c["price"]; second=d["price"]-c["price"]
+                        if not (a["price"] <= min(p["price"] for p in segment if p["kind"]=="L")+DBL):
+                            reject("A_NOT_DOMINANT_LOW",pts); continue
+                        if not (b["price"] >= max(p["price"] for p in segment if p["kind"]=="H")-DBL):
+                            reject("B_NOT_DOMINANT_HIGH",pts); continue
+                        if not (c["price"] <= min(p["price"] for p in segment[j-i:] if p["kind"]=="L")+DBL):
+                            reject("C_NOT_DOMINANT_LOW",pts); continue
+                        if not (d["price"] >= max(p["price"] for p in segment[k-i:] if p["kind"]=="H")-DBL):
+                            reject("D_NOT_DOMINANT_HIGH",pts); continue
+                        if c["price"] <= a["price"]:
+                            reject("CORRECTION_BROKE_A",pts); continue
+                    else:
+                        first=a["price"]-b["price"]; correction=c["price"]-b["price"]; second=c["price"]-d["price"]
+                        if not (a["price"] >= max(p["price"] for p in segment if p["kind"]=="H")-DBL):
+                            reject("A_NOT_DOMINANT_HIGH",pts); continue
+                        if not (b["price"] <= min(p["price"] for p in segment if p["kind"]=="L")+DBL):
+                            reject("B_NOT_DOMINANT_LOW",pts); continue
+                        if not (c["price"] >= max(p["price"] for p in segment[j-i:] if p["kind"]=="H")-DBL):
+                            reject("C_NOT_DOMINANT_HIGH",pts); continue
+                        if not (d["price"] <= min(p["price"] for p in segment[k-i:] if p["kind"]=="L")+DBL):
+                            reject("D_NOT_DOMINANT_LOW",pts); continue
+                        if c["price"] >= a["price"]:
+                            reject("CORRECTION_BROKE_A",pts); continue
+                    base=float(pd.Series(atr[a["idx"]:b["idx"]+1]).dropna().mean())
+                    if base <= DBL or first <= DBL or first/base < MIN_FIRST_LEG_ATR:
+                        reject("LEG1_BELOW_ATR_FILTER",pts,{"leg1":first,"leg1_atr":first/base if base>DBL else 0}); continue
+                    if correction < first/3.0:
+                        reject("CORRECTION_BELOW_33_PERCENT",pts,{"leg1":first,"correction":correction,"correction_pct":100*correction/first if first>DBL else 0}); continue
+                    if second <= DBL:
+                        reject("LEG2_NOT_POSITIVE",pts,{"leg1":first,"correction":correction,"leg2":second}); continue
+                    ratio=second/first
+                    if not MIN_PAIR_RATIO <= ratio <= MAX_PAIR_RATIO:
+                        reject("LEG2_RATIO_OUT_OF_RANGE",pts,{"leg1":first,"correction":correction,"leg2":second,"leg2_ratio":ratio}); continue
+                    counts["VALID_BY_RULES"] += 1
+                    reject("VALID_BY_RULES",pts,{"leg1":first,"correction":correction,"leg2":second,"correction_pct":100*correction/first,"leg2_ratio":ratio,"leg1_atr":first/base})
+
+    rows.sort(key=lambda r:r["reference_distance"])
+    fields = sorted({key for row in rows for key in row})
+    with open(out_path,"w",newline="",encoding="utf-8") as fh:
+        writer=csv.DictWriter(fh,fieldnames=fields); writer.writeheader(); writer.writerows(rows[:500])
+    summary = " | ".join(f"{k}={v}" for k,v in sorted(counts.items()))
+    nearest = rows[:5]
+    return summary, nearest, len(rows)
 
 def prune_nested_flags(flags):
     """Keep the strongest major structure when several flags overlap heavily."""
@@ -383,6 +470,7 @@ def main():
     df = add_atr(fetch_candles())
     pivots = find_pivots(df)
     flags = detect_flags(pivots, df)
+    diag_summary, nearest, diag_total = diagnose_candidates(pivots, df, DIAG_PATH)
     chart = make_chart(df, flags)
     positive = [f for f in flags if f["type"] == "POSITIVE"]
     negative = [f for f in flags if f["type"] == "NEGATIVE"]
@@ -391,6 +479,8 @@ def main():
         f"🪙 Symbol: <b>{SYMBOL}</b>",
         f"🕒 Timeframe: <b>M15</b>",
         f"🟢 Positive valid flags: <b>{len(positive)}</b>",
+        f"🔎 Diagnostic candidates: <b>{diag_total}</b>",
+        f"🧾 Rejection stages: {diag_summary}",
         f"🔴 Negative valid flags: <b>{len(negative)}</b>",
         "📏 Major structure: leg 1 >= 3 ATR; correction >= 1/3; leg 2 = 86%-114% of leg 1",
         "🎯 Positive flag: SHORT target = 86% retracement of leg 2",
@@ -414,6 +504,8 @@ def main():
         )
     report = "\n".join(lines)
     print(report.replace("<b>", "").replace("</b>", ""), flush=True)
+    print("DIAGNOSTIC SUMMARY:", diag_summary, flush=True)
+    print("NEAREST REFERENCE CANDIDATES:", nearest[:5], flush=True)
     send_telegram(report)
     send_photo(chart, f"NDS M15 LAST VALID FLAG | {SYMBOL} | positive {len(positive)} / negative {len(negative)}")
     log.info("Completed: candles=%d pivots=%d flags=%d", len(df), len(pivots), len(flags))
