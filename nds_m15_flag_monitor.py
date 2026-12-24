@@ -20,8 +20,11 @@ TIMEFRAME = "15m"
 BAR_SECONDS = 900
 HISTORY = 700
 CHART_BARS = 220
-PIVOT_LEFT = 1
-PIVOT_RIGHT = 1
+PIVOT_LEFT = 3
+PIVOT_RIGHT = 3
+ATR_PERIOD = 14
+MIN_FIRST_LEG_ATR = 3.0
+MIN_PIVOT_SPAN_BARS = 6
 MIN_PAIR_RATIO = 0.86
 MAX_PAIR_RATIO = 1.14
 DBL = 1e-10
@@ -73,6 +76,45 @@ def fetch_candles():
     return df.tail(HISTORY).reset_index(drop=True)
 
 
+
+def add_atr(df):
+    """Add Wilder-style ATR used to reject small, insignificant swings."""
+    prev_close = df["close"].shift(1)
+    tr = pd.concat([
+        df["high"] - df["low"],
+        (df["high"] - prev_close).abs(),
+        (df["low"] - prev_close).abs(),
+    ], axis=1).max(axis=1)
+    df = df.copy()
+    df["atr"] = tr.ewm(alpha=1.0 / ATR_PERIOD, adjust=False,
+                       min_periods=ATR_PERIOD).mean()
+    return df
+
+
+def prune_nested_flags(flags):
+    """Keep the strongest major structure when several flags overlap heavily."""
+    ranked = sorted(
+        flags,
+        key=lambda f: (f["first_atr"], f["first"], f["points"][-1]["idx"]-f["points"][0]["idx"]),
+        reverse=True,
+    )
+    selected = []
+    for candidate in ranked:
+        ca, cd = candidate["points"][0]["idx"], candidate["points"][-1]["idx"]
+        cspan = max(1, cd-ca)
+        nested = False
+        for kept in selected:
+            ka, kd = kept["points"][0]["idx"], kept["points"][-1]["idx"]
+            overlap = max(0, min(cd, kd)-max(ca, ka))
+            shorter = max(1, min(cspan, kd-ka))
+            if overlap / shorter >= 0.50:
+                nested = True
+                break
+        if not nested:
+            selected.append(candidate)
+    return sorted(selected, key=lambda f: f["points"][-1]["idx"])
+
+
 def find_pivots(df):
     """Confirmed 1/1 wick pivots, reduced to one clean alternating swing sequence."""
     highs = df["high"].to_numpy(float)
@@ -121,42 +163,55 @@ def valid_leg_balance(legs):
     return valid, (ratio_min, ratio_max)
 
 
-def detect_flags(pivots):
-    """Correction >= one-third of leg 1; leg 2 is 86%-114% of leg 1.
-    The 86% level is the opposite-direction target measured on leg 2."""
+def detect_flags(pivots, df):
+    """Find major A-B-C-D flags, not small nested pivot noise."""
     flags = []
+    atr = df["atr"].to_numpy(float)
     for i in range(len(pivots) - 3):
         a, b, c, d = pivots[i:i+4]
-        pattern = a["kind"] + b["kind"] + c["kind"] + d["kind"]
-        if len({x["idx"] for x in (a, b, c, d)}) != 4:
+        if d["idx"] - a["idx"] < MIN_PIVOT_SPAN_BARS:
             continue
+        if any(not (0 <= p["idx"] < len(atr)) or not pd.notna(atr[p["idx"]])
+               or atr[p["idx"]] <= DBL for p in (a, b, c, d)):
+            continue
+        pattern = a["kind"] + b["kind"] + c["kind"] + d["kind"]
         if pattern == "LHLH":
             first = b["price"] - a["price"]
             correction = b["price"] - c["price"]
             second = d["price"] - c["price"]
-            if first <= DBL or correction < first / 3.0 or second <= DBL or c["price"] <= a["price"]:
-                continue
-            ratio = second / first
-            if MIN_PAIR_RATIO <= ratio <= MAX_PAIR_RATIO:
-                flags.append({"type":"POSITIVE", "points":[a,b,c,d], "first":first,
-                    "correction":correction, "second":second, "correction_pct":correction/first*100,
-                    "second_ratio":ratio, "target_86":d["price"] - 0.86*second})
         elif pattern == "HLHL":
             first = a["price"] - b["price"]
             correction = c["price"] - b["price"]
             second = c["price"] - d["price"]
-            if first <= DBL or correction < first / 3.0 or second <= DBL or c["price"] >= a["price"]:
-                continue
-            ratio = second / first
-            if MIN_PAIR_RATIO <= ratio <= MAX_PAIR_RATIO:
-                flags.append({"type":"NEGATIVE", "points":[a,b,c,d], "first":first,
-                    "correction":correction, "second":second, "correction_pct":correction/first*100,
-                    "second_ratio":ratio, "target_86":d["price"] + 0.86*second})
+        else:
+            continue
+        base_atr = float(pd.Series(atr[a["idx"]:b["idx"]+1]).dropna().mean())
+        if base_atr <= DBL or first / base_atr < MIN_FIRST_LEG_ATR:
+            continue
+        if first <= DBL or correction < first / 3.0 or second <= DBL:
+            continue
+        if pattern == "LHLH" and c["price"] <= a["price"]:
+            continue
+        if pattern == "HLHL" and c["price"] >= a["price"]:
+            continue
+        ratio = second / first
+        if not MIN_PAIR_RATIO <= ratio <= MAX_PAIR_RATIO:
+            continue
+        if pattern == "LHLH":
+            flags.append({"type":"POSITIVE", "points":[a,b,c,d], "first":first,
+                "correction":correction, "second":second, "correction_pct":correction/first*100,
+                "second_ratio":ratio, "first_atr":first/base_atr,
+                "target_86":d["price"] - 0.86*second})
+        else:
+            flags.append({"type":"NEGATIVE", "points":[a,b,c,d], "first":first,
+                "correction":correction, "second":second, "correction_pct":correction/first*100,
+                "second_ratio":ratio, "first_atr":first/base_atr,
+                "target_86":d["price"] + 0.86*second})
     unique = {}
     for flag in flags:
         key = (flag["type"], tuple(x["idx"] for x in flag["points"]))
         unique[key] = flag
-    return sorted(unique.values(), key=lambda f: f["points"][-1]["idx"])
+    return prune_nested_flags(list(unique.values()))
 
 def make_chart(df, flags):
     latest_flag = max(flags, key=lambda f: f["points"][-1]["idx"]) if flags else None
@@ -221,7 +276,7 @@ def make_chart(df, flags):
         visible_count += 1
 
     ax.set_title(
-        f"NDS M15 LAST VALID FLAG | {SYMBOL} | CORRECTION >= 1/3 | LEG2/LEG1 0.86–1.14", fontsize=18, fontweight="bold"
+        f"NDS M15 MAJOR FLAG | {SYMBOL} | LEG1 >= {MIN_FIRST_LEG_ATR:.1f} ATR | LEG2/LEG1 0.86–1.14", fontsize=18, fontweight="bold"
     )
     ax.set_ylabel("Price")
     ax.set_xlabel("UTC time")
@@ -284,9 +339,9 @@ def send_photo(path, caption):
 
 def main():
     log.info("NDS M15 FLAG MONITOR v%s starting | %s", VERSION, SYMBOL)
-    df = fetch_candles()
+    df = add_atr(fetch_candles())
     pivots = find_pivots(df)
-    flags = detect_flags(pivots)
+    flags = detect_flags(pivots, df)
     chart = make_chart(df, flags)
     positive = [f for f in flags if f["type"] == "POSITIVE"]
     negative = [f for f in flags if f["type"] == "NEGATIVE"]
@@ -296,7 +351,7 @@ def main():
         f"🕒 Timeframe: <b>M15</b>",
         f"🟢 Positive valid flags: <b>{len(positive)}</b>",
         f"🔴 Negative valid flags: <b>{len(negative)}</b>",
-        "📏 Correction >= 1/3 of leg 1; leg 2 must be 86%-114% of leg 1",
+        "📏 Major structure: leg 1 >= 3 ATR; correction >= 1/3; leg 2 = 86%-114% of leg 1",
         "🎯 Positive flag: SHORT target = 86% retracement of leg 2",
         "🎯 Negative flag: LONG target = 86% retracement of leg 2",
         "🖼️ Chart: focused around the latest valid flag only; A-B-C-D is drawn with a curved line.",
@@ -310,7 +365,7 @@ def main():
             f"A {pts[0]['price']:.2f} → B {pts[1]['price']:.2f} → "
             f"C {pts[2]['price']:.2f} → D {pts[3]['price']:.2f} | "
             f"correction {flag['correction_pct']:.1f}% of leg1 | "
-            f"leg2/leg1 {flag['second_ratio']:.3f}"
+            f"leg2/leg1 {flag['second_ratio']:.3f} | leg1 size {flag['first_atr']:.2f} ATR"
         )
         lines.append(
             f"{'SHORT' if flag['type']=='POSITIVE' else 'LONG'} target (86% leg2): "
