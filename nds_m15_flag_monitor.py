@@ -204,7 +204,7 @@ def make_chart(df, flags):
         visible_count += 1
 
     ax.set_title(
-        f"NDS M15 VALID FLAGS | {SYMBOL} | 3 LEGS BALANCED 0.86–1.14 | "
+        f"NDS M15 VALID FLAGS | {SYMBOL} | CORRECTION >= 1/3 | LEG2/LEG1 0.86–1.14 | "
         f"LAST {len(view)} CLOSED CANDLES", fontsize=18, fontweight="bold"
     )
     ax.set_ylabel("Price")
