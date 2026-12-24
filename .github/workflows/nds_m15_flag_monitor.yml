@@ -1,5 +1,7 @@
 name: NDS M15 Flag Monitor
 on:
+  schedule:
+    - cron: "*/5 * * * *"
   workflow_dispatch:
 
 permissions:
