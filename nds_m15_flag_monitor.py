@@ -288,16 +288,13 @@ def detect_flags(pivots, df):
                         first = b["price"] - a["price"]
                         correction = b["price"] - c["price"]
                         second = d["price"] - c["price"]
-                        # A/B/C/D must be the dominant low/high/low/high in their swings.
-                        if not (a["price"] <= min(p["price"] for p in segment if p["kind"] == "L") + DBL):
-                            continue
-                        if not (b["price"] >= max(p["price"] for p in segment if p["kind"] == "H") - DBL):
+                        # Allow internal minor pivots; validate the main flag geometry.
+                        # C must hold above A and the second impulse must clear B.
+                        if c["price"] <= a["price"] or d["price"] <= b["price"]:
                             continue
                         if not (c["price"] <= min(p["price"] for p in segment[j-i:] if p["kind"] == "L") + DBL):
                             continue
                         if not (d["price"] >= max(p["price"] for p in segment[k-i:] if p["kind"] == "H") - DBL):
-                            continue
-                        if c["price"] <= a["price"]:
                             continue
                         target = d["price"] - 0.86 * second
                         flag_type = "POSITIVE"
@@ -306,15 +303,13 @@ def detect_flags(pivots, df):
                         first = a["price"] - b["price"]
                         correction = c["price"] - b["price"]
                         second = c["price"] - d["price"]
-                        if not (a["price"] >= max(p["price"] for p in segment if p["kind"] == "H") - DBL):
-                            continue
-                        if not (b["price"] <= min(p["price"] for p in segment if p["kind"] == "L") + DBL):
+                        # Allow internal minor pivots; validate the mirrored main geometry.
+                        # C must stay below A and the second impulse must break below B.
+                        if c["price"] >= a["price"] or d["price"] >= b["price"]:
                             continue
                         if not (c["price"] >= max(p["price"] for p in segment[j-i:] if p["kind"] == "H") - DBL):
                             continue
                         if not (d["price"] <= min(p["price"] for p in segment[k-i:] if p["kind"] == "L") + DBL):
-                            continue
-                        if c["price"] >= a["price"]:
                             continue
                         target = d["price"] + 0.86 * second
                         flag_type = "NEGATIVE"
