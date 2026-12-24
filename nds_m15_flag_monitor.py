@@ -135,28 +135,24 @@ def diagnose_candidates(pivots, df, out_path):
                     segment = pivots[i:l+1]
                     if a["kind"] == "L":
                         first=b["price"]-a["price"]; correction=b["price"]-c["price"]; second=d["price"]-c["price"]
-                        if not (a["price"] <= min(p["price"] for p in segment if p["kind"]=="L")+DBL):
-                            reject("A_NOT_DOMINANT_LOW",pts); continue
-                        if not (b["price"] >= max(p["price"] for p in segment if p["kind"]=="H")-DBL):
-                            reject("B_NOT_DOMINANT_HIGH",pts); continue
+                        if c["price"] <= a["price"]:
+                            reject("CORRECTION_BROKE_A",pts); continue
+                        if d["price"] <= b["price"]:
+                            reject("SECOND_LEG_DID_NOT_CLEAR_B",pts); continue
                         if not (c["price"] <= min(p["price"] for p in segment[j-i:] if p["kind"]=="L")+DBL):
                             reject("C_NOT_DOMINANT_LOW",pts); continue
                         if not (d["price"] >= max(p["price"] for p in segment[k-i:] if p["kind"]=="H")-DBL):
                             reject("D_NOT_DOMINANT_HIGH",pts); continue
-                        if c["price"] <= a["price"]:
-                            reject("CORRECTION_BROKE_A",pts); continue
                     else:
                         first=a["price"]-b["price"]; correction=c["price"]-b["price"]; second=c["price"]-d["price"]
-                        if not (a["price"] >= max(p["price"] for p in segment if p["kind"]=="H")-DBL):
-                            reject("A_NOT_DOMINANT_HIGH",pts); continue
-                        if not (b["price"] <= min(p["price"] for p in segment if p["kind"]=="L")+DBL):
-                            reject("B_NOT_DOMINANT_LOW",pts); continue
+                        if c["price"] >= a["price"]:
+                            reject("CORRECTION_BROKE_A",pts); continue
+                        if d["price"] >= b["price"]:
+                            reject("SECOND_LEG_DID_NOT_CLEAR_B",pts); continue
                         if not (c["price"] >= max(p["price"] for p in segment[j-i:] if p["kind"]=="H")-DBL):
                             reject("C_NOT_DOMINANT_HIGH",pts); continue
                         if not (d["price"] <= min(p["price"] for p in segment[k-i:] if p["kind"]=="L")+DBL):
                             reject("D_NOT_DOMINANT_LOW",pts); continue
-                        if c["price"] >= a["price"]:
-                            reject("CORRECTION_BROKE_A",pts); continue
                     base=float(pd.Series(atr[a["idx"]:b["idx"]+1]).dropna().mean())
                     if base <= DBL or first <= DBL or first/base < MIN_FIRST_LEG_ATR:
                         reject("LEG1_BELOW_ATR_FILTER",pts,{"leg1":first,"leg1_atr":first/base if base>DBL else 0}); continue
