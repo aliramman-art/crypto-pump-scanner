@@ -164,55 +164,96 @@ def valid_leg_balance(legs):
 
 
 def detect_flags(pivots, df):
-    """Find major A-B-C-D flags, not small nested pivot noise."""
+    """Detect major A-B-C-D flags while allowing minor pivots between main swing points."""
     flags = []
     atr = df["atr"].to_numpy(float)
-    for i in range(len(pivots) - 3):
-        a, b, c, d = pivots[i:i+4]
-        if d["idx"] - a["idx"] < MIN_PIVOT_SPAN_BARS:
-            continue
-        if any(not (0 <= p["idx"] < len(atr)) or not pd.notna(atr[p["idx"]])
-               or atr[p["idx"]] <= DBL for p in (a, b, c, d)):
-            continue
-        pattern = a["kind"] + b["kind"] + c["kind"] + d["kind"]
-        if pattern == "LHLH":
-            first = b["price"] - a["price"]
-            correction = b["price"] - c["price"]
-            second = d["price"] - c["price"]
-        elif pattern == "HLHL":
-            first = a["price"] - b["price"]
-            correction = c["price"] - b["price"]
-            second = c["price"] - d["price"]
-        else:
-            continue
-        base_atr = float(pd.Series(atr[a["idx"]:b["idx"]+1]).dropna().mean())
-        if base_atr <= DBL or first / base_atr < MIN_FIRST_LEG_ATR:
-            continue
-        if first <= DBL or correction < first / 3.0 or second <= DBL:
-            continue
-        if pattern == "LHLH" and c["price"] <= a["price"]:
-            continue
-        if pattern == "HLHL" and c["price"] >= a["price"]:
-            continue
-        ratio = second / first
-        if not MIN_PAIR_RATIO <= ratio <= MAX_PAIR_RATIO:
-            continue
-        if pattern == "LHLH":
-            flags.append({"type":"POSITIVE", "points":[a,b,c,d], "first":first,
-                "correction":correction, "second":second, "correction_pct":correction/first*100,
-                "second_ratio":ratio, "first_atr":first/base_atr,
-                "target_86":d["price"] - 0.86*second})
-        else:
-            flags.append({"type":"NEGATIVE", "points":[a,b,c,d], "first":first,
-                "correction":correction, "second":second, "correction_pct":correction/first*100,
-                "second_ratio":ratio, "first_atr":first/base_atr,
-                "target_86":d["price"] + 0.86*second})
+    max_pivot_gap = 12
+
+    def is_extreme(points, i, j, kind, want_high):
+        vals = [p["price"] for p in points[i:j+1] if p["kind"] == kind]
+        if not vals:
+            return False
+        target = points[i if want_high else j]["price"]
+        return target >= max(vals) - DBL if want_high else target <= min(vals) + DBL
+
+    for i, a in enumerate(pivots):
+        for j in range(i + 1, min(len(pivots), i + max_pivot_gap + 1)):
+            b = pivots[j]
+            if b["kind"] == a["kind"]:
+                continue
+            for k in range(j + 1, min(len(pivots), j + max_pivot_gap + 1)):
+                c = pivots[k]
+                if c["kind"] != a["kind"]:
+                    continue
+                for l in range(k + 1, min(len(pivots), k + max_pivot_gap + 1)):
+                    d = pivots[l]
+                    if d["kind"] != b["kind"]:
+                        continue
+                    if d["idx"] - a["idx"] < MIN_PIVOT_SPAN_BARS:
+                        continue
+                    if any(not (0 <= p["idx"] < len(atr)) or not pd.notna(atr[p["idx"]])
+                           or atr[p["idx"]] <= DBL for p in (a, b, c, d)):
+                        continue
+
+                    segment = pivots[i:l+1]
+                    if a["kind"] == "L":
+                        pattern = "LHLH"
+                        first = b["price"] - a["price"]
+                        correction = b["price"] - c["price"]
+                        second = d["price"] - c["price"]
+                        # A/B/C/D must be the dominant low/high/low/high in their swings.
+                        if not (a["price"] <= min(p["price"] for p in segment if p["kind"] == "L") + DBL):
+                            continue
+                        if not (b["price"] >= max(p["price"] for p in segment if p["kind"] == "H") - DBL):
+                            continue
+                        if not (c["price"] <= min(p["price"] for p in segment[j-i:] if p["kind"] == "L") + DBL):
+                            continue
+                        if not (d["price"] >= max(p["price"] for p in segment[k-i:] if p["kind"] == "H") - DBL):
+                            continue
+                        if c["price"] <= a["price"]:
+                            continue
+                        target = d["price"] - 0.86 * second
+                        flag_type = "POSITIVE"
+                    else:
+                        pattern = "HLHL"
+                        first = a["price"] - b["price"]
+                        correction = c["price"] - b["price"]
+                        second = c["price"] - d["price"]
+                        if not (a["price"] >= max(p["price"] for p in segment if p["kind"] == "H") - DBL):
+                            continue
+                        if not (b["price"] <= min(p["price"] for p in segment if p["kind"] == "L") + DBL):
+                            continue
+                        if not (c["price"] >= max(p["price"] for p in segment[j-i:] if p["kind"] == "H") - DBL):
+                            continue
+                        if not (d["price"] <= min(p["price"] for p in segment[k-i:] if p["kind"] == "L") + DBL):
+                            continue
+                        if c["price"] >= a["price"]:
+                            continue
+                        target = d["price"] + 0.86 * second
+                        flag_type = "NEGATIVE"
+
+                    base_atr = float(pd.Series(atr[a["idx"]:b["idx"]+1]).dropna().mean())
+                    if base_atr <= DBL or first <= DBL or first / base_atr < MIN_FIRST_LEG_ATR:
+                        continue
+                    if correction < first / 3.0 or second <= DBL:
+                        continue
+                    ratio = second / first
+                    if not MIN_PAIR_RATIO <= ratio <= MAX_PAIR_RATIO:
+                        continue
+
+                    flags.append({
+                        "type": flag_type, "points": [a, b, c, d],
+                        "first": first, "correction": correction, "second": second,
+                        "correction_pct": correction / first * 100,
+                        "second_ratio": ratio, "first_atr": first / base_atr,
+                        "target_86": target, "pivot_gap": (j-i, k-j, l-k),
+                    })
+
     unique = {}
     for flag in flags:
-        key = (flag["type"], tuple(x["idx"] for x in flag["points"]))
+        key = (flag["type"], tuple(p["idx"] for p in flag["points"]))
         unique[key] = flag
     return prune_nested_flags(list(unique.values()))
-
 def make_chart(df, flags):
     latest_flag = max(flags, key=lambda f: f["points"][-1]["idx"]) if flags else None
     if latest_flag:
