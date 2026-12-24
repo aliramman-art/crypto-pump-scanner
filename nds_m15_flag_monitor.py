@@ -41,10 +41,11 @@ SESSION = requests.Session()
 SESSION.headers["User-Agent"] = "NDS-M15-Flag-Monitor/1.0"
 
 
-def fetch_candles(symbol):
+def fetch_candles(symbol, timeframe=TIMEFRAME):
+    bar_seconds = {"15m": 900, "4h": 14400}[timeframe]
     now = int(datetime.now(timezone.utc).timestamp())
-    start = now - HISTORY * BAR_SECONDS
-    url = f"https://futures.kraken.com/api/charts/v1/trade/{symbol}/{TIMEFRAME}"
+    start = now - HISTORY * bar_seconds
+    url = f"https://futures.kraken.com/api/charts/v1/trade/{symbol}/{timeframe}"
     response = SESSION.get(
         url, params={"from": start, "to": now, "count": HISTORY}, timeout=30
     )
@@ -68,11 +69,11 @@ def fetch_candles(symbol):
     df = (pd.DataFrame(data).drop_duplicates("time").sort_values("time")
           .reset_index(drop=True))
     if df.empty:
-        raise RuntimeError(f"Kraken returned no {TIMEFRAME} candles for {symbol}")
+        raise RuntimeError(f"Kraken returned no {timeframe} candles for {symbol}")
     now_ts = pd.Timestamp.now(tz="UTC")
-    df = df[df["time"] + pd.Timedelta(seconds=BAR_SECONDS) <= now_ts].reset_index(drop=True)
+    df = df[df["time"] + pd.Timedelta(seconds=bar_seconds) <= now_ts].reset_index(drop=True)
     if len(df) < 20:
-        raise RuntimeError(f"Not enough closed M15 candles: {len(df)}")
+        raise RuntimeError(f"Not enough closed {timeframe} candles: {len(df)}")
     return df.tail(HISTORY).reset_index(drop=True)
 
 
@@ -378,7 +379,7 @@ def trade_levels(df, flag):
     stop = entry + risk if side == "SHORT" else entry - risk
     return {"side": side, "entry": entry, "target": target, "stop": stop, "risk": risk}
 
-def make_chart(df, flags, symbol):
+def make_chart(df, flags, symbol, timeframe):
     latest_flags = sorted(flags, key=lambda f: f["points"][-1]["idx"])[-3:]
     if latest_flags:
         first_idx = min(f["points"][0]["idx"] for f in latest_flags)
@@ -390,7 +391,7 @@ def make_chart(df, flags, symbol):
     else:
         end = len(df)
         start = max(0, end - CHART_BARS)
-    chart_path = CHART_DIR / f"nds_m15_flags_{symbol.lower()}.png"
+    chart_path = CHART_DIR / f"nds_{timeframe}_flags_{symbol.lower()}.png"
     view = df.iloc[start:end].reset_index(drop=True)
     fig, ax = plt.subplots(figsize=(25, 14), dpi=170)
     width = 0.68
@@ -451,7 +452,7 @@ def make_chart(df, flags, symbol):
         visible_count += 1
 
     ax.set_title(
-        f"NDS M15 MAJOR FLAGS (LAST 3) | {symbol} | LEG1 >= {MIN_FIRST_LEG_ATR:.1f} ATR | LEG2/LEG1 0.86–1.14", fontsize=18, fontweight="bold"
+        f"NDS {timeframe.upper()} MAJOR FLAGS (LAST 3) | {symbol} | LEG1 >= {MIN_FIRST_LEG_ATR:.1f} ATR | LEG2/LEG1 0.86–1.14", fontsize=18, fontweight="bold"
     )
     ax.set_ylabel("Price")
     ax.set_xlabel("UTC time")
@@ -490,7 +491,7 @@ def send_telegram(text):
         raise RuntimeError(f"Telegram sendMessage rejected: {result}")
 
 
-def send_photo(path, caption):
+def send_photo(path):
     if not TOKEN or not CHAT:
         log.warning("Telegram secrets missing; chart not sent.")
         return
@@ -502,7 +503,7 @@ def send_photo(path, caption):
     buffer.seek(0)
     response = SESSION.post(
         f"https://api.telegram.org/bot{TOKEN}/sendPhoto",
-        data={"chat_id": CHAT, "caption": caption[:1000]},
+        data={"chat_id": CHAT},
         files={"photo": ("nds_m15_flags.jpg", buffer, "image/jpeg")},
         timeout=60,
     )
@@ -513,75 +514,20 @@ def send_photo(path, caption):
 
 
 def main():
-    log.info("NDS M15 FLAG MONITOR v%s starting | %s", VERSION, ", ".join(SYMBOLS))
+    log.info("NDS FLAG CHARTS starting | symbols=%s | timeframes=M15,H4", ", ".join(SYMBOLS))
     for symbol in SYMBOLS:
-        try:
-            log.info("Scanning %s", symbol)
-            df = add_atr(fetch_candles(symbol))
-            pivots = find_pivots(df)
-            flags = detect_flags(pivots, df)
-            positive = [f for f in flags if f["type"] == "POSITIVE"]
-            negative = [f for f in flags if f["type"] == "NEGATIVE"]
-            latest_flags = sorted(flags, key=lambda f: f["points"][-1]["idx"])[-3:]
-            diag_summary, nearest, diag_total = ("gold-reference diagnostics only", [], 0)
-            if symbol == "PF_XAUUSD":
-                diag_summary, nearest, diag_total = diagnose_candidates(pivots, df, DIAG_PATH)
-            chart = make_chart(df, flags, symbol)
-            lines = [
-                f"📊 <b>NDS M15 FLAG MONITOR v{VERSION}</b>",
-                f"🪙 Symbol: <b>{symbol}</b>",
-                "🕒 Timeframe: <b>M15</b>",
-                f"🟢 Positive valid flags: <b>{len(positive)}</b>",
-                f"🔴 Negative valid flags: <b>{len(negative)}</b>",
-                f"🧭 Last valid flags displayed: <b>{len(latest_flags)}</b>",
-                "📏 Major structure: leg 1 >= 3 ATR; correction >= 1/3; leg 2 = 86%-114% of leg 1",
-                "🎯 Positive flag: SHORT target = 86% retracement of leg 2",
-                "🎯 Negative flag: LONG target = 86% retracement of leg 2",
-                "🖼️ Chart: last three valid flags, A-B-C-D curved lines.",
-                "🧪 Visual study only | No orders or trade execution",
-            ]
-            if symbol == "PF_XAUUSD":
-                lines.extend([
-                    f"🔎 Diagnostic candidates: <b>{diag_total}</b>",
-                    f"🧾 Rejection stages: {diag_summary}",
-                ])
-            for idx, flag in enumerate(latest_flags, start=1):
-                pts = flag["points"]
-                lines.append(
-                    f"\\n<b>FLAG {idx} {flag['type']}</b> | "
-                    f"A {pts[0]['price']:.2f} → B {pts[1]['price']:.2f} → "
-                    f"C {pts[2]['price']:.2f} → D {pts[3]['price']:.2f} | "
-                    f"correction {flag['correction_pct']:.1f}% of leg1 | "
-                    f"leg2/leg1 {flag['second_ratio']:.3f} | leg1 size {flag['first_atr']:.2f} ATR"
-                )
-                levels = trade_levels(df, flag)
-                if levels:
-                    lines.append(
-                        f"{levels['side']} | Entry: <b>{levels['entry']:.2f}</b> | "
-                        f"TP (86% retracement of leg 2): <b>{levels['target']:.2f}</b> | "
-                        f"SL (half TP distance): <b>{levels['stop']:.2f}</b>"
-                    )
-                else:
-                    lines.append(
-                        f"{'SHORT' if flag['type']=='POSITIVE' else 'LONG'} | "
-                        f"TP (86% retracement of leg 2): <b>{flag['target_86']:.2f}</b> | "
-                        "SL unavailable: entry candle missing or TP already passed."
-                    )
-            report = "\\n".join(lines)
-            print(report.replace("<b>", "").replace("</b>", ""), flush=True)
-            if symbol == "PF_XAUUSD":
-                print("DIAGNOSTIC SUMMARY:", diag_summary, flush=True)
-                print("NEAREST REFERENCE CANDIDATES:", nearest[:5], flush=True)
-            send_telegram(report)
-            send_photo(
-                chart,
-                f"NDS M15 LAST TWO FLAGS | {symbol} | positive {len(positive)} / negative {len(negative)}"
-            )
-            log.info("%s completed: candles=%d pivots=%d flags=%d",
-                     symbol, len(df), len(pivots), len(flags))
-        except Exception:
-            log.exception("Failed to scan %s", symbol)
-            send_telegram(f"⚠️ <b>NDS M15 FLAG MONITOR</b> | {symbol} scan failed. Check GitHub Actions logs.")
+        for timeframe in ("15m", "4h"):
+            try:
+                log.info("Building %s %s chart", symbol, timeframe.upper())
+                df = add_atr(fetch_candles(symbol, timeframe))
+                pivots = find_pivots(df)
+                flags = detect_flags(pivots, df)
+                chart = make_chart(df, flags, symbol, timeframe)
+                send_photo(chart)
+                log.info("%s %s chart completed", symbol, timeframe.upper())
+            except Exception:
+                log.exception("Failed to build %s %s chart", symbol, timeframe.upper())
+
 
 if __name__ == "__main__":
     main()
