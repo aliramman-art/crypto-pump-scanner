@@ -9,7 +9,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 SYMBOL = "PF_XBTUSD"
 INTERVAL = "5m"
 CANDLE_COUNT = 1000
@@ -28,7 +28,7 @@ BASE = "https://futures.kraken.com/api/charts/v1/trade"
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "NDS-BTC-M5-F1-F2/1.0", "Accept": "application/json"})
 
-NAMES = ["START", "N1", "S1", "F1", "S2", "N2", "S3", "F2", "S4", "F3"]
+NAMES = ["START", "F1", "PULLBACK_1", "F2", "PULLBACK_2", "3"]
 
 
 def utc_now():
@@ -127,55 +127,42 @@ def start_is_extreme(rows, idx, kind):
 
 
 def detect(rows):
+    """Illustrated bullish staircase: START, F1, pullback 1, F2,
+    pullback 2, major high 3. No equal-leg-size filter is applied."""
     ps = pivots(rows)
-    found = []
-    patterns = {
-        "SHORT": ["L", "H", "L", "H", "L", "H", "L", "H", "L", "H"],
-        "LONG":  ["H", "L", "H", "L", "H", "L", "H", "L", "H", "L"],
-    }
-    for i in range(len(ps) - 9):
-        seq = ps[i:i+10]
-        direction = next((d for d, types in patterns.items() if [p["type"] for p in seq] == types), None)
-        if not direction:
+    highs = [i for i, p in enumerate(ps) if p["type"] == "H"]
+    candidates = []
+    for k in range(len(highs) - 2):
+        i1, i2, i3 = highs[k:k+3]
+        f1, f2, top3 = ps[i1], ps[i2], ps[i3]
+        lows1 = [p for p in ps[i1+1:i2] if p["type"] == "L"]
+        lows2 = [p for p in ps[i2+1:i3] if p["type"] == "L"]
+        starts = [p for p in ps[:i1] if p["type"] == "L"]
+        if not lows1 or not lows2 or not starts:
             continue
-        if any(b["idx"] - a["idx"] < MIN_NODE_SPACING for a, b in zip(seq, seq[1:])):
+        start, pb1, pb2 = starts[-1], lows1[-1], lows2[-1]
+        if not (start["price"] < f1["price"] < f2["price"] < top3["price"]):
             continue
-        start, n1, s1, f1, s2, n2, s3, f2, s4, f3 = seq
-        short = direction == "SHORT"
-        if not start_is_extreme(rows, start["idx"], "L" if short else "H"):
+        if not (start["price"] < pb1["price"] < pb2["price"]):
             continue
-        if short:
-            geometry = (start["price"] < n1["price"] and f1["price"] > n1["price"]
-                        and s2["price"] < s1["price"] and f2["price"] > f1["price"]
-                        and s4["price"] < s3["price"] and f3["price"] > start["price"])
-            legs = [f1["price"] - start["price"], f2["price"] - s2["price"], f3["price"] - s4["price"]]
-            origins = [start["price"], s2["price"], s4["price"]]
-        else:
-            geometry = (start["price"] > n1["price"] and f1["price"] < n1["price"]
-                        and s2["price"] > s1["price"] and f2["price"] < f1["price"]
-                        and s4["price"] > s3["price"] and f3["price"] < start["price"])
-            legs = [start["price"] - f1["price"], s2["price"] - f2["price"], s4["price"] - f3["price"]]
-            origins = [start["price"], s2["price"], s4["price"]]
-        if not geometry or min(legs) <= 0:
+        if not (start["idx"] < f1["idx"] < pb1["idx"] < f2["idx"] < pb2["idx"] < top3["idx"]):
             continue
-        smallest, largest = min(legs), max(legs)
-        diff = (largest - smallest) / smallest * 100
-        if diff >= LEG_TOLERANCE_PCT:
-            continue
-        if any((leg / origin * 100) < MIN_LEG_PCT for leg, origin in zip(legs, origins) if origin > 0):
-            continue
-        confirm_idx = f3["idx"] + PIVOT_RIGHT
+        confirm_idx = top3["idx"] + PIVOT_RIGHT
         if confirm_idx >= len(rows):
             continue
         confirmed_at = rows[confirm_idx]["time"] + timedelta(minutes=5)
         if (utc_now() - confirmed_at).total_seconds() > MAX_STRUCTURE_AGE_HOURS * 3600:
             continue
-        pattern = {name.lower(): node for name, node in zip(NAMES, seq)}
-        pattern.update({"direction": direction, "final": f3, "legs": legs, "leg_diff_pct": diff, "confirmed_at": confirmed_at})
-        found.append(pattern)
-    # Return the newest complete structure only, regardless of direction.
-    found.sort(key=lambda p: p["f3"]["time"], reverse=True)
-    return found[0] if found else None
+        candidates.append({
+            "direction": "BULLISH", "start": start, "f1": f1,
+            "pullback_1": pb1, "f2": f2, "pullback_2": pb2,
+            "three": top3, "confirmed_at": confirmed_at,
+            "levels": [pb1["price"], pb2["price"], start["price"]],
+        })
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: p["three"]["time"], reverse=True)
+    return candidates[0]
 
 
 def fmt_price(x):
@@ -184,12 +171,12 @@ def fmt_price(x):
 
 def draw_chart(pattern, rows):
     Path(CHART_DIR).mkdir(parents=True, exist_ok=True)
-    start_idx, end_idx = pattern["start"]["idx"], pattern["f3"]["idx"]
-    left = max(0, start_idx - 25)
-    right = min(len(rows), max(end_idx + 30, start_idx + 120))
+    nodes = [("START", pattern["start"]), ("F1", pattern["f1"]),
+             ("1", pattern["pullback_1"]), ("F2", pattern["f2"]),
+             ("2", pattern["pullback_2"]), ("3", pattern["three"])]
+    left = max(0, pattern["start"]["idx"] - 30)
+    right = min(len(rows), max(pattern["three"]["idx"] + 45, pattern["start"]["idx"] + 140))
     view = rows[left:right]
-    if len(view) < 10:
-        raise RuntimeError("Not enough candles around the detected structure")
     fig, ax = plt.subplots(figsize=(16, 9))
     for x, c in enumerate(view):
         color = "#16865b" if c["close"] >= c["open"] else "#d34b4b"
@@ -197,25 +184,25 @@ def draw_chart(pattern, rows):
         body_y = min(c["open"], c["close"])
         body_h = max(abs(c["close"] - c["open"]), abs(c["close"]) * 0.000015)
         ax.add_patch(Rectangle((x-0.32, body_y), 0.64, body_h, facecolor=color, edgecolor=color, alpha=0.8, zorder=3))
-    coords = []
-    for name in NAMES:
-        node = pattern[name.lower()]
-        x = node["idx"] - left
-        coords.append((x, node["price"]))
-    ax.plot([x for x, _ in coords], [y for _, y in coords], color="#5b63c8", linewidth=1.8, alpha=0.85, zorder=4)
-    for name, (x, y) in zip(NAMES, coords):
+    coords = [(n["idx"]-left, n["price"]) for _, n in nodes]
+    ax.plot([x for x, _ in coords], [y for _, y in coords], color="#16865b", linewidth=2.0, zorder=4)
+    for (name, node), (x, y) in zip(nodes, coords):
         ax.scatter([x], [y], s=85, zorder=6, edgecolors="white", linewidths=0.8)
-        offset = 18 if name in ("START", "S1", "S2", "S3", "S4") else -34
-        if pattern["direction"] == "LONG":
-            offset = -offset
-        ax.annotate(f"{name}\n{fmt_price(y)}", (x, y), xytext=(0, offset), textcoords="offset points",
+        offset = 20 if name in ("START", "1", "2") else -30
+        ax.annotate(f"{name}\\n{fmt_price(y)}", (x, y), xytext=(0, offset), textcoords="offset points",
                     ha="center", va="center", fontsize=9, fontweight="bold",
-                    bbox={"boxstyle": "round,pad=0.25", "fc": "white", "ec": "#777777", "alpha": 0.9})
-    ax.set_title(f"NDS BTC M5 | Latest confirmed F1/F2 structure | {pattern['direction']}", fontsize=15, weight="bold")
+                    bbox={"boxstyle":"round,pad=0.25","fc":"white","ec":"#777777","alpha":0.92})
+    # Three projected correction depths, not confirmed pivots.
+    level_colors = ["#b44b58", "#3567a8", "#57427f"]
+    x0, x1 = pattern["three"]["idx"] - left, len(view) - 1
+    for j, (level, color) in enumerate(zip(pattern["levels"], level_colors), start=1):
+        ax.hlines(level, x0, x1, colors=color, linestyles=(0, (5, 4)), linewidth=1.4, alpha=0.9)
+        ax.text(min(x0+4, x1-2), level, f"3? level {j}  {fmt_price(level)}", color=color, fontsize=8, va="bottom")
+    ax.set_title("NDS BTC M5 | Rising F1-F2-3 structure + 3 correction levels", fontsize=14, weight="bold")
     ax.set_xlabel("Closed 5-minute candles")
     ax.set_ylabel("BTC price")
     ax.grid(True, alpha=0.22)
-    ax.margins(x=0.06, y=0.18)
+    ax.margins(x=0.05, y=0.16)
     fig.tight_layout()
     out = os.path.join(CHART_DIR, f"BTC_M5_NDS_F1_F2_{int(time.time())}.png")
     fig.savefig(out, dpi=180, bbox_inches="tight")
@@ -254,17 +241,21 @@ def main():
     print(f"BTC_M5_CLOSED_CANDLES={len(rows)}")
     pattern = detect(rows)
     if not pattern:
-        send_text("NDS BTC M5 | ساختار کامل و تأییدشده دارای F1 و F2 در بازه بررسی پیدا نشد.")
-        print("NO_COMPLETE_F1_F2_STRUCTURE")
+        send_text("NDS BTC M5 | ساختار صعودی مرحله‌ای F1 → 1 → F2 → 2 → 3 در کندل‌های بسته‌شده پیدا نشد.")
+        print("NO_BULLISH_F1_F2_3_STRUCTURE")
         return
     path = draw_chart(pattern, rows)
-    nodes = " | ".join(f"{n} {fmt_price(pattern[n.lower()]['price'])}" for n in NAMES)
-    caption = (f"NDS BTC M5 | آخرین ساختار کامل {pattern['direction']}\n"
-               f"{nodes}\n"
-               f"Legs START→F1 / S2→F2 / S4→F3: {' / '.join(fmt_price(x) for x in pattern['legs'])}\n"
-               f"اختلاف اندازه سه لگ: {pattern['leg_diff_pct']:.2f}% | تأیید: {pattern['confirmed_at'].isoformat()}")
+    labels = [("START", pattern["start"]), ("F1", pattern["f1"]),
+              ("1", pattern["pullback_1"]), ("F2", pattern["f2"]),
+              ("2", pattern["pullback_2"]), ("3", pattern["three"])]
+    nodes = " | ".join(f"{n} {fmt_price(p['price'])}" for n, p in labels)
+    levels = " / ".join(fmt_price(x) for x in pattern["levels"])
+    caption = (f"NDS BTC M5 | ساختار صعودی مرحله‌ای\\n{nodes}\\n"
+               f"سه سطح احتمالی اصلاح برای نود 3: {levels}\\n"
+               f"تأیید نود 3: {pattern['confirmed_at'].isoformat()}\\n"
+               "سطوح اصلاح، سناریوهای احتمالی‌اند و هنوز نود تأییدشده محسوب نمی‌شوند.")
     sent = send_photo(path, caption)
-    print(f"STRUCTURE_FOUND direction={pattern['direction']} f1={pattern['f1']['price']} f2={pattern['f2']['price']} f3={pattern['f3']['price']} telegram_sent={sent}")
+    print(f"STRUCTURE_FOUND F1={pattern['f1']['price']} F2={pattern['f2']['price']} THREE={pattern['three']['price']} telegram_sent={sent}")
 
 
 if __name__ == "__main__":
