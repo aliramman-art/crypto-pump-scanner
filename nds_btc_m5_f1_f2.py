@@ -157,11 +157,15 @@ def detect(rows, timeframe_minutes):
     # Bullish: START low, F1 high, pullback low 1, F2 higher high,
     # pullback low 2 below low 1, then higher high 3.
     for f1 in highs:
-        starts = [p for p in lows if p["idx"] < f1["idx"]]
-        if not starts:
+        # START is the actual candle low, not merely the lowest confirmed pivot.
+        # Bound the search to the maximum allowed structure age before F1.
+        lookback = max(1, int(MAX_STRUCTURE_AGE_HOURS * 60 / timeframe_minutes))
+        start_left = max(0, f1["idx"] - lookback)
+        if start_left >= f1["idx"]:
             continue
-        # START must be the lowest low before F1, not merely the nearest pivot.
-        start = min(starts, key=lambda p: p["price"])
+        start_idx = min(range(start_left, f1["idx"]), key=lambda i: rows[i]["low"])
+        start = {"idx": start_idx, "time": rows[start_idx]["time"],
+                 "price": rows[start_idx]["low"], "type": "L"}
         for f2 in highs:
             if f2["idx"] <= f1["idx"] or f2["price"] <= f1["price"]:
                 continue
@@ -213,11 +217,14 @@ def detect(rows, timeframe_minutes):
     # Bearish mirror: START high, F1 low, pullback high 1, F2 lower low,
     # pullback high 2 above high 1, then lower low 3.
     for f1 in lows:
-        starts = [p for p in highs if p["idx"] < f1["idx"]]
-        if not starts:
+        # Bearish START is the actual candle high, mirrored from bullish logic.
+        lookback = max(1, int(MAX_STRUCTURE_AGE_HOURS * 60 / timeframe_minutes))
+        start_left = max(0, f1["idx"] - lookback)
+        if start_left >= f1["idx"]:
             continue
-        # Bearish mirror: START is the highest high before F1.
-        start = max(starts, key=lambda p: p["price"])
+        start_idx = max(range(start_left, f1["idx"]), key=lambda i: rows[i]["high"])
+        start = {"idx": start_idx, "time": rows[start_idx]["time"],
+                 "price": rows[start_idx]["high"], "type": "H"}
         for f2 in lows:
             if f2["idx"] <= f1["idx"] or f2["price"] >= f1["price"]:
                 continue
