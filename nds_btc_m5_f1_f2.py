@@ -12,7 +12,7 @@ from matplotlib.path import Path as MplPath
 
 VERSION = "5.0.0"
 SYMBOL = "PF_XBTUSD"
-TIMEFRAMES = [("5m", 5, "M5"), ("15m", 15, "M15")]
+TIMEFRAMES = [("5m", 5, "M5"), ("4h", 240, "H4")]
 CANDLE_COUNT = 1000
 PIVOT_LEFT = 2
 PIVOT_RIGHT = 2
@@ -151,6 +151,7 @@ def detect(rows, timeframe_minutes):
     """
     ps = pivots(rows)
     candidates = []
+    min_node_spacing = MIN_NODE_SPACING if timeframe_minutes <= 15 else 1
     highs = [p for p in ps if p["type"] == "H"]
     lows = [p for p in ps if p["type"] == "L"]
 
@@ -192,7 +193,7 @@ def detect(rows, timeframe_minutes):
                         # Reject micro-structures: every main impulse leg must move
                         # at least MIN_LEG_PCT percent, and pivots need real spacing.
                         main_nodes = [start, f1, one, f2, two, three]
-                        if any(main_nodes[k+1]["idx"] - main_nodes[k]["idx"] < MIN_NODE_SPACING for k in range(len(main_nodes)-1)):
+                        if any(main_nodes[k+1]["idx"] - main_nodes[k]["idx"] < min_node_spacing for k in range(len(main_nodes)-1)):
                             continue
                         impulse_pcts = [
                             (f1["price"] - start["price"]) / start["price"] * 100,
@@ -371,7 +372,7 @@ def send_text(message):
 def main():
     for interval, timeframe_minutes, timeframe_label in TIMEFRAMES:
         rows = fetch_candles(interval, timeframe_minutes)
-        print(f"BTC_{timeframe_label}_CLOSED_CANDLES={len(rows)} MIN_IMPULSE_LEG_PCT={MIN_LEG_PCT} MIN_NODE_SPACING={MIN_NODE_SPACING}")
+        print(f"BTC_{timeframe_label}_CLOSED_CANDLES={len(rows)} MIN_IMPULSE_LEG_PCT={MIN_LEG_PCT} MIN_NODE_SPACING={MIN_NODE_SPACING if timeframe_minutes <= 15 else 1}")
         pattern = detect(rows, timeframe_minutes)
         if not pattern:
             send_text(f"NDS BTC {timeframe_label} | ساختار کامل صعودی یا نزولی F1 → نودهای باز 1/2 → F2 → 3 پیدا نشد.")
