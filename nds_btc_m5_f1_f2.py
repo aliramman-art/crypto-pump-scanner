@@ -144,93 +144,86 @@ def pullback_pairs(segment, kind, direction):
 
 
 def detect(rows, timeframe_minutes):
-    """Detect bullish/bearish F1 -> (1,2) pairs -> F2 -> (1,2) pairs -> 3."""
+    """Detect START -> F1 -> 1 -> F2 -> 2 -> 3.
+    Bullish: 1 and 2 are both lows; 1 is before F2, 2 is after F2,
+    and low(2) < low(1). Bearish is the exact mirror using two highs.
+    """
     ps = pivots(rows)
     candidates = []
-    high_positions = [i for i, p in enumerate(ps) if p["type"] == "H"]
-    low_positions = [i for i, p in enumerate(ps) if p["type"] == "L"]
+    highs = [p for p in ps if p["type"] == "H"]
+    lows = [p for p in ps if p["type"] == "L"]
 
-    # Bullish: START low, F1 high, each 2 is below its paired 1,
-    # F2 high, another 1/2 pair sequence, then higher high 3.
-    for a_idx in range(len(high_positions)):
-        i1 = high_positions[a_idx]
-        f1 = ps[i1]
-        starts = [p for p in ps[:i1] if p["type"] == "L"]
+    # Bullish: START low, F1 high, pullback low 1, F2 higher high,
+    # pullback low 2 below low 1, then higher high 3.
+    for f1 in highs:
+        starts = [p for p in lows if p["idx"] < f1["idx"]]
         if not starts:
             continue
         start = starts[-1]
-        for b_idx in range(a_idx + 1, len(high_positions) - 1):
-            i2 = high_positions[b_idx]
-            f2 = ps[i2]
-            first_pairs = pullback_pairs(ps[i1+1:i2], "L", "BULLISH")
-            if not first_pairs:
+        for f2 in highs:
+            if f2["idx"] <= f1["idx"] or f2["price"] <= f1["price"]:
                 continue
-            if not (start["price"] < f1["price"] < f2["price"]):
+            ones = [p for p in lows if f1["idx"] < p["idx"] < f2["idx"]]
+            if not ones:
                 continue
-            for c_idx in range(b_idx + 1, len(high_positions)):
-                i3 = high_positions[c_idx]
-                three = ps[i3]
-                second_pairs = pullback_pairs(ps[i2+1:i3], "L", "BULLISH")
-                if not second_pairs or not (f2["price"] < three["price"]):
+            for three in highs:
+                if three["idx"] <= f2["idx"] or three["price"] <= f2["price"]:
                     continue
-                all_pairs = first_pairs + second_pairs
-                all_lows = [pair[k] for pair in all_pairs for k in ("one", "two")]
-                if any(p["price"] <= start["price"] for p in all_lows):
-                    continue
-                confirm_idx = three["idx"] + PIVOT_RIGHT
-                if confirm_idx >= len(rows):
-                    continue
-                confirmed_at = rows[confirm_idx]["time"] + timedelta(minutes=timeframe_minutes)
-                if (utc_now() - confirmed_at).total_seconds() > MAX_STRUCTURE_AGE_HOURS * 3600:
-                    continue
-                candidates.append({
-                    "direction": "BULLISH", "start": start, "f1": f1,
-                    "pairs_before_f2": first_pairs, "f2": f2,
-                    "pairs_after_f2": second_pairs, "three": three,
-                    "confirmed_at": confirmed_at,
-                    "levels": [all_pairs[0]["one"]["price"], all_pairs[-1]["two"]["price"], start["price"]],
-                })
+                twos = [p for p in lows if f2["idx"] < p["idx"] < three["idx"]]
+                for one in ones:
+                    for two in twos:
+                        if two["price"] >= one["price"]:
+                            continue
+                        if start["price"] >= min(one["price"], two["price"]):
+                            continue
+                        confirm_idx = three["idx"] + PIVOT_RIGHT
+                        if confirm_idx >= len(rows):
+                            continue
+                        confirmed_at = rows[confirm_idx]["time"] + timedelta(minutes=timeframe_minutes)
+                        if (utc_now() - confirmed_at).total_seconds() > MAX_STRUCTURE_AGE_HOURS * 3600:
+                            continue
+                        candidates.append({
+                            "direction": "BULLISH", "start": start, "f1": f1,
+                            "pullback_one": one, "f2": f2, "pullback_two": two,
+                            "three": three, "confirmed_at": confirmed_at,
+                            "levels": [one["price"], two["price"], start["price"]],
+                        })
 
-    # Bearish mirror: START high, F1 low, each 2 is above its paired 1,
-    # F2 low, another 1/2 pair sequence, then lower low 3.
-    for a_idx in range(len(low_positions)):
-        i1 = low_positions[a_idx]
-        f1 = ps[i1]
-        starts = [p for p in ps[:i1] if p["type"] == "H"]
+    # Bearish mirror: START high, F1 low, pullback high 1, F2 lower low,
+    # pullback high 2 above high 1, then lower low 3.
+    for f1 in lows:
+        starts = [p for p in highs if p["idx"] < f1["idx"]]
         if not starts:
             continue
         start = starts[-1]
-        for b_idx in range(a_idx + 1, len(low_positions) - 1):
-            i2 = low_positions[b_idx]
-            f2 = ps[i2]
-            first_pairs = pullback_pairs(ps[i1+1:i2], "H", "BEARISH")
-            if not first_pairs:
+        for f2 in lows:
+            if f2["idx"] <= f1["idx"] or f2["price"] >= f1["price"]:
                 continue
-            if not (start["price"] > f1["price"] > f2["price"]):
+            ones = [p for p in highs if f1["idx"] < p["idx"] < f2["idx"]]
+            if not ones:
                 continue
-            for c_idx in range(b_idx + 1, len(low_positions)):
-                i3 = low_positions[c_idx]
-                three = ps[i3]
-                second_pairs = pullback_pairs(ps[i2+1:i3], "H", "BEARISH")
-                if not second_pairs or not (f2["price"] > three["price"]):
+            for three in lows:
+                if three["idx"] <= f2["idx"] or three["price"] >= f2["price"]:
                     continue
-                all_pairs = first_pairs + second_pairs
-                all_highs = [pair[k] for pair in all_pairs for k in ("one", "two")]
-                if any(p["price"] >= start["price"] for p in all_highs):
-                    continue
-                confirm_idx = three["idx"] + PIVOT_RIGHT
-                if confirm_idx >= len(rows):
-                    continue
-                confirmed_at = rows[confirm_idx]["time"] + timedelta(minutes=timeframe_minutes)
-                if (utc_now() - confirmed_at).total_seconds() > MAX_STRUCTURE_AGE_HOURS * 3600:
-                    continue
-                candidates.append({
-                    "direction": "BEARISH", "start": start, "f1": f1,
-                    "pairs_before_f2": first_pairs, "f2": f2,
-                    "pairs_after_f2": second_pairs, "three": three,
-                    "confirmed_at": confirmed_at,
-                    "levels": [all_pairs[0]["one"]["price"], all_pairs[-1]["two"]["price"], start["price"]],
-                })
+                twos = [p for p in highs if f2["idx"] < p["idx"] < three["idx"]]
+                for one in ones:
+                    for two in twos:
+                        if two["price"] <= one["price"]:
+                            continue
+                        if start["price"] <= max(one["price"], two["price"]):
+                            continue
+                        confirm_idx = three["idx"] + PIVOT_RIGHT
+                        if confirm_idx >= len(rows):
+                            continue
+                        confirmed_at = rows[confirm_idx]["time"] + timedelta(minutes=timeframe_minutes)
+                        if (utc_now() - confirmed_at).total_seconds() > MAX_STRUCTURE_AGE_HOURS * 3600:
+                            continue
+                        candidates.append({
+                            "direction": "BEARISH", "start": start, "f1": f1,
+                            "pullback_one": one, "f2": f2, "pullback_two": two,
+                            "three": three, "confirmed_at": confirmed_at,
+                            "levels": [one["price"], two["price"], start["price"]],
+                        })
 
     if not candidates:
         return None
@@ -239,15 +232,14 @@ def detect(rows, timeframe_minutes):
 
 
 def pattern_nodes(pattern):
-    nodes = [("START", pattern["start"]), ("F1", pattern["f1"])]
-    for pair in pattern["pairs_before_f2"]:
-        nodes.extend([("1", pair["one"]), ("2", pair["two"])])
-    nodes.append(("F2", pattern["f2"]))
-    for pair in pattern["pairs_after_f2"]:
-        nodes.extend([("1", pair["one"]), ("2", pair["two"])])
-    nodes.append(("3", pattern["three"]))
-    return nodes
-
+    return [
+        ("START", pattern["start"]),
+        ("F1", pattern["f1"]),
+        ("1", pattern["pullback_one"]),
+        ("F2", pattern["f2"]),
+        ("2", pattern["pullback_two"]),
+        ("3", pattern["three"]),
+    ]
 
 def fmt_price(x):
     return f"{x:,.2f}" if abs(x) >= 1000 else f"{x:.4f}"
@@ -281,7 +273,7 @@ def draw_chart(pattern, rows, timeframe_label):
         ax.hlines(level, x0, x1, colors=color, linestyles=(0, (5, 4)), linewidth=1.4, alpha=0.9)
         ax.text(min(x0+4, x1-2), level, f"3? level {j}  {fmt_price(level)}", color=color, fontsize=8, va="bottom")
     direction_fa = "صعودی" if pattern["direction"] == "BULLISH" else "نزولی"
-    ax.set_title(f"NDS BTC {timeframe_label} | {direction_fa} F1-F2-3 structure with all open 1/2 nodes", fontsize=14, weight="bold")
+    ax.set_title(f"NDS BTC {timeframe_label} | {direction_fa} F1-F2-3 structure with 1 before F2 and 2 after F2", fontsize=14, weight="bold")
     ax.set_xlabel(f"Closed {timeframe_label} candles")
     ax.set_ylabel("BTC price")
     ax.grid(True, alpha=0.22)
