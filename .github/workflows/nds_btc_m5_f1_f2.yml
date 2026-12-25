@@ -1,4 +1,4 @@
-name: NDS BTC M5 F1 F2 Structure Monitor
+name: NDS BTC M5 and H4 F1 F2 Structure Monitor
 
 on:
   schedule:
