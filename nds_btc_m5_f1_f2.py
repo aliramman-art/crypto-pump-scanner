@@ -9,7 +9,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
 
-VERSION = "2.0.0"
+VERSION = "3.0.0"
 SYMBOL = "PF_XBTUSD"
 INTERVAL = "5m"
 CANDLE_COUNT = 1000
@@ -127,27 +127,31 @@ def start_is_extreme(rows, idx, kind):
 
 
 def detect(rows):
-    """Illustrated bullish staircase: START, F1, pullback 1, F2,
-    pullback 2, major high 3. No equal-leg-size filter is applied."""
+    """Detect both mirrored staircase structures and retain every open 1/2 node."""
     ps = pivots(rows)
-    highs = [i for i, p in enumerate(ps) if p["type"] == "H"]
     candidates = []
+
+    highs = [i for i, p in enumerate(ps) if p["type"] == "H"]
+    lows = [i for i, p in enumerate(ps) if p["type"] == "L"]
+
+    # Bullish: START low -> F1 high -> rising pullback lows -> F2 high
+    # -> further rising pullback lows -> 3 high.
     for k in range(len(highs) - 2):
         i1, i2, i3 = highs[k:k+3]
-        f1, f2, top3 = ps[i1], ps[i2], ps[i3]
-        lows1 = [p for p in ps[i1+1:i2] if p["type"] == "L"]
-        lows2 = [p for p in ps[i2+1:i3] if p["type"] == "L"]
+        f1, f2, three = ps[i1], ps[i2], ps[i3]
         starts = [p for p in ps[:i1] if p["type"] == "L"]
-        if not lows1 or not lows2 or not starts:
+        pbs1 = [p for p in ps[i1+1:i2] if p["type"] == "L"]
+        pbs2 = [p for p in ps[i2+1:i3] if p["type"] == "L"]
+        if not starts or not pbs1 or not pbs2:
             continue
-        start, pb1, pb2 = starts[-1], lows1[-1], lows2[-1]
-        if not (start["price"] < f1["price"] < f2["price"] < top3["price"]):
+        start = starts[-1]
+        open_nodes = pbs1 + pbs2
+        seq = [start] + open_nodes
+        if not (start["price"] < f1["price"] < f2["price"] < three["price"]):
             continue
-        if not (start["price"] < pb1["price"] < pb2["price"]):
+        if any(a["price"] >= b["price"] for a, b in zip(seq, seq[1:])):
             continue
-        if not (start["idx"] < f1["idx"] < pb1["idx"] < f2["idx"] < pb2["idx"] < top3["idx"]):
-            continue
-        confirm_idx = top3["idx"] + PIVOT_RIGHT
+        confirm_idx = three["idx"] + PIVOT_RIGHT
         if confirm_idx >= len(rows):
             continue
         confirmed_at = rows[confirm_idx]["time"] + timedelta(minutes=5)
@@ -155,15 +159,61 @@ def detect(rows):
             continue
         candidates.append({
             "direction": "BULLISH", "start": start, "f1": f1,
-            "pullback_1": pb1, "f2": f2, "pullback_2": pb2,
-            "three": top3, "confirmed_at": confirmed_at,
-            "levels": [pb1["price"], pb2["price"], start["price"]],
+            "open_nodes": open_nodes, "f2": f2, "three": three,
+            "confirmed_at": confirmed_at,
+            "levels": [open_nodes[0]["price"], open_nodes[-1]["price"], start["price"]],
         })
+
+    # Bearish mirror: START high -> F1 low -> falling pullback highs -> F2 low
+    # -> further falling pullback highs -> 3 low.
+    for k in range(len(lows) - 2):
+        i1, i2, i3 = lows[k:k+3]
+        f1, f2, three = ps[i1], ps[i2], ps[i3]
+        starts = [p for p in ps[:i1] if p["type"] == "H"]
+        pbs1 = [p for p in ps[i1+1:i2] if p["type"] == "H"]
+        pbs2 = [p for p in ps[i2+1:i3] if p["type"] == "H"]
+        if not starts or not pbs1 or not pbs2:
+            continue
+        start = starts[-1]
+        open_nodes = pbs1 + pbs2
+        seq = [start] + open_nodes
+        if not (start["price"] > f1["price"] > f2["price"] > three["price"]):
+            continue
+        if any(a["price"] <= b["price"] for a, b in zip(seq, seq[1:])):
+            continue
+        confirm_idx = three["idx"] + PIVOT_RIGHT
+        if confirm_idx >= len(rows):
+            continue
+        confirmed_at = rows[confirm_idx]["time"] + timedelta(minutes=5)
+        if (utc_now() - confirmed_at).total_seconds() > MAX_STRUCTURE_AGE_HOURS * 3600:
+            continue
+        candidates.append({
+            "direction": "BEARISH", "start": start, "f1": f1,
+            "open_nodes": open_nodes, "f2": f2, "three": three,
+            "confirmed_at": confirmed_at,
+            "levels": [open_nodes[0]["price"], open_nodes[-1]["price"], start["price"]],
+        })
+
     if not candidates:
         return None
     candidates.sort(key=lambda p: p["three"]["time"], reverse=True)
     return candidates[0]
 
+
+def pattern_nodes(pattern):
+    nodes = [("START", pattern["start"]), ("F1", pattern["f1"])]
+    for i, node in enumerate(pattern["open_nodes"]):
+        nodes.append((str((i % 2) + 1), node))
+    nodes.extend([("F2", pattern["f2"]), ("3", pattern["three"])])
+    # Put F2 in its chronological position among the open nodes.
+    nodes = [("START", pattern["start"]), ("F1", pattern["f1"])]
+    before_f2 = [p for p in pattern["open_nodes"] if p["idx"] < pattern["f2"]["idx"]]
+    after_f2 = [p for p in pattern["open_nodes"] if p["idx"] > pattern["f2"]["idx"]]
+    nodes += [(str((i % 2) + 1), p) for i, p in enumerate(before_f2)]
+    nodes += [("F2", pattern["f2"])]
+    nodes += [(str((i % 2) + 1), p) for i, p in enumerate(after_f2)]
+    nodes += [("3", pattern["three"])]
+    return nodes
 
 def fmt_price(x):
     return f"{x:,.2f}" if abs(x) >= 1000 else f"{x:.4f}"
@@ -171,9 +221,7 @@ def fmt_price(x):
 
 def draw_chart(pattern, rows):
     Path(CHART_DIR).mkdir(parents=True, exist_ok=True)
-    nodes = [("START", pattern["start"]), ("F1", pattern["f1"]),
-             ("1", pattern["pullback_1"]), ("F2", pattern["f2"]),
-             ("2", pattern["pullback_2"]), ("3", pattern["three"])]
+    nodes = pattern_nodes(pattern)
     left = max(0, pattern["start"]["idx"] - 30)
     right = min(len(rows), max(pattern["three"]["idx"] + 45, pattern["start"]["idx"] + 140))
     view = rows[left:right]
@@ -185,30 +233,30 @@ def draw_chart(pattern, rows):
         body_h = max(abs(c["close"] - c["open"]), abs(c["close"]) * 0.000015)
         ax.add_patch(Rectangle((x-0.32, body_y), 0.64, body_h, facecolor=color, edgecolor=color, alpha=0.8, zorder=3))
     coords = [(n["idx"]-left, n["price"]) for _, n in nodes]
-    ax.plot([x for x, _ in coords], [y for _, y in coords], color="#16865b", linewidth=2.0, zorder=4)
+    path_color = "#16865b" if pattern["direction"] == "BULLISH" else "#bd4653"
+    ax.plot([x for x, _ in coords], [y for _, y in coords], color=path_color, linewidth=2.2, zorder=4)
     for (name, node), (x, y) in zip(nodes, coords):
         ax.scatter([x], [y], s=85, zorder=6, edgecolors="white", linewidths=0.8)
         offset = 20 if name in ("START", "1", "2") else -30
         ax.annotate(f"{name}\\n{fmt_price(y)}", (x, y), xytext=(0, offset), textcoords="offset points",
                     ha="center", va="center", fontsize=9, fontweight="bold",
                     bbox={"boxstyle":"round,pad=0.25","fc":"white","ec":"#777777","alpha":0.92})
-    # Three projected correction depths, not confirmed pivots.
     level_colors = ["#b44b58", "#3567a8", "#57427f"]
     x0, x1 = pattern["three"]["idx"] - left, len(view) - 1
     for j, (level, color) in enumerate(zip(pattern["levels"], level_colors), start=1):
         ax.hlines(level, x0, x1, colors=color, linestyles=(0, (5, 4)), linewidth=1.4, alpha=0.9)
         ax.text(min(x0+4, x1-2), level, f"3? level {j}  {fmt_price(level)}", color=color, fontsize=8, va="bottom")
-    ax.set_title("NDS BTC M5 | Rising F1-F2-3 structure + 3 correction levels", fontsize=14, weight="bold")
+    direction_fa = "صعودی" if pattern["direction"] == "BULLISH" else "نزولی"
+    ax.set_title(f"NDS BTC M5 | {direction_fa} F1-F2-3 structure with all open 1/2 nodes", fontsize=14, weight="bold")
     ax.set_xlabel("Closed 5-minute candles")
     ax.set_ylabel("BTC price")
     ax.grid(True, alpha=0.22)
     ax.margins(x=0.05, y=0.16)
     fig.tight_layout()
-    out = os.path.join(CHART_DIR, f"BTC_M5_NDS_F1_F2_{int(time.time())}.png")
+    out = os.path.join(CHART_DIR, f"BTC_M5_NDS_{pattern['direction']}_F1_F2_{int(time.time())}.png")
     fig.savefig(out, dpi=180, bbox_inches="tight")
     plt.close(fig)
     return out
-
 
 def send_photo(path, caption):
     if not TOKEN or not CHAT_ID:
@@ -241,21 +289,20 @@ def main():
     print(f"BTC_M5_CLOSED_CANDLES={len(rows)}")
     pattern = detect(rows)
     if not pattern:
-        send_text("NDS BTC M5 | ساختار صعودی مرحله‌ای F1 → 1 → F2 → 2 → 3 در کندل‌های بسته‌شده پیدا نشد.")
-        print("NO_BULLISH_F1_F2_3_STRUCTURE")
+        send_text("NDS BTC M5 | ساختار کامل صعودی یا نزولی F1 → نودهای باز 1/2 → F2 → 3 پیدا نشد.")
+        print("NO_BULLISH_OR_BEARISH_F1_F2_3_STRUCTURE")
         return
     path = draw_chart(pattern, rows)
-    labels = [("START", pattern["start"]), ("F1", pattern["f1"]),
-              ("1", pattern["pullback_1"]), ("F2", pattern["f2"]),
-              ("2", pattern["pullback_2"]), ("3", pattern["three"])]
-    nodes = " | ".join(f"{n} {fmt_price(p['price'])}" for n, p in labels)
+    nodes = pattern_nodes(pattern)
+    node_text = " | ".join(f"{name} {fmt_price(node['price'])}" for name, node in nodes)
     levels = " / ".join(fmt_price(x) for x in pattern["levels"])
-    caption = (f"NDS BTC M5 | ساختار صعودی مرحله‌ای\\n{nodes}\\n"
-               f"سه سطح احتمالی اصلاح برای نود 3: {levels}\\n"
+    direction_fa = "صعودی" if pattern["direction"] == "BULLISH" else "نزولی"
+    caption = (f"NDS BTC M5 | ساختار {direction_fa}\\n{node_text}\\n"
+               f"سه سطح احتمالی اصلاح: {levels}\\n"
                f"تأیید نود 3: {pattern['confirmed_at'].isoformat()}\\n"
-               "سطوح اصلاح، سناریوهای احتمالی‌اند و هنوز نود تأییدشده محسوب نمی‌شوند.")
+               "تمام نودهای باز 1 و 2 روی مسیر نمایش داده شده‌اند. سطوح اصلاح سناریو هستند، نه نود تأییدشده.")
     sent = send_photo(path, caption)
-    print(f"STRUCTURE_FOUND F1={pattern['f1']['price']} F2={pattern['f2']['price']} THREE={pattern['three']['price']} telegram_sent={sent}")
+    print(f"STRUCTURE_FOUND direction={pattern['direction']} open_nodes={len(pattern['open_nodes'])} F1={pattern['f1']['price']} F2={pattern['f2']['price']} THREE={pattern['three']['price']} telegram_sent={sent}")
 
 
 if __name__ == "__main__":
