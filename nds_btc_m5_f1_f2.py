@@ -176,6 +176,18 @@ def detect(rows, timeframe_minutes):
                             continue
                         if start["price"] >= min(one["price"], two["price"]):
                             continue
+                        # Reject micro-structures: every main impulse leg must move
+                        # at least MIN_LEG_PCT percent, and pivots need real spacing.
+                        main_nodes = [start, f1, one, f2, two, three]
+                        if any(main_nodes[k+1]["idx"] - main_nodes[k]["idx"] < MIN_NODE_SPACING for k in range(len(main_nodes)-1)):
+                            continue
+                        impulse_pcts = [
+                            (f1["price"] - start["price"]) / start["price"] * 100,
+                            (f2["price"] - f1["price"]) / f1["price"] * 100,
+                            (three["price"] - f2["price"]) / f2["price"] * 100,
+                        ]
+                        if any(pct < MIN_LEG_PCT for pct in impulse_pcts):
+                            continue
                         confirm_idx = three["idx"] + PIVOT_RIGHT
                         if confirm_idx >= len(rows):
                             continue
@@ -211,6 +223,18 @@ def detect(rows, timeframe_minutes):
                         if two["price"] <= one["price"]:
                             continue
                         if start["price"] <= max(one["price"], two["price"]):
+                            continue
+                        # Reject micro-structures: every main impulse leg must move
+                        # at least MIN_LEG_PCT percent, and pivots need real spacing.
+                        main_nodes = [start, f1, one, f2, two, three]
+                        if any(main_nodes[k+1]["idx"] - main_nodes[k]["idx"] < MIN_NODE_SPACING for k in range(len(main_nodes)-1)):
+                            continue
+                        impulse_pcts = [
+                            (start["price"] - f1["price"]) / start["price"] * 100,
+                            (f1["price"] - f2["price"]) / f1["price"] * 100,
+                            (f2["price"] - three["price"]) / f2["price"] * 100,
+                        ]
+                        if any(pct < MIN_LEG_PCT for pct in impulse_pcts):
                             continue
                         confirm_idx = three["idx"] + PIVOT_RIGHT
                         if confirm_idx >= len(rows):
@@ -313,7 +337,7 @@ def send_text(message):
 def main():
     for interval, timeframe_minutes, timeframe_label in TIMEFRAMES:
         rows = fetch_candles(interval, timeframe_minutes)
-        print(f"BTC_{timeframe_label}_CLOSED_CANDLES={len(rows)}")
+        print(f"BTC_{timeframe_label}_CLOSED_CANDLES={len(rows)} MIN_IMPULSE_LEG_PCT={MIN_LEG_PCT} MIN_NODE_SPACING={MIN_NODE_SPACING}")
         pattern = detect(rows, timeframe_minutes)
         if not pattern:
             send_text(f"NDS BTC {timeframe_label} | ساختار کامل صعودی یا نزولی F1 → نودهای باز 1/2 → F2 → 3 پیدا نشد.")
