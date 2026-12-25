@@ -353,7 +353,7 @@ def main():
                    f"تأیید نود 3: {pattern['confirmed_at'].isoformat()}\n"
                    "در ساختار صعودی قیمت نود 2 هر جفت پایین‌تر از 1 و در ساختار نزولی بالاتر از 1 است.")
         sent = send_photo(path, caption)
-        print(f"STRUCTURE_FOUND timeframe={timeframe_label} direction={pattern['direction']} open_pairs={len(pattern['pairs_before_f2']) + len(pattern['pairs_after_f2'])} F1={pattern['f1']['price']} F2={pattern['f2']['price']} THREE={pattern['three']['price']} telegram_sent={sent}")
+        print(f"STRUCTURE_FOUND timeframe={timeframe_label} direction={pattern['direction']} open_pairs=1 F1={pattern['f1']['price']} F2={pattern['f2']['price']} THREE={pattern['three']['price']} telegram_sent={sent}")
 
 
 if __name__ == "__main__":
