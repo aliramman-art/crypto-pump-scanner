@@ -183,7 +183,7 @@ def detect(rows, timeframe_minutes):
                     last_idx = three["idx"] if three else len(rows)-1
                     if last_idx <= two["idx"]:
                         continue
-                    confirmed_at = rows[(three["idx"] + PIVOT_RIGHT) if three else two["idx"]]["time"]
+                    confirmed_at = rows[min((three["idx"] + PIVOT_RIGHT) if three else two["idx"], len(rows)-1)]["time"]
                     if (utc_now() - confirmed_at).total_seconds() > MAX_STRUCTURE_AGE_HOURS * 3600:
                         continue
                     candidates.append({
@@ -222,7 +222,7 @@ def detect(rows, timeframe_minutes):
                     last_idx = three["idx"] if three else len(rows)-1
                     if last_idx <= two["idx"]:
                         continue
-                    confirmed_at = rows[(three["idx"] + PIVOT_RIGHT) if three else two["idx"]]["time"]
+                    confirmed_at = rows[min((three["idx"] + PIVOT_RIGHT) if three else two["idx"], len(rows)-1)]["time"]
                     if (utc_now() - confirmed_at).total_seconds() > MAX_STRUCTURE_AGE_HOURS * 3600:
                         continue
                     candidates.append({
@@ -283,11 +283,18 @@ def draw_chart(pattern, rows, timeframe_label):
 
     # Continue the real market path in green to the latest closed candle when
     # node 3 has not yet been confirmed.
-    if pattern.get("three") is None:
-        x0, y0 = coords[-1]
-        x1 = current_idx-left
-        y1 = rows[current_idx]["close"]
-        ax.plot([x0, x1], [y0, y1], color=path_color, linewidth=2.4, zorder=4)
+    # Show the real sequence of subsequent confirmed swings, rather than
+    # drawing an artificial straight segment from node 2 to the latest candle.
+    trace_start = pattern["pullback_two"]["idx"]
+    tail_pivots = [p for p in pivots(rows)
+                   if trace_start < p["idx"] <= current_idx]
+    trace_points = [(trace_start-left, pattern["pullback_two"]["price"])]
+    trace_points.extend((p["idx"]-left, p["price"]) for p in tail_pivots)
+    if trace_points[-1][0] < current_idx-left:
+        trace_points.append((current_idx-left, rows[current_idx]["close"]))
+    if len(trace_points) > 1:
+        ax.plot([p[0] for p in trace_points], [p[1] for p in trace_points],
+                color=path_color, linewidth=2.4, alpha=0.95, zorder=4)
 
     for (name, node), (x, y) in zip(nodes, coords):
         ax.scatter([x], [y], s=85, zorder=6, edgecolors="white", linewidths=0.8)
