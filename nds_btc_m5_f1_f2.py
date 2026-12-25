@@ -304,27 +304,44 @@ def draw_chart(pattern, rows, timeframe_label):
                     fontsize=9, fontweight="bold",
                     bbox={"boxstyle":"round,pad=0.25","fc":"white","ec":"#777777","alpha":0.92})
 
-    # Three explicitly hypothetical continuation routes from the current
-    # market point. Their endpoints are scenario levels, never confirmed nodes.
-    anchor_idx = current_idx if pattern.get("three") is None else pattern["three"]["idx"]
-    anchor_price = rows[anchor_idx]["close"] if pattern.get("three") is None else pattern["three"]["price"]
-    impulse = abs(pattern["f2"]["price"] - pattern["pullback_one"]["price"])
-    sign = 1 if pattern["direction"] == "BULLISH" else -1
-    horizon = max(12, min(45, int(240 / (5 if timeframe_label == "M5" else 240))))
-    scenario_colors = ["#bd4653", "#3567a8", "#57427f"]
-    scenario_names = ["سناریو ۱", "سناریو ۲", "سناریو ۳"]
-    for ratio, color, label in zip((0.5, 1.0, 1.5), scenario_colors, scenario_names):
-        target = anchor_price + sign * impulse * ratio
-        xs = [anchor_idx-left, anchor_idx-left + horizon*0.35,
-              anchor_idx-left + horizon*0.68, anchor_idx-left+horizon]
-        ys = [anchor_price, anchor_price + sign*impulse*ratio*0.18,
-              anchor_price + sign*impulse*ratio*0.62, target]
-        path = MplPath([(xs[0],ys[0]),(xs[1],ys[1]),(xs[2],ys[2]),(xs[3],ys[3])],
-                      [MplPath.MOVETO,MplPath.CURVE4,MplPath.CURVE4,MplPath.CURVE4])
-        ax.add_patch(PathPatch(path, facecolor="none", edgecolor=color,
-                               linewidth=2.0, linestyle=(0,(5,3)), zorder=5))
-        ax.annotate(label, (xs[-1],ys[-1]), xytext=(4,0), textcoords="offset points",
-                    color=color, fontsize=8, va="center")
+    # The three scenarios begin only AFTER price has made node 3 and
+    # starts retracing away from that extreme. Each route branches from a
+    # different depth of the same pullback, then curves back in the trend
+    # direction. No scenarios are drawn while node 3 is still unconfirmed.
+    if pattern.get("three") is not None:
+        three = pattern["three"]
+        start_price = pattern["start"]["price"]
+        extreme = three["price"]
+        full_range = abs(extreme - start_price)
+        trend_sign = 1 if pattern["direction"] == "BULLISH" else -1
+        # Illustrative pullback depths: shallow, medium and deep portions
+        # of the START-to-3 range. These are scenario levels, not signals.
+        pullback_depths = (1/3, 2/3, 1.0)
+        scenario_colors = ["#bd4653", "#3567a8", "#57427f"]
+        scenario_names = ["سناریو ۱", "سناریو ۲", "سناریو ۳"]
+        horizon = max(12, min(45, int(240 / (5 if timeframe_label == "M5" else 240))))
+        pullback_x0 = three["idx"] - left
+        pullback_x1 = pullback_x0 + max(5, horizon // 3)
+        deepest_level = extreme - trend_sign * full_range
+        # Shared retracement path from the 3 extreme toward START.
+        ax.plot([pullback_x0, pullback_x1],
+                [extreme, deepest_level],
+                color="#bd4653", linewidth=2.6, zorder=5)
+        for depth, color, label in zip(pullback_depths, scenario_colors, scenario_names):
+            level = extreme - trend_sign * full_range * depth
+            branch_x = pullback_x0 + (pullback_x1 - pullback_x0) * depth
+            # Rebound is a hypothetical continuation in the original trend direction.
+            rebound = full_range * (0.25 + 0.25 * depth)
+            xs = [branch_x, branch_x + horizon*0.22,
+                  branch_x + horizon*0.58, branch_x + horizon]
+            ys = [level, level + trend_sign*rebound*0.15,
+                  level + trend_sign*rebound*0.72, level + trend_sign*rebound]
+            path = MplPath([(xs[0],ys[0]),(xs[1],ys[1]),(xs[2],ys[2]),(xs[3],ys[3])],
+                          [MplPath.MOVETO,MplPath.CURVE4,MplPath.CURVE4,MplPath.CURVE4])
+            ax.add_patch(PathPatch(path, facecolor="none", edgecolor=color,
+                                   linewidth=2.1, linestyle=(0,(5,3)), zorder=5))
+            ax.annotate(label, (xs[-1],ys[-1]), xytext=(4,0), textcoords="offset points",
+                        color=color, fontsize=8, va="center")
 
     direction_fa = "صعودی" if pattern["direction"] == "BULLISH" else "نزولی"
     stage = "نقطه 3 تأیید شده" if pattern.get("three") is not None else "ساختار باز؛ ادامه تا آخرین کندل"
