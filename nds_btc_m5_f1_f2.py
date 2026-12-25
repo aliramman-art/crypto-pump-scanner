@@ -149,7 +149,7 @@ def detect(rows):
         seq = [start] + open_nodes
         if not (start["price"] < f1["price"] < f2["price"] < three["price"]):
             continue
-        if any(a["price"] >= b["price"] for a, b in zip(seq, seq[1:])):
+        if any(p["price"] <= start["price"] for p in open_nodes):
             continue
         confirm_idx = three["idx"] + PIVOT_RIGHT
         if confirm_idx >= len(rows):
@@ -179,7 +179,7 @@ def detect(rows):
         seq = [start] + open_nodes
         if not (start["price"] > f1["price"] > f2["price"] > three["price"]):
             continue
-        if any(a["price"] <= b["price"] for a, b in zip(seq, seq[1:])):
+        if any(p["price"] >= start["price"] for p in open_nodes):
             continue
         confirm_idx = three["idx"] + PIVOT_RIGHT
         if confirm_idx >= len(rows):
