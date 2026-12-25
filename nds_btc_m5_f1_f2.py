@@ -145,194 +145,183 @@ def pullback_pairs(segment, kind, direction):
 
 
 def detect(rows, timeframe_minutes):
-    """Detect START -> F1 -> 1 -> F2 -> 2 -> 3.
-    Bullish: 1 and 2 are both lows; 1 is before F2, 2 is after F2,
-    and low(2) < low(1). Bearish is the exact mirror using two highs.
+    """Find the main NDS sequence even while it is still forming.
+    A valid open structure ends at pullback 2; node 3 is optional.
     """
     ps = pivots(rows)
     candidates = []
     min_node_spacing = MIN_NODE_SPACING if timeframe_minutes <= 15 else 1
     highs = [p for p in ps if p["type"] == "H"]
     lows = [p for p in ps if p["type"] == "L"]
+    lookback = max(1, int(MAX_STRUCTURE_AGE_HOURS * 60 / timeframe_minutes))
 
-    # Bullish: START low, F1 high, pullback low 1, F2 higher high,
-    # pullback low 2 below low 1, then higher high 3.
+    # Bullish: START low -> F1 high -> 1 low -> F2 higher high -> 2 lower low.
     for f1 in highs:
-        # START is the actual candle low, not merely the lowest confirmed pivot.
-        # Bound the search to the maximum allowed structure age before F1.
-        lookback = max(1, int(MAX_STRUCTURE_AGE_HOURS * 60 / timeframe_minutes))
         start_left = max(0, f1["idx"] - lookback)
         if start_left >= f1["idx"]:
             continue
         start_idx = min(range(start_left, f1["idx"]), key=lambda i: rows[i]["low"])
         start = {"idx": start_idx, "time": rows[start_idx]["time"],
                  "price": rows[start_idx]["low"], "type": "L"}
-        for f2 in highs:
-            if f2["idx"] <= f1["idx"] or f2["price"] <= f1["price"]:
-                continue
-            ones = [p for p in lows if f1["idx"] < p["idx"] < f2["idx"]]
-            if not ones:
-                continue
-            for three in highs:
-                if three["idx"] <= f2["idx"] or three["price"] <= f2["price"]:
+        ones = [p for p in lows if f1["idx"] < p["idx"]]
+        for one in ones:
+            for f2 in highs:
+                if f2["idx"] <= one["idx"] or f2["price"] <= f1["price"]:
                     continue
-                twos = [p for p in lows if f2["idx"] < p["idx"] < three["idx"]]
-                for one in ones:
-                    for two in twos:
-                        if two["price"] >= one["price"]:
-                            continue
-                        if start["price"] >= min(one["price"], two["price"]):
-                            continue
-                        # Bullish START is the absolute structural low and node 3
-                        # is the absolute structural high between START and 3.
-                        section = rows[start["idx"]:three["idx"] + 1]
-                        if start["price"] > min(r["low"] for r in section):
-                            continue
-                        if three["price"] < max(r["high"] for r in section):
-                            continue
-                        # Reject micro-structures: every main impulse leg must move
-                        # at least MIN_LEG_PCT percent, and pivots need real spacing.
-                        main_nodes = [start, f1, one, f2, two, three]
-                        if any(main_nodes[k+1]["idx"] - main_nodes[k]["idx"] < min_node_spacing for k in range(len(main_nodes)-1)):
-                            continue
-                        impulse_pcts = [
-                            (f1["price"] - start["price"]) / start["price"] * 100,
-                            (f2["price"] - f1["price"]) / f1["price"] * 100,
-                            (three["price"] - f2["price"]) / f2["price"] * 100,
-                        ]
-                        if any(pct < MIN_LEG_PCT for pct in impulse_pcts):
-                            continue
-                        confirm_idx = three["idx"] + PIVOT_RIGHT
-                        if confirm_idx >= len(rows):
-                            continue
-                        confirmed_at = rows[confirm_idx]["time"] + timedelta(minutes=timeframe_minutes)
-                        if (utc_now() - confirmed_at).total_seconds() > MAX_STRUCTURE_AGE_HOURS * 3600:
-                            continue
-                        candidates.append({
-                            "direction": "BULLISH", "start": start, "f1": f1,
-                            "pullback_one": one, "f2": f2, "pullback_two": two,
-                            "three": three, "confirmed_at": confirmed_at,
-                            "levels": [one["price"], two["price"], start["price"]],
-                        })
+                twos = [p for p in lows if p["idx"] > f2["idx"] and p["price"] < one["price"]]
+                for two in twos:
+                    main = [start, f1, one, f2, two]
+                    if any(main[k+1]["idx"] - main[k]["idx"] < min_node_spacing for k in range(len(main)-1)):
+                        continue
+                    section = rows[start["idx"]:two["idx"]+1]
+                    if start["price"] > min(x["low"] for x in section):
+                        continue
+                    if f2["price"] < max(x["high"] for x in rows[f1["idx"]:two["idx"]+1]):
+                        continue
+                    three_opts = [p for p in highs if p["idx"] > two["idx"] and p["price"] > f2["price"]]
+                    three = three_opts[-1] if three_opts else None
+                    last_idx = three["idx"] if three else len(rows)-1
+                    if last_idx <= two["idx"]:
+                        continue
+                    confirmed_at = rows[(three["idx"] + PIVOT_RIGHT) if three else two["idx"]]["time"]
+                    if (utc_now() - confirmed_at).total_seconds() > MAX_STRUCTURE_AGE_HOURS * 3600:
+                        continue
+                    candidates.append({
+                        "direction": "BULLISH", "start": start, "f1": f1,
+                        "pullback_one": one, "f2": f2, "pullback_two": two,
+                        "three": three, "last_idx": last_idx,
+                        "confirmed_at": confirmed_at,
+                        "levels": [one["price"], two["price"], start["price"]],
+                    })
 
-    # Bearish mirror: START high, F1 low, pullback high 1, F2 lower low,
-    # pullback high 2 above high 1, then lower low 3.
+    # Bearish mirror: START high -> F1 low -> 1 high -> F2 lower low -> 2 higher high.
     for f1 in lows:
-        # Bearish START is the actual candle high, mirrored from bullish logic.
-        lookback = max(1, int(MAX_STRUCTURE_AGE_HOURS * 60 / timeframe_minutes))
         start_left = max(0, f1["idx"] - lookback)
         if start_left >= f1["idx"]:
             continue
         start_idx = max(range(start_left, f1["idx"]), key=lambda i: rows[i]["high"])
         start = {"idx": start_idx, "time": rows[start_idx]["time"],
                  "price": rows[start_idx]["high"], "type": "H"}
-        for f2 in lows:
-            if f2["idx"] <= f1["idx"] or f2["price"] >= f1["price"]:
-                continue
-            ones = [p for p in highs if f1["idx"] < p["idx"] < f2["idx"]]
-            if not ones:
-                continue
-            for three in lows:
-                if three["idx"] <= f2["idx"] or three["price"] >= f2["price"]:
+        ones = [p for p in highs if p["idx"] > f1["idx"]]
+        for one in ones:
+            for f2 in lows:
+                if f2["idx"] <= one["idx"] or f2["price"] >= f1["price"]:
                     continue
-                twos = [p for p in highs if f2["idx"] < p["idx"] < three["idx"]]
-                for one in ones:
-                    for two in twos:
-                        if two["price"] <= one["price"]:
-                            continue
-                        if start["price"] <= max(one["price"], two["price"]):
-                            continue
-                        # Bearish mirror: START is the absolute structural high
-                        # and node 3 is the absolute structural low through node 3.
-                        section = rows[start["idx"]:three["idx"] + 1]
-                        if start["price"] < max(r["high"] for r in section):
-                            continue
-                        if three["price"] > min(r["low"] for r in section):
-                            continue
-                        # Reject micro-structures: every main impulse leg must move
-                        # at least MIN_LEG_PCT percent, and pivots need real spacing.
-                        main_nodes = [start, f1, one, f2, two, three]
-                        if any(main_nodes[k+1]["idx"] - main_nodes[k]["idx"] < min_node_spacing for k in range(len(main_nodes)-1)):
-                            continue
-                        impulse_pcts = [
-                            (start["price"] - f1["price"]) / start["price"] * 100,
-                            (f1["price"] - f2["price"]) / f1["price"] * 100,
-                            (f2["price"] - three["price"]) / f2["price"] * 100,
-                        ]
-                        if any(pct < MIN_LEG_PCT for pct in impulse_pcts):
-                            continue
-                        confirm_idx = three["idx"] + PIVOT_RIGHT
-                        if confirm_idx >= len(rows):
-                            continue
-                        confirmed_at = rows[confirm_idx]["time"] + timedelta(minutes=timeframe_minutes)
-                        if (utc_now() - confirmed_at).total_seconds() > MAX_STRUCTURE_AGE_HOURS * 3600:
-                            continue
-                        candidates.append({
-                            "direction": "BEARISH", "start": start, "f1": f1,
-                            "pullback_one": one, "f2": f2, "pullback_two": two,
-                            "three": three, "confirmed_at": confirmed_at,
-                            "levels": [one["price"], two["price"], start["price"]],
-                        })
+                twos = [p for p in highs if p["idx"] > f2["idx"] and p["price"] > one["price"]]
+                for two in twos:
+                    main = [start, f1, one, f2, two]
+                    if any(main[k+1]["idx"] - main[k]["idx"] < min_node_spacing for k in range(len(main)-1)):
+                        continue
+                    section = rows[start["idx"]:two["idx"]+1]
+                    if start["price"] < max(x["high"] for x in section):
+                        continue
+                    if f2["price"] > min(x["low"] for x in rows[f1["idx"]:two["idx"]+1]):
+                        continue
+                    three_opts = [p for p in lows if p["idx"] > two["idx"] and p["price"] < f2["price"]]
+                    three = three_opts[-1] if three_opts else None
+                    last_idx = three["idx"] if three else len(rows)-1
+                    if last_idx <= two["idx"]:
+                        continue
+                    confirmed_at = rows[(three["idx"] + PIVOT_RIGHT) if three else two["idx"]]["time"]
+                    if (utc_now() - confirmed_at).total_seconds() > MAX_STRUCTURE_AGE_HOURS * 3600:
+                        continue
+                    candidates.append({
+                        "direction": "BEARISH", "start": start, "f1": f1,
+                        "pullback_one": one, "f2": f2, "pullback_two": two,
+                        "three": three, "last_idx": last_idx,
+                        "confirmed_at": confirmed_at,
+                        "levels": [one["price"], two["price"], start["price"]],
+                    })
 
     if not candidates:
         return None
-    candidates.sort(key=lambda p: p["three"]["time"], reverse=True)
+    # Prefer the most recently confirmed/formed main structure, not the
+    # largest collection of nearby pivots.
+    candidates.sort(key=lambda p: (p["pullback_two"]["time"], p["f2"]["time"]), reverse=True)
     return candidates[0]
 
 
 def pattern_nodes(pattern):
-    return [
-        ("START", pattern["start"]),
-        ("F1", pattern["f1"]),
-        ("1", pattern["pullback_one"]),
-        ("F2", pattern["f2"]),
+    nodes = [
+        ("START", pattern["start"]), ("F1", pattern["f1"]),
+        ("1", pattern["pullback_one"]), ("F2", pattern["f2"]),
         ("2", pattern["pullback_two"]),
-        ("3", pattern["three"]),
     ]
+    if pattern.get("three") is not None:
+        nodes.append(("3", pattern["three"]))
+    return nodes
 
 def fmt_price(x):
     return f"{x:,.2f}" if abs(x) >= 1000 else f"{x:.4f}"
 
-
 def draw_chart(pattern, rows, timeframe_label):
     Path(CHART_DIR).mkdir(parents=True, exist_ok=True)
     nodes = pattern_nodes(pattern)
+    current_idx = pattern.get("last_idx", len(rows)-1)
     left = max(0, pattern["start"]["idx"] - 30)
-    right = min(len(rows), max(pattern["three"]["idx"] + 45, pattern["start"]["idx"] + 140))
+    right = min(len(rows), max(current_idx + 45, pattern["start"]["idx"] + 140))
     view = rows[left:right]
     fig, ax = plt.subplots(figsize=(16, 9))
-    for x, c in enumerate(view):
-        color = "#16865b" if c["close"] >= c["open"] else "#d34b4b"
-        ax.vlines(x, c["low"], c["high"], color=color, linewidth=1.0, zorder=2)
-        body_y = min(c["open"], c["close"])
-        body_h = max(abs(c["close"] - c["open"]), abs(c["close"]) * 0.000015)
-        ax.add_patch(Rectangle((x-0.32, body_y), 0.64, body_h, facecolor=color, edgecolor=color, alpha=0.8, zorder=3))
-    coords = [(n["idx"]-left, n["price"]) for _, n in nodes]
+    for x, candle in enumerate(view):
+        color = "#16865b" if candle["close"] >= candle["open"] else "#d34b4b"
+        ax.vlines(x, candle["low"], candle["high"], color=color, linewidth=1.0, zorder=2)
+        body_y = min(candle["open"], candle["close"])
+        body_h = max(abs(candle["close"] - candle["open"]), abs(candle["close"]) * 0.000015)
+        ax.add_patch(Rectangle((x-0.32, body_y), 0.64, body_h,
+                               facecolor=color, edgecolor=color, alpha=0.8, zorder=3))
+
+    coords = [(node["idx"]-left, node["price"]) for _, node in nodes]
     path_color = "#16865b" if pattern["direction"] == "BULLISH" else "#bd4653"
-    # Draw a gently curved Bezier segment between every pair of structural nodes.
-    price_span = max(y for _, y in coords) - min(y for _, y in coords)
-    bend = max(price_span * 0.035, 1e-9)
-    for i in range(len(coords) - 1):
-        (x0, y0), (x1, y1) = coords[i], coords[i + 1]
-        direction = 1 if i % 2 == 0 else -1
-        control = ((x0 + x1) / 2, (y0 + y1) / 2 + direction * bend)
-        curve = MplPath([(x0, y0), control, (x1, y1)],
+    for i in range(len(coords)-1):
+        (x0, y0), (x1, y1) = coords[i], coords[i+1]
+        control = ((x0+x1)/2, (y0+y1)/2 + (1 if i % 2 == 0 else -1) *
+                   max((max(y for _, y in coords)-min(y for _, y in coords))*0.035, 1e-9))
+        curve = MplPath([(x0,y0), control, (x1,y1)],
                         [MplPath.MOVETO, MplPath.CURVE3, MplPath.CURVE3])
         ax.add_patch(PathPatch(curve, facecolor="none", edgecolor=path_color,
-                               linewidth=2.4, zorder=4))
+                               linewidth=2.6, zorder=4))
+
+    # Continue the real market path in green to the latest closed candle when
+    # node 3 has not yet been confirmed.
+    if pattern.get("three") is None:
+        x0, y0 = coords[-1]
+        x1 = current_idx-left
+        y1 = rows[current_idx]["close"]
+        ax.plot([x0, x1], [y0, y1], color=path_color, linewidth=2.4, zorder=4)
+
     for (name, node), (x, y) in zip(nodes, coords):
         ax.scatter([x], [y], s=85, zorder=6, edgecolors="white", linewidths=0.8)
         offset = 20 if name in ("START", "1", "2") else -30
-        ax.annotate(f"{name}\\n{fmt_price(y)}", (x, y), xytext=(0, offset), textcoords="offset points",
-                    ha="center", va="center", fontsize=9, fontweight="bold",
+        ax.annotate(f"{name}\n{fmt_price(y)}", (x,y), xytext=(0,offset),
+                    textcoords="offset points", ha="center", va="center",
+                    fontsize=9, fontweight="bold",
                     bbox={"boxstyle":"round,pad=0.25","fc":"white","ec":"#777777","alpha":0.92})
-    level_colors = ["#b44b58", "#3567a8", "#57427f"]
-    x0, x1 = pattern["three"]["idx"] - left, len(view) - 1
-    for j, (level, color) in enumerate(zip(pattern["levels"], level_colors), start=1):
-        ax.hlines(level, x0, x1, colors=color, linestyles=(0, (5, 4)), linewidth=1.4, alpha=0.9)
-        ax.text(min(x0+4, x1-2), level, f"3? level {j}  {fmt_price(level)}", color=color, fontsize=8, va="bottom")
+
+    # Three explicitly hypothetical continuation routes from the current
+    # market point. Their endpoints are scenario levels, never confirmed nodes.
+    anchor_idx = current_idx if pattern.get("three") is None else pattern["three"]["idx"]
+    anchor_price = rows[anchor_idx]["close"] if pattern.get("three") is None else pattern["three"]["price"]
+    impulse = abs(pattern["f2"]["price"] - pattern["pullback_one"]["price"])
+    sign = 1 if pattern["direction"] == "BULLISH" else -1
+    horizon = max(12, min(45, int(240 / (5 if timeframe_label == "M5" else 240))))
+    scenario_colors = ["#bd4653", "#3567a8", "#57427f"]
+    scenario_names = ["سناریو ۱", "سناریو ۲", "سناریو ۳"]
+    for ratio, color, label in zip((0.5, 1.0, 1.5), scenario_colors, scenario_names):
+        target = anchor_price + sign * impulse * ratio
+        xs = [anchor_idx-left, anchor_idx-left + horizon*0.35,
+              anchor_idx-left + horizon*0.68, anchor_idx-left+horizon]
+        ys = [anchor_price, anchor_price + sign*impulse*ratio*0.18,
+              anchor_price + sign*impulse*ratio*0.62, target]
+        path = MplPath([(xs[0],ys[0]),(xs[1],ys[1]),(xs[2],ys[2]),(xs[3],ys[3])],
+                      [MplPath.MOVETO,MplPath.CURVE4,MplPath.CURVE4,MplPath.CURVE4])
+        ax.add_patch(PathPatch(path, facecolor="none", edgecolor=color,
+                               linewidth=2.0, linestyle=(0,(5,3)), zorder=5))
+        ax.annotate(label, (xs[-1],ys[-1]), xytext=(4,0), textcoords="offset points",
+                    color=color, fontsize=8, va="center")
+
     direction_fa = "صعودی" if pattern["direction"] == "BULLISH" else "نزولی"
-    ax.set_title(f"NDS BTC {timeframe_label} | {direction_fa} F1-F2-3 structure with 1 before F2 and 2 after F2", fontsize=14, weight="bold")
+    stage = "نقطه 3 تأیید شده" if pattern.get("three") is not None else "ساختار باز؛ ادامه تا آخرین کندل"
+    ax.set_title(f"NDS BTC {timeframe_label} | {direction_fa} | {stage}", fontsize=14, weight="bold")
     ax.set_xlabel(f"Closed {timeframe_label} candles")
     ax.set_ylabel("BTC price")
     ax.grid(True, alpha=0.22)
@@ -375,21 +364,20 @@ def main():
         print(f"BTC_{timeframe_label}_CLOSED_CANDLES={len(rows)} MIN_IMPULSE_LEG_PCT={MIN_LEG_PCT} MIN_NODE_SPACING={MIN_NODE_SPACING if timeframe_minutes <= 15 else 1}")
         pattern = detect(rows, timeframe_minutes)
         if not pattern:
-            send_text(f"NDS BTC {timeframe_label} | ساختار کامل صعودی یا نزولی F1 → نودهای باز 1/2 → F2 → 3 پیدا نشد.")
-            print(f"NO_BULLISH_OR_BEARISH_F1_F2_3_STRUCTURE timeframe={timeframe_label}")
+            send_text(f"NDS BTC {timeframe_label} | ساختار اصلی F1 → 1 → F2 → 2 پیدا نشد.")
+            print(f"NO_OPEN_OR_COMPLETE_F1_F2_STRUCTURE timeframe={timeframe_label}")
             continue
         path = draw_chart(pattern, rows, timeframe_label)
         nodes = pattern_nodes(pattern)
         node_text = " | ".join(f"{name} {fmt_price(node['price'])}" for name, node in nodes)
-        levels = " / ".join(fmt_price(x) for x in pattern["levels"])
         direction_fa = "صعودی" if pattern["direction"] == "BULLISH" else "نزولی"
+        stage = "نقطه 3 تأیید شده" if pattern.get("three") is not None else "ساختار هنوز باز است"
         caption = (f"NDS BTC {timeframe_label} | ساختار {direction_fa}\n{node_text}\n"
-                   f"سه سطح احتمالی اصلاح: {levels}\n"
-                   f"تأیید نود 3: {pattern['confirmed_at'].isoformat()}\n"
-                   "در ساختار صعودی قیمت نود 2 هر جفت پایین‌تر از 1 و در ساختار نزولی بالاتر از 1 است.")
+                   f"وضعیت: {stage}\n"
+                   "خط سبز مسیر واقعی بازار است؛ سه مسیر رنگی فقط سناریوهای احتمالی ادامه حرکت هستند و تأییدشده نیستند.")
         sent = send_photo(path, caption)
-        print(f"STRUCTURE_FOUND timeframe={timeframe_label} direction={pattern['direction']} open_pairs=1 F1={pattern['f1']['price']} F2={pattern['f2']['price']} THREE={pattern['three']['price']} telegram_sent={sent}")
-
+        print(f"STRUCTURE_FOUND timeframe={timeframe_label} direction={pattern['direction']} "
+              f"open_pairs=1 stage={stage} telegram_sent={sent}")
 
 if __name__ == "__main__":
     main()
