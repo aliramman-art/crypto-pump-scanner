@@ -254,7 +254,7 @@ def draw_chart(pattern, rows, timeframe_label):
     ax.grid(True, alpha=0.22)
     ax.margins(x=0.05, y=0.16)
     fig.tight_layout()
-    out = os.path.join(CHART_DIR, f"BTC_M5_NDS_{pattern['direction']}_F1_F2_{int(time.time())}.png")
+    out = os.path.join(CHART_DIR, f"BTC_{timeframe_label}_NDS_{pattern['direction']}_F1_F2_{int(time.time())}.png")
     fig.savefig(out, dpi=180, bbox_inches="tight")
     plt.close(fig)
     return out
