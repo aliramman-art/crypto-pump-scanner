@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "nds_btc_m5_f1_f2.py"
+      - ".github/workflows/nds_btc_m5_f1_f2.yml"
 
 permissions:
   contents: read
@@ -29,8 +34,8 @@ jobs:
           pip install requests matplotlib
       - name: Scan BTC M5 for latest F1/F2 structure
         env:
-          TELEGRAM_BOT_TOKEN: \${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: \${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python -u nds_btc_m5_f1_f2.py
       - name: Upload annotated chart
         if: always()
