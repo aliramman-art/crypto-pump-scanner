@@ -252,7 +252,7 @@ def detect(rows, timeframe_minutes):
                         # Reject micro-structures: every main impulse leg must move
                         # at least MIN_LEG_PCT percent, and pivots need real spacing.
                         main_nodes = [start, f1, one, f2, two, three]
-                        if any(main_nodes[k+1]["idx"] - main_nodes[k]["idx"] < MIN_NODE_SPACING for k in range(len(main_nodes)-1)):
+                        if any(main_nodes[k+1]["idx"] - main_nodes[k]["idx"] < min_node_spacing for k in range(len(main_nodes)-1)):
                             continue
                         impulse_pcts = [
                             (start["price"] - f1["price"]) / start["price"] * 100,
