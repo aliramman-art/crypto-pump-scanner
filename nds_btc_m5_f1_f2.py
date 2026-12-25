@@ -9,9 +9,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
 
-VERSION = "3.0.0"
+VERSION = "4.0.0"
 SYMBOL = "PF_XBTUSD"
-INTERVAL = "5m"
+TIMEFRAMES = [("5m", 5, "M5"), ("15m", 15, "M15")]
 CANDLE_COUNT = 1000
 PIVOT_LEFT = 2
 PIVOT_RIGHT = 2
@@ -48,10 +48,11 @@ def parse_time(value):
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
-def fetch_candles():
+def fetch_candles(interval, timeframe_minutes):
     end = utc_now()
-    start = end - timedelta(minutes=5 * (CANDLE_COUNT + 20))
-    url = f"{BASE}/{SYMBOL}/{INTERVAL}"
+    start = end - timedelta(minutes=timeframe_minutes * (CANDLE_COUNT + 20))
+    url = f"{BASE}/{SYMBOL}/{interval}"
+    step_seconds = timeframe_minutes * 60
     cursor = int(start.timestamp())
     end_s = int(end.timestamp())
     rows = {}
@@ -80,16 +81,16 @@ def fetch_candles():
                 continue
         if not stamps:
             break
-        nxt = max(stamps) + 300
+        nxt = max(stamps) + step_seconds
         if nxt <= cursor or nxt >= end_s:
             break
         cursor = nxt
         if len(raw) < 1000 and not payload.get("more_candles"):
             break
     result = [rows[k] for k in sorted(rows)]
-    # Only closed five-minute candles are used for pivot confirmation.
+    # Only closed candles are used for pivot confirmation.
     now = utc_now()
-    result = [r for r in result if r["time"] + timedelta(minutes=5) <= now]
+    result = [r for r in result if r["time"] + timedelta(minutes=timeframe_minutes) <= now]
     return result[-CANDLE_COUNT:]
 
 
@@ -126,7 +127,7 @@ def start_is_extreme(rows, idx, kind):
     return v > max(rows[j]["high"] for j in range(idx-START_LEFT, idx+START_RIGHT+1) if j != idx)
 
 
-def detect(rows):
+def detect(rows, timeframe_minutes):
     """Detect both mirrored staircase structures and retain every open 1/2 node."""
     ps = pivots(rows)
     candidates = []
@@ -154,7 +155,7 @@ def detect(rows):
         confirm_idx = three["idx"] + PIVOT_RIGHT
         if confirm_idx >= len(rows):
             continue
-        confirmed_at = rows[confirm_idx]["time"] + timedelta(minutes=5)
+        confirmed_at = rows[confirm_idx]["time"] + timedelta(minutes=timeframe_minutes)
         if (utc_now() - confirmed_at).total_seconds() > MAX_STRUCTURE_AGE_HOURS * 3600:
             continue
         candidates.append({
@@ -219,7 +220,7 @@ def fmt_price(x):
     return f"{x:,.2f}" if abs(x) >= 1000 else f"{x:.4f}"
 
 
-def draw_chart(pattern, rows):
+def draw_chart(pattern, rows, timeframe_label):
     Path(CHART_DIR).mkdir(parents=True, exist_ok=True)
     nodes = pattern_nodes(pattern)
     left = max(0, pattern["start"]["idx"] - 30)
@@ -247,8 +248,8 @@ def draw_chart(pattern, rows):
         ax.hlines(level, x0, x1, colors=color, linestyles=(0, (5, 4)), linewidth=1.4, alpha=0.9)
         ax.text(min(x0+4, x1-2), level, f"3? level {j}  {fmt_price(level)}", color=color, fontsize=8, va="bottom")
     direction_fa = "صعودی" if pattern["direction"] == "BULLISH" else "نزولی"
-    ax.set_title(f"NDS BTC M5 | {direction_fa} F1-F2-3 structure with all open 1/2 nodes", fontsize=14, weight="bold")
-    ax.set_xlabel("Closed 5-minute candles")
+    ax.set_title(f"NDS BTC {timeframe_label} | {direction_fa} F1-F2-3 structure with all open 1/2 nodes", fontsize=14, weight="bold")
+    ax.set_xlabel(f"Closed {timeframe_label} candles")
     ax.set_ylabel("BTC price")
     ax.grid(True, alpha=0.22)
     ax.margins(x=0.05, y=0.16)
@@ -285,24 +286,25 @@ def send_text(message):
 
 
 def main():
-    rows = fetch_candles()
-    print(f"BTC_M5_CLOSED_CANDLES={len(rows)}")
-    pattern = detect(rows)
-    if not pattern:
-        send_text("NDS BTC M5 | ساختار کامل صعودی یا نزولی F1 → نودهای باز 1/2 → F2 → 3 پیدا نشد.")
-        print("NO_BULLISH_OR_BEARISH_F1_F2_3_STRUCTURE")
-        return
-    path = draw_chart(pattern, rows)
-    nodes = pattern_nodes(pattern)
-    node_text = " | ".join(f"{name} {fmt_price(node['price'])}" for name, node in nodes)
-    levels = " / ".join(fmt_price(x) for x in pattern["levels"])
-    direction_fa = "صعودی" if pattern["direction"] == "BULLISH" else "نزولی"
-    caption = (f"NDS BTC M5 | ساختار {direction_fa}\\n{node_text}\\n"
-               f"سه سطح احتمالی اصلاح: {levels}\\n"
-               f"تأیید نود 3: {pattern['confirmed_at'].isoformat()}\\n"
-               "تمام نودهای باز 1 و 2 روی مسیر نمایش داده شده‌اند. سطوح اصلاح سناریو هستند، نه نود تأییدشده.")
-    sent = send_photo(path, caption)
-    print(f"STRUCTURE_FOUND direction={pattern['direction']} open_nodes={len(pattern['open_nodes'])} F1={pattern['f1']['price']} F2={pattern['f2']['price']} THREE={pattern['three']['price']} telegram_sent={sent}")
+    for interval, timeframe_minutes, timeframe_label in TIMEFRAMES:
+        rows = fetch_candles(interval, timeframe_minutes)
+        print(f"BTC_{timeframe_label}_CLOSED_CANDLES={len(rows)}")
+        pattern = detect(rows, timeframe_minutes)
+        if not pattern:
+            send_text(f"NDS BTC {timeframe_label} | ساختار کامل صعودی یا نزولی F1 → نودهای باز 1/2 → F2 → 3 پیدا نشد.")
+            print(f"NO_BULLISH_OR_BEARISH_F1_F2_3_STRUCTURE timeframe={timeframe_label}")
+            continue
+        path = draw_chart(pattern, rows, timeframe_label)
+        nodes = pattern_nodes(pattern)
+        node_text = " | ".join(f"{name} {fmt_price(node['price'])}" for name, node in nodes)
+        levels = " / ".join(fmt_price(x) for x in pattern["levels"])
+        direction_fa = "صعودی" if pattern["direction"] == "BULLISH" else "نزولی"
+        caption = (f"NDS BTC {timeframe_label} | ساختار {direction_fa}\n{node_text}\n"
+                   f"سه سطح احتمالی اصلاح: {levels}\n"
+                   f"تأیید نود 3: {pattern['confirmed_at'].isoformat()}\n"
+                   "تمام نودهای باز 1 و 2 روی مسیر نمایش داده شده‌اند. سطوح اصلاح سناریو هستند، نه نود تأییدشده.")
+        sent = send_photo(path, caption)
+        print(f"STRUCTURE_FOUND timeframe={timeframe_label} direction={pattern['direction']} open_nodes={len(pattern['open_nodes'])} F1={pattern['f1']['price']} F2={pattern['f2']['price']} THREE={pattern['three']['price']} telegram_sent={sent}")
 
 
 if __name__ == "__main__":
