@@ -7,7 +7,8 @@ import requests
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.patches import Rectangle
+from matplotlib.patches import Rectangle, PathPatch
+from matplotlib.path import Path as MplPath
 
 VERSION = "5.0.0"
 SYMBOL = "PF_XBTUSD"
@@ -159,7 +160,8 @@ def detect(rows, timeframe_minutes):
         starts = [p for p in lows if p["idx"] < f1["idx"]]
         if not starts:
             continue
-        start = starts[-1]
+        # START must be the lowest low before F1, not merely the nearest pivot.
+        start = min(starts, key=lambda p: p["price"])
         for f2 in highs:
             if f2["idx"] <= f1["idx"] or f2["price"] <= f1["price"]:
                 continue
@@ -175,6 +177,13 @@ def detect(rows, timeframe_minutes):
                         if two["price"] >= one["price"]:
                             continue
                         if start["price"] >= min(one["price"], two["price"]):
+                            continue
+                        # Bullish START is the absolute structural low and node 3
+                        # is the absolute structural high between START and 3.
+                        section = rows[start["idx"]:three["idx"] + 1]
+                        if start["price"] > min(r["low"] for r in section):
+                            continue
+                        if three["price"] < max(r["high"] for r in section):
                             continue
                         # Reject micro-structures: every main impulse leg must move
                         # at least MIN_LEG_PCT percent, and pivots need real spacing.
@@ -207,7 +216,8 @@ def detect(rows, timeframe_minutes):
         starts = [p for p in highs if p["idx"] < f1["idx"]]
         if not starts:
             continue
-        start = starts[-1]
+        # Bearish mirror: START is the highest high before F1.
+        start = max(starts, key=lambda p: p["price"])
         for f2 in lows:
             if f2["idx"] <= f1["idx"] or f2["price"] >= f1["price"]:
                 continue
@@ -223,6 +233,13 @@ def detect(rows, timeframe_minutes):
                         if two["price"] <= one["price"]:
                             continue
                         if start["price"] <= max(one["price"], two["price"]):
+                            continue
+                        # Bearish mirror: START is the absolute structural high
+                        # and node 3 is the absolute structural low through node 3.
+                        section = rows[start["idx"]:three["idx"] + 1]
+                        if start["price"] < max(r["high"] for r in section):
+                            continue
+                        if three["price"] > min(r["low"] for r in section):
                             continue
                         # Reject micro-structures: every main impulse leg must move
                         # at least MIN_LEG_PCT percent, and pivots need real spacing.
@@ -284,7 +301,17 @@ def draw_chart(pattern, rows, timeframe_label):
         ax.add_patch(Rectangle((x-0.32, body_y), 0.64, body_h, facecolor=color, edgecolor=color, alpha=0.8, zorder=3))
     coords = [(n["idx"]-left, n["price"]) for _, n in nodes]
     path_color = "#16865b" if pattern["direction"] == "BULLISH" else "#bd4653"
-    ax.plot([x for x, _ in coords], [y for _, y in coords], color=path_color, linewidth=2.2, zorder=4)
+    # Draw a gently curved Bezier segment between every pair of structural nodes.
+    price_span = max(y for _, y in coords) - min(y for _, y in coords)
+    bend = max(price_span * 0.035, 1e-9)
+    for i in range(len(coords) - 1):
+        (x0, y0), (x1, y1) = coords[i], coords[i + 1]
+        direction = 1 if i % 2 == 0 else -1
+        control = ((x0 + x1) / 2, (y0 + y1) / 2 + direction * bend)
+        curve = MplPath([(x0, y0), control, (x1, y1)],
+                        [MplPath.MOVETO, MplPath.CURVE3, MplPath.CURVE3])
+        ax.add_patch(PathPatch(curve, facecolor="none", edgecolor=path_color,
+                               linewidth=2.4, zorder=4))
     for (name, node), (x, y) in zip(nodes, coords):
         ax.scatter([x], [y], s=85, zorder=6, edgecolors="white", linewidths=0.8)
         offset = 20 if name in ("START", "1", "2") else -30
