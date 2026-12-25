@@ -215,7 +215,7 @@ def detect(rows, timeframe_minutes):
                 if not second_pairs or not (f2["price"] > three["price"]):
                     continue
                 all_pairs = first_pairs + second_pairs
-                all_highs = [p[k] for pair in all_pairs for k in ("one", "two")]
+                all_highs = [pair[k] for pair in all_pairs for k in ("one", "two")]
                 if any(p["price"] >= start["price"] for p in all_highs):
                     continue
                 confirm_idx = three["idx"] + PIVOT_RIGHT
