@@ -1,0 +1,46 @@
+name: BTC NDS Averaging Backtest (30 Days)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "btc_nds_averaging_backtest.py"
+      - ".github/workflows/btc_nds_averaging_backtest.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: btc-nds-averaging-backtest
+  cancel-in-progress: false
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests
+
+      - name: Run 30-day BTC NDS averaging backtest
+        run: python -u btc_nds_averaging_backtest.py
+
+      - name: Upload backtest results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: btc-nds-averaging-results
+          path: btc_nds_averaging_results/
+          if-no-files-found: warn
+          retention-days: 30
