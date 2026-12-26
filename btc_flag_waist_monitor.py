@@ -259,21 +259,51 @@ def waist_touched(df, flag):
 def newly_confirmed_nodes(df, flag, existing, hit_time):
     ps=pivots(df,1,1)
     after=[p for p in ps if p["time"] > hit_time]
-    chosen=list(existing)
-    # Pivot indices shift as the rolling 1m candle window advances; compare timestamps instead.
-    last_time=pd.Timestamp(chosen[-1]["time"]) if chosen else pd.Timestamp(hit_time)
-    for p in after:
-        if pd.Timestamp(p["time"]) <= last_time: continue
+    a_price=float(flag["A"]["price"])
+    waist=float(flag["waist"])
+    chosen=[]
+
+    # Keep only nodes that satisfy the current hook rules. This also discards
+    # stale node values saved by the previous, opposite-side rule.
+    previous_price=waist
+    previous_time=pd.Timestamp(hit_time)
+    expected_kind="L" if flag["direction"]=="BULL" else "H"
+    for node in existing:
+        node_time=pd.Timestamp(node["time"])
+        price=float(node["price"])
+        if node_time <= previous_time or node.get("kind") != expected_kind:
+            break
         if flag["direction"]=="BULL":
-            if p["kind"]!="L" or p["price"] >= flag["waist"]: continue
-            if len(chosen)==1 and p["price"] >= chosen[0]["price"]: continue
-            if len(chosen)==2 and p["price"] >= chosen[1]["price"]: continue
+            valid=(a_price < price < previous_price)
         else:
-            if p["kind"]!="H" or p["price"] <= flag["waist"]: continue
-            if len(chosen)==1 and p["price"] <= chosen[0]["price"]: continue
-            if len(chosen)==2 and p["price"] <= chosen[1]["price"]: continue
-        chosen.append(p); last_time=pd.Timestamp(p["time"])
-        if len(chosen)==2: break
+            valid=(previous_price < price < a_price)
+        if not valid:
+            break
+        chosen.append(node)
+        previous_price=price
+        previous_time=node_time
+
+    # Node 1 is the waist (C). Bullish nodes 2/3 are successively lower lows
+    # above A; bearish nodes 2/3 are successively higher highs below A.
+    last_time=previous_time
+    for p in after:
+        p_time=pd.Timestamp(p["time"])
+        if p_time <= last_time:
+            continue
+        if p["kind"] != expected_kind:
+            continue
+        price=float(p["price"])
+        if flag["direction"]=="BULL":
+            if not (a_price < price < previous_price):
+                continue
+        else:
+            if not (previous_price < price < a_price):
+                continue
+        chosen.append(p)
+        previous_price=price
+        last_time=p_time
+        if len(chosen)==2:
+            break
     return chosen
 
 def monitor_timeframe(flag_df, node_df, interval, state_path):
