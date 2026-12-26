@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""BTC flag-waist / descending-node monitor. Chart-only Telegram alerts."""
+import os, json, time, io, logging
+from datetime import datetime, timezone
+import requests
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.patches import FancyArrowPatch
+
+BASE = "https://api.binance.com/api/v3/klines"
+SYMBOL = "BTCUSDT"
+INTERVAL_FLAG = "10m"
+INTERVAL_NODES = "1m"
+STATE_FILE = "btc_flag_waist_state.json"
+CHART_DIR = "btc_flag_charts"
+LOOKBACK_10M = 350
+LOOKBACK_1M = 500
+PIVOT_LEFT = 2
+PIVOT_RIGHT = 2
+LEG_RATIO_MIN = 0.86
+LEG_RATIO_MAX = 1.14
+WAIST_TOUCH_TOL = 0.0015
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN")
+TELEGRAM_CHAT = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_CHAT")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+def fetch_klines(interval, limit):
+    r = requests.get(BASE, params={"symbol": SYMBOL, "interval": interval, "limit": limit}, timeout=20)
+    r.raise_for_status()
+    rows = r.json()
+    cols = ["open_time","open","high","low","close","volume","close_time","qav","trades","tbbav","tbqav","ignore"]
+    df = pd.DataFrame(rows, columns=cols)
+    for c in ("open","high","low","close","volume"):
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    df["open_time"] = pd.to_datetime(df["open_time"], unit="ms", utc=True)
+    # Exclude the currently-forming candle to avoid repainting.
+    return df.iloc[:-1].reset_index(drop=True)
+
+def pivots(df, left=PIVOT_LEFT, right=PIVOT_RIGHT):
+    out=[]
+    for i in range(left, len(df)-right):
+        lo=float(df.low.iloc[i]); hi=float(df.high.iloc[i])
+        if lo <= float(df.low.iloc[i-left:i+right+1].min()):
+            if lo < float(df.low.iloc[i-left:i].min()) and lo <= float(df.low.iloc[i+1:i+right+1].min()):
+                out.append({"i":i,"kind":"L","price":lo,"time":df.open_time.iloc[i]})
+        if hi >= float(df.high.iloc[i-left:i+right+1].max()):
+            if hi > float(df.high.iloc[i-left:i].max()) and hi >= float(df.high.iloc[i+1:i+right+1].max()):
+                out.append({"i":i,"kind":"H","price":hi,"time":df.open_time.iloc[i]})
+    return sorted(out, key=lambda x:x["i"])
+
+def find_latest_flag(df):
+    ps=pivots(df, 2, 2)
+    found=[]
+    # Four alternating pivots: bullish low-high-low-high; bearish high-low-high-low.
+    for j in range(len(ps)-3):
+        a,b,c,d=ps[j:j+4]
+        if not (a["kind"]==c["kind"] and b["kind"]==d["kind"] and a["kind"]!=b["kind"]):
+            continue
+        if not (a["i"] < b["i"] < c["i"] < d["i"]):
+            continue
+        if a["kind"]=="L":
+            direction="BULL"
+            leg1=b["price"]-a["price"]
+            correction=b["price"]-c["price"]
+            leg3=d["price"]-c["price"]
+            valid=leg1>0 and correction>0 and leg3>0 and LEG_RATIO_MIN <= leg3/leg1 <= LEG_RATIO_MAX
+        else:
+            direction="BEAR"
+            leg1=a["price"]-b["price"]
+            correction=c["price"]-b["price"]
+            leg3=c["price"]-d["price"]
+            valid=leg1>0 and correction>0 and leg3>0 and LEG_RATIO_MIN <= leg3/leg1 <= LEG_RATIO_MAX
+        if valid:
+            found.append({"direction":direction,"A":a,"B":b,"C":c,"D":d,
+                          "waist":c["price"],"id":f'{direction}_{int(c["time"].timestamp())}_{int(d["time"].timestamp())}'})
+    return found[-1] if found else None
+
+def load_state():
+    try:
+        with open(STATE_FILE,"r",encoding="utf-8") as f: return json.load(f)
+    except Exception: return {"active":None,"sent":[]}
+
+def save_state(s):
+    with open(STATE_FILE,"w",encoding="utf-8") as f: json.dump(s,f,ensure_ascii=False,indent=2)
+
+def send_photo(path):
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT:
+        logging.warning("Telegram credentials missing; chart generated but not sent.")
+        return False
+    url=f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
+    with open(path,"rb") as photo:
+        r=requests.post(url,data={"chat_id":TELEGRAM_CHAT},files={"photo":photo},timeout=30)
+    r.raise_for_status()
+    return True
+
+def draw_chart(df, flag, nodes, stage):
+    os.makedirs(CHART_DIR,exist_ok=True)
+    view=df.tail(180).copy().reset_index(drop=True)
+    fig,ax=plt.subplots(figsize=(16,8),dpi=150)
+    width=0.62
+    for i,row in view.iterrows():
+        up=row.close>=row.open
+        color="#16a34a" if up else "#dc2626"
+        ax.vlines(i,row.low,row.high,color=color,linewidth=1)
+        bottom=min(row.open,row.close); height=max(abs(row.close-row.open),0.01)
+        ax.add_patch(plt.Rectangle((i-width/2,bottom),width,height,facecolor=color,edgecolor=color,linewidth=.5))
+    offset=len(df)-len(view)
+    def mark(label,node,color):
+        x=node["i"]-offset
+        if 0<=x<len(view):
+            y=node["price"]
+            ax.scatter([x],[y],s=95,color=color,zorder=6,edgecolors="white",linewidths=1)
+            ax.annotate(label,(x,y),xytext=(0,13 if label!="1" else -22),textcoords="offset points",
+                        ha="center",va="center",fontsize=13,fontweight="bold",color=color,
+                        bbox=dict(boxstyle="round,pad=.22",fc="#111827",ec=color,alpha=.92))
+    for k in ("A","B","C","D"):
+        n=flag[k]; x=n["i"]-offset
+        if 0<=x<len(view):
+            ax.scatter([x],[n["price"]],s=45,color="#64748b",zorder=4)
+            ax.annotate(k,(x,n["price"]),xytext=(0,8),textcoords="offset points",ha="center",fontsize=8,color="#94a3b8")
+    n1={"i":int((df.open_time-flag["C"]["time"]).abs().idxmin()),"price":flag["waist"]}
+    mark("1",n1,"#f59e0b")
+    for num,node in enumerate(nodes, start=2): mark(str(num),node,"#38bdf8")
+    ax.axhline(flag["waist"],color="#f59e0b",linestyle="--",linewidth=1.1,alpha=.85)
+    ax.set_title(f"BTCUSDT | {INTERVAL_FLAG} FLAG + {INTERVAL_NODES} NODES | {flag['direction']} | {stage}",color="white",fontsize=14)
+    ax.set_facecolor("#0b1220"); fig.patch.set_facecolor("#0b1220")
+    ax.tick_params(colors="#cbd5e1"); ax.grid(alpha=.14,color="#94a3b8")
+    ax.set_ylabel("Price (USDT)",color="#cbd5e1")
+    ticks=list(range(0,len(view),max(1,len(view)//8)))
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([view.open_time.iloc[t].strftime("%m-%d %H:%M") for t in ticks],rotation=20,ha="right")
+    for spine in ax.spines.values(): spine.set_color("#475569")
+    fig.tight_layout()
+    path=f"{CHART_DIR}/{flag['id']}_{stage}.png"
+    fig.savefig(path,bbox_inches="tight",facecolor=fig.get_facecolor()); plt.close(fig)
+    return path
+
+def waist_touched(df, flag):
+    after=df[df.open_time > flag["D"]["time"]]
+    if after.empty: return False
+    w=flag["waist"]
+    if flag["direction"]=="BULL":
+        return bool((after.low <= w*(1+WAIST_TOUCH_TOL)).any())
+    return bool((after.high >= w*(1-WAIST_TOUCH_TOL)).any())
+
+def newly_confirmed_nodes(df, flag, existing):
+    ps=pivots(df,1,1)
+    after=[p for p in ps if p["time"] > flag["C"]["time"]]
+    chosen=list(existing)
+    last_idx=chosen[-1]["i"] if chosen else -1
+    for p in after:
+        if p["i"] <= last_idx: continue
+        if flag["direction"]=="BULL":
+            if p["kind"]!="L" or p["price"] >= flag["waist"]: continue
+            if len(chosen)==1 and p["price"] >= chosen[0]["price"]: continue
+            if len(chosen)==2 and p["price"] >= chosen[1]["price"]: continue
+        else:
+            if p["kind"]!="H" or p["price"] <= flag["waist"]: continue
+            if len(chosen)==1 and p["price"] <= chosen[0]["price"]: continue
+            if len(chosen)==2 and p["price"] <= chosen[1]["price"]: continue
+        chosen.append(p); last_idx=p["i"]
+        if len(chosen)==2: break
+    return chosen
+
+def main():
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT:
+        logging.warning("Telegram token/chat ID not configured; scanner will still run and render charts.")
+    f10=fetch_klines(INTERVAL_FLAG,LOOKBACK_10M)
+    f1=fetch_klines(INTERVAL_NODES,LOOKBACK_1M)
+    flag=find_latest_flag(f10)
+    if not flag:
+        logging.info("No valid BTC flag found.")
+        return
+    state=load_state()
+    active=state.get("active")
+    if not active or active.get("id")!=flag["id"]:
+        state["active"]={"id":flag["id"],"direction":flag["direction"],"nodes":[],"waist_alerted":False}
+        active=state["active"]
+        save_state(state)
+    if not active.get("waist_alerted"):
+        if waist_touched(f10,flag):
+            path=draw_chart(f10,flag,[], "WAIST_HIT_NODE_1")
+            send_photo(path)
+            active["waist_alerted"]=True
+            state["active"]=active; save_state(state)
+        else:
+            logging.info("Valid flag found; waiting for waist retest.")
+        return
+    existing=active.get("nodes",[])
+    found=newly_confirmed_nodes(f1,flag,existing)
+    if len(found)>len(existing):
+        active["nodes"]=found
+        stage=f"NODE_{len(found)+1}"  # 2 then 3
+        path=draw_chart(f1,flag,found,stage)
+        send_photo(path)
+        state["active"]=active; save_state(state)
+    else:
+        logging.info("No new lower/higher confirmed node.")
+if __name__=="__main__":
+    main()
