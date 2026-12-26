@@ -9,7 +9,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import FancyArrowPatch
 
-BASE = "https://api.binance.com/api/v3/klines"
+# Binance public market-data mirror; avoids regional restrictions on api.binance.com.
+BASE = "https://data-api.binance.vision/api/v3/klines"
 SYMBOL = "BTCUSDT"
 INTERVAL_FLAG = "10m"
 INTERVAL_NODES = "1m"
@@ -26,16 +27,58 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN")
 TELEGRAM_CHAT = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_CHAT")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
-def fetch_klines(interval, limit):
-    r = requests.get(BASE, params={"symbol": SYMBOL, "interval": interval, "limit": limit}, timeout=20)
-    r.raise_for_status()
-    rows = r.json()
+def _request_1m_rows(limit):
+    """Fetch enough recent 1m candles, paging backwards when more than 1000 are needed."""
+    rows = []
+    end_time = None
+    remaining = limit
+    while remaining > 0:
+        page_size = min(1000, remaining)
+        params = {"symbol": SYMBOL, "interval": "1m", "limit": page_size}
+        if end_time is not None:
+            params["endTime"] = end_time
+        response = requests.get(BASE, params=params, timeout=25)
+        response.raise_for_status()
+        page = response.json()
+        if not page:
+            break
+        rows = page + rows
+        remaining = limit - len(rows)
+        end_time = int(page[0][0]) - 1
+        if len(page) < page_size:
+            break
+        time.sleep(0.15)
+    # De-duplicate page boundaries and retain chronological order.
+    unique = {int(row[0]): row for row in rows}
+    return [unique[k] for k in sorted(unique)][-limit:]
+
+
+def _rows_to_frame(rows):
     cols = ["open_time","open","high","low","close","volume","close_time","qav","trades","tbbav","tbqav","ignore"]
     df = pd.DataFrame(rows, columns=cols)
-    for c in ("open","high","low","close","volume"):
-        df[c] = pd.to_numeric(df[c], errors="coerce")
+    for col in ("open","high","low","close","volume"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
     df["open_time"] = pd.to_datetime(df["open_time"], unit="ms", utc=True)
-    # Exclude the currently-forming candle to avoid repainting.
+    return df
+
+
+def fetch_klines(interval, limit):
+    if interval == "10m":
+        # Binance has no native 10m interval. Build exact UTC 10m candles from 1m data.
+        minute_rows = _request_1m_rows(limit * 10 + 20)
+        minute_df = _rows_to_frame(minute_rows)
+        indexed = minute_df.set_index("open_time")
+        candles = indexed.resample("10min", label="left", closed="left").agg({
+            "open":"first", "high":"max", "low":"min", "close":"last", "volume":"sum"
+        }).dropna(subset=["open","high","low","close"]).reset_index()
+        # Keep only fully closed 10m buckets.
+        now = pd.Timestamp.now(tz="UTC")
+        candles = candles[candles.open_time + pd.Timedelta(minutes=10) <= now]
+        return candles.tail(limit).reset_index(drop=True)
+
+    rows = _request_1m_rows(limit + 1)
+    df = _rows_to_frame(rows)
+    # Exclude the currently-forming 1m candle to avoid repainting.
     return df.iloc[:-1].reset_index(drop=True)
 
 def pivots(df, left=PIVOT_LEFT, right=PIVOT_RIGHT):
