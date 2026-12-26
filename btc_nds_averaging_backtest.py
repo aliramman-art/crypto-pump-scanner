@@ -12,6 +12,7 @@ LOT=0.01; BTC_PER_LOT=1.0; LEVERAGE=50.0
 MAINTENANCE_RATE=0.50
 LEFT=RIGHT=2; MAX_AGE_H4=12; START_EXTREME=5
 GAPS=[0.30,0.50,0.75,1.00,1.50]
+MAX_ADDS_LIST=[1,2,3,4,5,7,10]
 NET_TARGET_PCT=0.05; COST_SIDE_PCT=0.04; MAX_HOURS=24
 OUT=Path("btc_nds_averaging_results"); OUT.mkdir(exist_ok=True)
 S=requests.Session(); S.headers.update({"User-Agent":"BTC-NDS-Averaging-Backtest/1.0","Accept":"application/json"})
@@ -134,7 +135,7 @@ def finish(active,candle,reason,gap):
       "max_dd_usd":active["max_dd"],"max_margin_usd":active["max_margin"],
       "margin_call":active["margin_call"],"reason":reason}
 
-def run_one(candles,gap,side):
+def run_one(candles,gap,side,max_adds):
     balance=START_BALANCE; active=None; trades=[]; peak=START_BALANCE; max_entries=0
     step=gap/100; q=LOT*BTC_PER_LOT
     for c in candles:
@@ -145,6 +146,7 @@ def run_one(candles,gap,side):
             continue
         # Adverse levels are processed before profit targets if both are touched in one OHLC candle.
         while True:
+            if len(active["pos"])-1>=max_adds: break
             level=active["last_add"]*(1-step if side=="LONG" else 1+step)
             touched=c["low"]<=level if side=="LONG" else c["high"]>=level
             if not touched: break
@@ -178,7 +180,7 @@ def run_one(candles,gap,side):
                 "age_hours":(candles[-1]["time"]-active["start"])/3600,"margin_call":active["margin_call"]}
     wins=sum(t["net_usd"]>0 for t in trades); n=len(trades)
     durations=[t["hours"] for t in trades]
-    summary={"direction":side,"gap_pct":gap,"closed_baskets":n,"wins":wins,"losses":n-wins,
+    summary={"direction":side,"gap_pct":gap,"max_adds":max_adds,"closed_baskets":n,"wins":wins,"losses":n-wins,
       "win_rate_pct":round(wins/n*100,2) if n else 0,
       "closed_within_24h_pct":round(sum(t["hours"]<=24 for t in trades)/n*100,2) if n else 0,
       "avg_hours":round(sum(durations)/len(durations),2) if durations else None,
@@ -198,8 +200,9 @@ def main():
     # No overall direction filter: compare independent LONG-only and SHORT-only runs.
     for side in ("LONG","SHORT"):
         for gap in GAPS:
-            summary,trades=run_one(m5,gap,side); summaries.append(summary); trades_all.extend(trades)
-            print(json.dumps(summary,ensure_ascii=False))
+            for max_adds in MAX_ADDS_LIST:
+                summary,trades=run_one(m5,gap,side,max_adds); summaries.append(summary); trades_all.extend(trades)
+                print(json.dumps(summary,ensure_ascii=False))
     summaries.sort(key=lambda x:(x["win_rate_pct"],x["net_pnl_usd"]),reverse=True)
     with (OUT/"gap_comparison.csv").open("w",newline="",encoding="utf-8") as f:
         w=csv.DictWriter(f,fieldnames=list(summaries[0])); w.writeheader(); w.writerows(summaries)
@@ -211,7 +214,7 @@ def main():
         "last_m5_utc":datetime.fromtimestamp(m5[-1]["time"],timezone.utc).isoformat()},
       "account":{"balance_usd":START_BALANCE,"balance_cents":10000,"lot_each_entry":LOT,
         "assumed_btc_per_lot":BTC_PER_LOT,"assumed_leverage":LEVERAGE},
-      "assumptions":{"add_gaps_pct":GAPS,"net_target_pct":NET_TARGET_PCT,
+      "assumptions":{"add_gaps_pct":GAPS,"max_additional_entries_tested":MAX_ADDS_LIST,"net_target_pct":NET_TARGET_PCT,
         "estimated_cost_per_side_pct":COST_SIDE_PCT,"max_hold_hours":MAX_HOURS,
         "direction":"No overall trend filter; independent always-LONG and always-SHORT variants.",
         "paper_only":True,"contract_size_and_costs_must_be_verified_with_broker":True},
