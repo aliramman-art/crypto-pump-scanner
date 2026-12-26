@@ -225,7 +225,7 @@ def main():
         save_state(state)
     if not active.get("waist_alerted"):
         if waist_touched(f15,flag):
-            hit_rows=f15[(f15.open_time > flag["D"]["time"]) & (f15.low <= flag["waist"]*(1+WAIST_TOUCH_TOL))] if flag["direction"]=="BULL" else f10[(f15.open_time > flag["D"]["time"]) & (f15.high >= flag["waist"]*(1-WAIST_TOUCH_TOL))]
+            hit_rows=f15[(f15.open_time > flag["D"]["time"]) & (f15.low <= flag["waist"]*(1+WAIST_TOUCH_TOL))] if flag["direction"]=="BULL" else f15[(f15.open_time > flag["D"]["time"]) & (f15.high >= flag["waist"]*(1-WAIST_TOUCH_TOL))]
             hit_time=hit_rows.open_time.iloc[0].isoformat() if not hit_rows.empty else datetime.now(timezone.utc).isoformat()
             path=draw_chart(f15,flag,[], "WAIST_HIT_NODE_1")
             if send_photo(path):
