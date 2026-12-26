@@ -127,7 +127,17 @@ def load_state():
     except Exception: return {"active":None,"sent":[]}
 
 def save_state(s):
-    with open(STATE_FILE,"w",encoding="utf-8") as f: json.dump(s,f,ensure_ascii=False,indent=2)
+    # Pandas pivot timestamps must be converted before JSON persistence.
+    def json_safe(value):
+        if isinstance(value, dict):
+            return {k: json_safe(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [json_safe(v) for v in value]
+        if hasattr(value, "isoformat"):
+            return value.isoformat()
+        return value
+    with open(STATE_FILE,"w",encoding="utf-8") as f:
+        json.dump(json_safe(s),f,ensure_ascii=False,indent=2)
 
 def send_photo(path):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT:
@@ -141,7 +151,7 @@ def send_photo(path):
 
 def draw_chart(df, flag, nodes, stage):
     os.makedirs(CHART_DIR,exist_ok=True)
-    view=df.tail(180).copy().reset_index(drop=True)
+    view=df.tail(80 if stage == "WAIST_HIT_NODE_1" else 180).copy().reset_index(drop=True)
     fig,ax=plt.subplots(figsize=(16,8),dpi=150)
     width=0.62
     for i,row in view.iterrows():
