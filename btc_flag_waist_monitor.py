@@ -96,33 +96,76 @@ def pivots(df, left=PIVOT_LEFT, right=PIVOT_RIGHT):
     return sorted(out, key=lambda x:x["i"])
 
 def find_latest_flag(df):
+    """Find the newest valid flag and log near-miss candidates for diagnosis."""
     ps=pivots(df, 2, 2)
     found=[]
-    # Four alternating pivots: bullish low-high-low-high; bearish high-low-high-low.
+    candidates=[]
+    cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(hours=MAX_FLAG_AGE_HOURS)
+
+    # Examine every four-pivot alternating sequence, not only valid patterns.
     for j in range(len(ps)-3):
         a,b,c,d=ps[j:j+4]
         if not (a["kind"]==c["kind"] and b["kind"]==d["kind"] and a["kind"]!=b["kind"]):
             continue
         if not (a["i"] < b["i"] < c["i"] < d["i"]):
             continue
+
         if a["kind"]=="L":
             direction="BULL"
             leg1=b["price"]-a["price"]
             correction=b["price"]-c["price"]
             leg3=d["price"]-c["price"]
-            valid=leg1>0 and correction>0 and leg3>0 and leg1/a["price"] >= MIN_LEG1_PCT and LEG_RATIO_MIN <= leg3/leg1 <= LEG_RATIO_MAX
         else:
             direction="BEAR"
             leg1=a["price"]-b["price"]
             correction=c["price"]-b["price"]
             leg3=c["price"]-d["price"]
-            valid=leg1>0 and correction>0 and leg3>0 and leg1/a["price"] >= MIN_LEG1_PCT and LEG_RATIO_MIN <= leg3/leg1 <= LEG_RATIO_MAX
-        if valid:
-            found.append({"direction":direction,"A":a,"B":b,"C":c,"D":d,
-                          "waist":c["price"],"id":f'{direction}_{int(c["time"].timestamp())}_{int(d["time"].timestamp())}'})
-    cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(hours=MAX_FLAG_AGE_HOURS)
-    recent = [f for f in found if pd.Timestamp(f["D"]["time"]) >= cutoff]
-    return recent[-1] if recent else None
+
+        leg1_pct=(leg1/a["price"]*100) if a["price"] else 0.0
+        ratio=(leg3/leg1) if leg1>0 else 0.0
+        age_hours=(pd.Timestamp.now(tz="UTC")-pd.Timestamp(d["time"])).total_seconds()/3600
+        geometry_ok=leg1>0 and correction>0 and leg3>0
+        size_ok=leg1_pct >= MIN_LEG1_PCT*100
+        ratio_ok=LEG_RATIO_MIN <= ratio <= LEG_RATIO_MAX
+        age_ok=pd.Timestamp(d["time"]) >= cutoff
+
+        reasons=[]
+        if not geometry_ok: reasons.append("invalid_leg_geometry")
+        if not size_ok: reasons.append("too_small")
+        if not ratio_ok: reasons.append("leg_ratio")
+        if not age_ok: reasons.append("stale")
+
+        item={"direction":direction,"A":a,"B":b,"C":c,"D":d,
+              "waist":c["price"],
+              "id":f'{direction}_{int(c["time"].timestamp())}_{int(d["time"].timestamp())}',
+              "leg1_pct":leg1_pct,"ratio":ratio,"age_hours":age_hours,
+              "geometry_ok":geometry_ok,"size_ok":size_ok,
+              "ratio_ok":ratio_ok,"age_ok":age_ok,"reasons":reasons}
+        candidates.append(item)
+        if geometry_ok and size_ok and ratio_ok and age_ok:
+            found.append(item)
+
+    # Diagnostics make it clear whether the bottleneck is size, symmetry, or age.
+    geometric=[x for x in candidates if x["geometry_ok"]]
+    logging.info(
+        "Flag scan diagnostics: pivots=%d alternating_candidates=%d geometric=%d "
+        "size_pass=%d ratio_pass=%d fresh=%d fully_valid=%d "
+        "(min_leg1=%.3f%%, ratio=%.2f-%.2f, max_age=%dh)",
+        len(ps),len(candidates),len(geometric),
+        sum(x["size_ok"] for x in geometric),
+        sum(x["ratio_ok"] for x in geometric),
+        sum(x["age_ok"] for x in geometric),len(found),
+        MIN_LEG1_PCT*100,LEG_RATIO_MIN,LEG_RATIO_MAX,MAX_FLAG_AGE_HOURS
+    )
+    for item in sorted(geometric,key=lambda x:x["D"]["time"],reverse=True)[:5]:
+        logging.info(
+            "Flag candidate %s D=%s leg1=%.3f%% ratio=%.3f age=%.1fh rejected=%s",
+            item["direction"],item["D"]["time"].isoformat(),
+            item["leg1_pct"],item["ratio"],item["age_hours"],
+            ",".join(item["reasons"]) if item["reasons"] else "none"
+        )
+
+    return found[-1] if found else None
 
 def load_state():
     try:
