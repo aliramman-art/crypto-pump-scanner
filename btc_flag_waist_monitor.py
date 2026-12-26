@@ -22,6 +22,7 @@ PIVOT_LEFT = 2
 PIVOT_RIGHT = 2
 LEG_RATIO_MIN = 0.86
 LEG_RATIO_MAX = 1.14
+MIN_LEG1_PCT = 0.005  # Reject small flags: first impulse must span at least 0.5% of BTC price.
 WAIST_TOUCH_TOL = 0.0015
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN")
 TELEGRAM_CHAT = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_CHAT")
@@ -108,13 +109,13 @@ def find_latest_flag(df):
             leg1=b["price"]-a["price"]
             correction=b["price"]-c["price"]
             leg3=d["price"]-c["price"]
-            valid=leg1>0 and correction>0 and leg3>0 and LEG_RATIO_MIN <= leg3/leg1 <= LEG_RATIO_MAX
+            valid=leg1>0 and correction>0 and leg3>0 and leg1/a["price"] >= MIN_LEG1_PCT and LEG_RATIO_MIN <= leg3/leg1 <= LEG_RATIO_MAX
         else:
             direction="BEAR"
             leg1=a["price"]-b["price"]
             correction=c["price"]-b["price"]
             leg3=c["price"]-d["price"]
-            valid=leg1>0 and correction>0 and leg3>0 and LEG_RATIO_MIN <= leg3/leg1 <= LEG_RATIO_MAX
+            valid=leg1>0 and correction>0 and leg3>0 and leg1/a["price"] >= MIN_LEG1_PCT and LEG_RATIO_MIN <= leg3/leg1 <= LEG_RATIO_MAX
         if valid:
             found.append({"direction":direction,"A":a,"B":b,"C":c,"D":d,
                           "waist":c["price"],"id":f'{direction}_{int(c["time"].timestamp())}_{int(d["time"].timestamp())}'})
