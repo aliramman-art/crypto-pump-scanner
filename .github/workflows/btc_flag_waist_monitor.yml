@@ -31,6 +31,6 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add btc_flag_waist_state.json btc_flag_charts/ || true
+          git add btc_flag_waist_state*.json btc_flag_charts/ || true
           git diff --cached --quiet || git commit -m "Update BTC flag monitor state and charts"
           git push
