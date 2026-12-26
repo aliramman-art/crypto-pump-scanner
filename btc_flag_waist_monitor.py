@@ -106,9 +106,10 @@ def draw_chart(df, flag, nodes, stage):
         ax.vlines(i,row.low,row.high,color=color,linewidth=1)
         bottom=min(row.open,row.close); height=max(abs(row.close-row.open),0.01)
         ax.add_patch(plt.Rectangle((i-width/2,bottom),width,height,facecolor=color,edgecolor=color,linewidth=.5))
-    offset=len(df)-len(view)
+    def time_x(ts):
+        return int((view.open_time - ts).abs().idxmin()) if len(view) else -1
     def mark(label,node,color):
-        x=node["i"]-offset
+        x=time_x(node["time"])
         if 0<=x<len(view):
             y=node["price"]
             ax.scatter([x],[y],s=95,color=color,zorder=6,edgecolors="white",linewidths=1)
@@ -116,11 +117,11 @@ def draw_chart(df, flag, nodes, stage):
                         ha="center",va="center",fontsize=13,fontweight="bold",color=color,
                         bbox=dict(boxstyle="round,pad=.22",fc="#111827",ec=color,alpha=.92))
     for k in ("A","B","C","D"):
-        n=flag[k]; x=n["i"]-offset
+        n=flag[k]; x=time_x(n["time"])
         if 0<=x<len(view):
             ax.scatter([x],[n["price"]],s=45,color="#64748b",zorder=4)
             ax.annotate(k,(x,n["price"]),xytext=(0,8),textcoords="offset points",ha="center",fontsize=8,color="#94a3b8")
-    n1={"i":int((df.open_time-flag["C"]["time"]).abs().idxmin()),"price":flag["waist"]}
+    n1={"time":flag["C"]["time"],"price":flag["waist"]}
     mark("1",n1,"#f59e0b")
     for num,node in enumerate(nodes, start=2): mark(str(num),node,"#38bdf8")
     ax.axhline(flag["waist"],color="#f59e0b",linestyle="--",linewidth=1.1,alpha=.85)
@@ -145,9 +146,9 @@ def waist_touched(df, flag):
         return bool((after.low <= w*(1+WAIST_TOUCH_TOL)).any())
     return bool((after.high >= w*(1-WAIST_TOUCH_TOL)).any())
 
-def newly_confirmed_nodes(df, flag, existing):
+def newly_confirmed_nodes(df, flag, existing, hit_time):
     ps=pivots(df,1,1)
-    after=[p for p in ps if p["time"] > flag["C"]["time"]]
+    after=[p for p in ps if p["time"] > hit_time]
     chosen=list(existing)
     last_idx=chosen[-1]["i"] if chosen else -1
     for p in after:
@@ -181,21 +182,25 @@ def main():
         save_state(state)
     if not active.get("waist_alerted"):
         if waist_touched(f10,flag):
+            hit_rows=f10[(f10.open_time > flag["D"]["time"]) & (f10.low <= flag["waist"]*(1+WAIST_TOUCH_TOL))] if flag["direction"]=="BULL" else f10[(f10.open_time > flag["D"]["time"]) & (f10.high >= flag["waist"]*(1-WAIST_TOUCH_TOL))]
+            hit_time=hit_rows.open_time.iloc[0].isoformat() if not hit_rows.empty else datetime.now(timezone.utc).isoformat()
             path=draw_chart(f10,flag,[], "WAIST_HIT_NODE_1")
-            send_photo(path)
-            active["waist_alerted"]=True
-            state["active"]=active; save_state(state)
+            if send_photo(path):
+                active["waist_alerted"]=True
+                active["waist_hit_time"]=hit_time
+                state["active"]=active; save_state(state)
         else:
             logging.info("Valid flag found; waiting for waist retest.")
         return
     existing=active.get("nodes",[])
-    found=newly_confirmed_nodes(f1,flag,existing)
+    hit_time=pd.Timestamp(active.get("waist_hit_time",flag["C"]["time"]))
+    found=newly_confirmed_nodes(f1,flag,existing,hit_time)
     if len(found)>len(existing):
         active["nodes"]=found
         stage=f"NODE_{len(found)+1}"  # 2 then 3
         path=draw_chart(f1,flag,found,stage)
-        send_photo(path)
-        state["active"]=active; save_state(state)
+        if send_photo(path):
+            state["active"]=active; save_state(state)
     else:
         logging.info("No new lower/higher confirmed node.")
 if __name__=="__main__":
