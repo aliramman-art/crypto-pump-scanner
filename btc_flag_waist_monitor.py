@@ -339,6 +339,31 @@ def monitor_timeframe(flag_df, node_df, interval, state_path):
         return
     existing=active.get("nodes",[])
     hit_time=pd.Timestamp(active.get("waist_hit_time",flag["C"]["time"]))
+
+    # Migrate any nodes saved under the old, opposite-side rule before comparing
+    # counts; otherwise stale nodes could block delivery of the corrected hook.
+    valid_existing=[]
+    previous_price=float(flag["waist"])
+    previous_time=hit_time
+    expected_kind="L" if flag["direction"]=="BULL" else "H"
+    a_price=float(flag["A"]["price"])
+    for node in existing:
+        node_time=pd.Timestamp(node["time"])
+        price=float(node["price"])
+        if node_time <= previous_time or node.get("kind") != expected_kind:
+            break
+        valid=(a_price < price < previous_price) if flag["direction"]=="BULL" else (previous_price < price < a_price)
+        if not valid:
+            break
+        valid_existing.append(node)
+        previous_price=price
+        previous_time=node_time
+    if len(valid_existing) != len(existing):
+        existing=valid_existing
+        active["nodes"]=existing
+        state["active"]=active
+        save_state(state,state_path)
+
     found=newly_confirmed_nodes(node_df,flag,existing,hit_time)
     if len(found)>len(existing):
         active["nodes"]=found
