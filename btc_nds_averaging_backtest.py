@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""BTC NDS H4 + fixed-lot averaging backtest. Paper only; no order API is called."""
+"""BTC NDS H4 + fixed-margin averaging backtest. Paper only; no order API is called."""
 import csv, json, time
 from datetime import datetime, timezone
 from pathlib import Path
 import requests
 
-VERSION="1.1.0"; SYMBOL="PF_XBTUSD"
+VERSION="1.2.0"; SYMBOL="PF_XBTUSD"
 BASE="https://futures.kraken.com/api/charts/v1/trade"
 DAYS=30; START_BALANCE=100.0
 LOT=0.01; BTC_PER_LOT=1.0; LEVERAGE=50.0
@@ -136,50 +136,92 @@ def finish(active,candle,reason,gap):
       "margin_call":active["margin_call"],"reason":reason}
 
 def run_one(candles,gap,side,max_adds):
-    balance=START_BALANCE; active=None; trades=[]; peak=START_BALANCE; max_entries=0
-    step=gap/100; q=LOT*BTC_PER_LOT
+    balance=START_BALANCE; active=None; trades=[]; peak_equity=START_BALANCE
+    account_stopped=False; stopout_reason=None; stopout_time=None
+    max_account_dd=0.0; max_entries=0; q=LOT*BTC_PER_LOT; step=gap/100
     for c in candles:
         ts=c["time"]; px=c["close"]
         if active is None:
+            if account_stopped:
+                break
+            first_notional=px*q
+            first_margin=first_notional/LEVERAGE
+            if first_margin>balance:
+                account_stopped=True; stopout_reason="INSUFFICIENT_INITIAL_MARGIN"
+                stopout_time=datetime.fromtimestamp(ts,timezone.utc).isoformat()
+                break
             active={"side":side,"start":ts,"pos":[{"price":px,"qty":q}],"last_add":px,
-                    "max_dd":0.0,"max_margin":px*q/LEVERAGE,"margin_call":False,"fixed_entry_notional":px*q}
-            continue
-        # Adverse levels are processed before profit targets if both are touched in one OHLC candle.
-        while True:
-            if len(active["pos"])-1>=max_adds: break
+                    "max_dd":0.0,"max_margin":first_margin,"margin_call":False,
+                    "fixed_entry_notional":first_notional}
+            max_entries=max(max_entries,1)
+        # Process adverse additions before target checks. Each leg keeps the same
+        # USD notional, but an add is allowed only if equity covers its extra initial margin.
+        while len(active["pos"])-1<max_adds:
             level=active["last_add"]*(1-step if side=="LONG" else 1+step)
             touched=c["low"]<=level if side=="LONG" else c["high"]>=level
             if not touched: break
             before=stats(active["pos"],side,level)
-            # Keep USD notional and initial margin constant per leg.
             add_qty=active["fixed_entry_notional"]/level
-            equity=balance+before["net"]; req=(before["entry_notional"]+level*add_qty)/LEVERAGE
-            if req>max(0,equity):
-                active["margin_call"]=True; break
-            active["pos"].append({"price":level,"qty":add_qty}); active["last_add"]=level
-            active["max_margin"]=max(active["max_margin"],req); max_entries=max(max_entries,len(active["pos"]))
-            if len(active["pos"])>=100: active["margin_call"]=True; break
+            used_margin=before["entry_notional"]/LEVERAGE
+            add_margin=(level*add_qty)/LEVERAGE
+            equity_at_add=balance+before["net"]
+            free_margin=equity_at_add-used_margin
+            if free_margin<add_margin:
+                # Insufficient free margin blocks this add; it is not itself a liquidation.
+                break
+            active["pos"].append({"price":level,"qty":add_qty})
+            active["last_add"]=level
+            active["max_margin"]=max(active["max_margin"],used_margin+add_margin)
+            max_entries=max(max_entries,len(active["pos]))
+            if len(active["pos"])>=100:
+                break
+        # Account-wide equity and maintenance-margin stop-out check at the adverse
+        # intrabar extreme. If stop-out occurs, liquidate there and never trade again.
         adverse=c["low"] if side=="LONG" else c["high"]
-        z=stats(active["pos"],side,adverse); floating=balance+z["net"]; peak=max(peak,floating)
-        active["max_dd"]=max(active["max_dd"],peak-floating)
-        if active["margin_call"] or floating<=z["margin"]*MAINTENANCE_RATE:
-            t=finish(active,c,"ESTIMATED_MARGIN_CALL",gap); t["margin_call"]=True
-            trades.append(t); balance+=t["net_usd"]; active=None; continue
-        z=stats(active["pos"],side,px); wanted=z["entry_notional"]*NET_TARGET_PCT/100
+        z=stats(active["pos"],side,adverse)
+        floating=balance+z["net"]
+        maintenance_required=z["entry_notional"]/LEVERAGE*MAINTENANCE_RATE
+        peak_equity=max(peak_equity,floating)
+        dd=max(0.0,peak_equity-floating)
+        max_account_dd=max(max_account_dd,dd)
+        active["max_dd"]=max(active["max_dd"],dd)
+        if floating<=maintenance_required or floating<=0:
+            tc=dict(c); tc["close"]=adverse
+            t=finish(active,tc,"ACCOUNT_STOP_OUT",gap); t["margin_call"]=True
+            trades.append(t); balance+=t["net_usd"]
+            account_stopped=True; stopout_reason="MAINTENANCE_MARGIN_STOP_OUT"
+            stopout_time=datetime.fromtimestamp(ts,timezone.utc).isoformat()
+            active=None
+            break
+        z=stats(active["pos"],side,px)
+        wanted=z["entry_notional"]*NET_TARGET_PCT/100
         delta=(wanted+z["costs"])/z["qty"]
         target=z["avg"]+delta if side=="LONG" else z["avg"]-delta
         hit=c["high"]>=target if side=="LONG" else c["low"]<=target
         if hit:
             tc=dict(c); tc["close"]=target
-            t=finish(active,tc,"NET_PROFIT_TARGET",gap); trades.append(t); balance+=t["net_usd"]; active=None; continue
+            t=finish(active,tc,"NET_PROFIT_TARGET",gap)
+            trades.append(t); balance+=t["net_usd"]; active=None
+            if balance<=0:
+                account_stopped=True; stopout_reason="ACCOUNT_BALANCE_DEPLETED"
+                stopout_time=datetime.fromtimestamp(ts,timezone.utc).isoformat()
+                break
+            continue
         if ts-active["start"]>=MAX_HOURS*3600:
-            t=finish(active,c,"24H_TIME_LIMIT",gap); trades.append(t); balance+=t["net_usd"]; active=None
-    opened=None
+            t=finish(active,c,"24H_TIME_LIMIT",gap)
+            trades.append(t); balance+=t["net_usd"]; active=None
+            if balance<=0:
+                account_stopped=True; stopout_reason="ACCOUNT_BALANCE_DEPLETED"
+                stopout_time=datetime.fromtimestamp(ts,timezone.utc).isoformat()
+                break
+    opened=None; ending_equity=balance
     if active:
-        z=stats(active["pos"],active["side"],candles[-1]["close"])
-        opened={"direction":active["side"],"entries":len(active["pos"]),"avg_entry":z["avg"],
+        z=stats(active["pos"],side,candles[-1]["close"])
+        ending_equity=balance+z["net"]
+        opened={"direction":side,"entries":len(active["pos"]),"avg_entry":z["avg"],
                 "last_price":candles[-1]["close"],"floating_net_usd":z["net"],
-                "age_hours":(candles[-1]["time"]-active["start"])/3600,"margin_call":active["margin_call"]}
+                "age_hours":(candles[-1]["time"]-active["start"])/3600,
+                "margin_call":False}
     wins=sum(t["net_usd"]>0 for t in trades); n=len(trades)
     durations=[t["hours"] for t in trades]
     summary={"direction":side,"gap_pct":gap,"max_adds":max_adds,"closed_baskets":n,"wins":wins,"losses":n-wins,
@@ -187,10 +229,12 @@ def run_one(candles,gap,side,max_adds):
       "closed_within_24h_pct":round(sum(t["hours"]<=24 for t in trades)/n*100,2) if n else 0,
       "avg_hours":round(sum(durations)/len(durations),2) if durations else None,
       "net_pnl_usd":round(sum(t["net_usd"] for t in trades),4),
-      "ending_balance_usd":round(START_BALANCE+sum(t["net_usd"] for t in trades),4),
-      "max_drawdown_usd":round(max((t["max_dd_usd"] for t in trades),default=0),4),
+      "ending_balance_usd":round(balance,4),"ending_equity_usd":round(ending_equity,4),
+      "max_drawdown_usd":round(max_account_dd,4),
       "max_entries":max((t["entries"] for t in trades),default=max_entries),
-      "margin_call_baskets":sum(t["margin_call"] for t in trades),"open_basket":opened}
+      "margin_call_baskets":sum(t["margin_call"] for t in trades),
+      "account_stopped":account_stopped,"stopout_reason":stopout_reason,
+      "stopout_time_utc":stopout_time,"open_basket":opened}
     return summary,trades
 
 def main():
@@ -219,7 +263,7 @@ def main():
         "fixed_margin_per_entry_usd":round(m5[0]["close"]*LOT*BTC_PER_LOT/LEVERAGE,6),
         "entry_notional_per_leg_usd":round(m5[0]["close"]*LOT*BTC_PER_LOT,6),
         "quantity_rule":"BTC quantity recalculated per add so each leg keeps the same USD notional and initial margin."},
-      "assumptions":{"add_gaps_pct":GAPS,"gap_reference":"Each add is 5% adverse from the immediately previous add price (compounded).","margin_rule":"Fixed USD margin per leg; BTC quantity recalculated at each add price.","max_additional_entries_tested":MAX_ADDS_LIST,"net_target_pct":NET_TARGET_PCT,
+      "assumptions":{"add_gaps_pct":GAPS,"gap_reference":"Each add is 5% adverse from the immediately previous add price (compounded).","margin_rule":"Fixed USD margin per leg; BTC quantity recalculated at each add price.","account_stopout_rule":"Liquidate at the adverse intrabar extreme when equity is at or below 50% maintenance margin; permanently stop that simulation. Insufficient free margin blocks an add but is not itself a liquidation.","max_additional_entries_tested":MAX_ADDS_LIST,"net_target_pct":NET_TARGET_PCT,
         "estimated_cost_per_side_pct":COST_SIDE_PCT,"max_hold_hours":MAX_HOURS,
         "direction":"No overall trend filter; independent always-LONG and always-SHORT variants.",
         "paper_only":True,"contract_size_and_costs_must_be_verified_with_broker":True},
@@ -243,9 +287,9 @@ def main():
       "- First entry uses 0.01 lot as reference; subsequent BTC quantities are recalculated to keep USD notional and margin fixed.",
       "- Assumed contract size: 1 BTC per lot; verify BTCUSD specification in MT5.",
       "- Assumed leverage 1:50 and modeled transaction costs 0.04% per side; actual spread, commission, swaps and margin rules can change results.",
-      "- A basket closes at net-profit target, estimated margin call, or 24-hour time limit; no NDS reversal exit.",
-      "- Open basket at data end is reported separately and is not counted as a win.",
-      "- OHLC intrabar ambiguity is resolved conservatively: adverse additions before profit target."]
+      "- A basket closes at net-profit target, account-level maintenance-margin stop-out, or 24-hour time limit; after stop-out no further baskets are opened.",
+      "- Open basket at data end is reported separately; ending equity includes its floating PnL, while ending balance is realized cash.",
+      "- OHLC intrabar ambiguity is resolved conservatively: adverse additions and maintenance stop-out are checked before profit target."]
     (OUT/"report.md").write_text("\n".join(lines)+"\n",encoding="utf-8")
     print("\n"+"\n".join(lines)); print(f"Artifacts: {OUT}/")
 
