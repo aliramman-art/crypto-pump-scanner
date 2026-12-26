@@ -5,13 +5,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 import requests
 
-VERSION="1.0.0"; SYMBOL="PF_XBTUSD"
+VERSION="1.1.0"; SYMBOL="PF_XBTUSD"
 BASE="https://futures.kraken.com/api/charts/v1/trade"
 DAYS=30; START_BALANCE=100.0
 LOT=0.01; BTC_PER_LOT=1.0; LEVERAGE=50.0
 MAINTENANCE_RATE=0.50
 LEFT=RIGHT=2; MAX_AGE_H4=12; START_EXTREME=5
-GAPS=[0.30,0.50,0.75,1.00,1.50,2.00,2.50,3.00,4.00,5.00]
+GAPS=[5.00]
 MAX_ADDS_LIST=[1,2,3,4,5,7,10]
 NET_TARGET_PCT=0.05; COST_SIDE_PCT=0.04; MAX_HOURS=24
 OUT=Path("btc_nds_averaging_results"); OUT.mkdir(exist_ok=True)
@@ -142,7 +142,7 @@ def run_one(candles,gap,side,max_adds):
         ts=c["time"]; px=c["close"]
         if active is None:
             active={"side":side,"start":ts,"pos":[{"price":px,"qty":q}],"last_add":px,
-                    "max_dd":0.0,"max_margin":px*q/LEVERAGE,"margin_call":False}
+                    "max_dd":0.0,"max_margin":px*q/LEVERAGE,"margin_call":False,"fixed_entry_notional":px*q}
             continue
         # Adverse levels are processed before profit targets if both are touched in one OHLC candle.
         while True:
@@ -151,10 +151,12 @@ def run_one(candles,gap,side,max_adds):
             touched=c["low"]<=level if side=="LONG" else c["high"]>=level
             if not touched: break
             before=stats(active["pos"],side,level)
-            equity=balance+before["net"]; req=(before["entry_notional"]+level*q)/LEVERAGE
+            # Keep USD notional and initial margin constant per leg.
+            add_qty=active["fixed_entry_notional"]/level
+            equity=balance+before["net"]; req=(before["entry_notional"]+level*add_qty)/LEVERAGE
             if req>max(0,equity):
                 active["margin_call"]=True; break
-            active["pos"].append({"price":level,"qty":q}); active["last_add"]=level
+            active["pos"].append({"price":level,"qty":add_qty}); active["last_add"]=level
             active["max_margin"]=max(active["max_margin"],req); max_entries=max(max_entries,len(active["pos"]))
             if len(active["pos"])>=100: active["margin_call"]=True; break
         adverse=c["low"] if side=="LONG" else c["high"]
@@ -212,9 +214,12 @@ def main():
       "data":{"h4_candles":len(h4),"m5_candles":len(m5),
         "first_m5_utc":datetime.fromtimestamp(m5[0]["time"],timezone.utc).isoformat(),
         "last_m5_utc":datetime.fromtimestamp(m5[-1]["time"],timezone.utc).isoformat()},
-      "account":{"balance_usd":START_BALANCE,"balance_cents":10000,"lot_each_entry":LOT,
-        "assumed_btc_per_lot":BTC_PER_LOT,"assumed_leverage":LEVERAGE},
-      "assumptions":{"add_gaps_pct":GAPS,"max_additional_entries_tested":MAX_ADDS_LIST,"net_target_pct":NET_TARGET_PCT,
+      "account":{"balance_usd":START_BALANCE,"balance_cents":10000,"first_entry_lot_reference":LOT,
+        "assumed_btc_per_lot":BTC_PER_LOT,"assumed_leverage":LEVERAGE,
+        "fixed_margin_per_entry_usd":round(m5[0]["close"]*LOT*BTC_PER_LOT/LEVERAGE,6),
+        "entry_notional_per_leg_usd":round(m5[0]["close"]*LOT*BTC_PER_LOT,6),
+        "quantity_rule":"BTC quantity recalculated per add so each leg keeps the same USD notional and initial margin."},
+      "assumptions":{"add_gaps_pct":GAPS,"gap_reference":"Each add is 5% adverse from the immediately previous add price (compounded).","margin_rule":"Fixed USD margin per leg; BTC quantity recalculated at each add price.","max_additional_entries_tested":MAX_ADDS_LIST,"net_target_pct":NET_TARGET_PCT,
         "estimated_cost_per_side_pct":COST_SIDE_PCT,"max_hold_hours":MAX_HOURS,
         "direction":"No overall trend filter; independent always-LONG and always-SHORT variants.",
         "paper_only":True,"contract_size_and_costs_must_be_verified_with_broker":True},
@@ -223,7 +228,9 @@ def main():
     lines=["# BTC NDS averaging backtest",
       f"- Period: {report['data']['first_m5_utc']} to {report['data']['last_m5_utc']}",
       f"- Candles: H4={len(h4)}, M5={len(m5)}",
-      "- Account: $100 (10,000 cents); 0.01 lot per entry",
+      "- Account: $100 (10,000 cents); first-leg reference 0.01 lot",
+      f"- Fixed margin per leg: approximately ${report['account']['fixed_margin_per_entry_usd']:.4f}",
+      "- Add spacing: 5% adverse from the immediately previous entry price (compounded), not from the first entry",
       "- Direction: no H4 trend filter; LONG-only and SHORT-only tested independently",
       f"- Basket target: +{NET_TARGET_PCT:.2f}% net on entry notional; maximum holding 24h",
       f"- Modeled transaction cost: {COST_SIDE_PCT:.3f}% per side","",
@@ -233,7 +240,8 @@ def main():
         lines.append(f"| {x['gap_pct']:.2f}% | {x['closed_baskets']} | {x['wins']} | {x['win_rate_pct']:.2f}% | {x['closed_within_24h_pct']:.2f}% | {x['avg_hours']} | \${x['net_pnl_usd']:.2f} | \${x['ending_balance_usd']:.2f} | \${x['max_drawdown_usd']:.2f} | {x['max_entries']} | {x['margin_call_baskets']} |")
     lines += ["","## Assumptions and limitations",
       "- Kraken Futures PF_XBTUSD is a BTC price proxy, not LiteFinance historical execution data.",
-      "- Assumed contract size: 1 BTC per lot (thus 0.01 lot = 0.01 BTC); verify BTCUSD specification in MT5.",
+      "- First entry uses 0.01 lot as reference; subsequent BTC quantities are recalculated to keep USD notional and margin fixed.",
+      "- Assumed contract size: 1 BTC per lot; verify BTCUSD specification in MT5.",
       "- Assumed leverage 1:50 and modeled transaction costs 0.04% per side; actual spread, commission, swaps and margin rules can change results.",
       "- A basket closes at net-profit target, estimated margin call, or 24-hour time limit; no NDS reversal exit.",
       "- Open basket at data end is reported separately and is not counted as a win.",
