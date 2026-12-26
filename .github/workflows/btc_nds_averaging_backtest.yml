@@ -44,3 +44,5 @@ jobs:
           path: btc_nds_averaging_results/
           if-no-files-found: warn
           retention-days: 30
+
+# Backtest grid includes adverse-gap and maximum-add-count sweeps.
