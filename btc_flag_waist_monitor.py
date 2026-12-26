@@ -95,7 +95,7 @@ def pivots(df, left=PIVOT_LEFT, right=PIVOT_RIGHT):
                 out.append({"i":i,"kind":"H","price":hi,"time":df.open_time.iloc[i]})
     return sorted(out, key=lambda x:x["i"])
 
-def find_latest_flag(df):
+def find_latest_flag(df, active_id=None):
     """Find the newest valid flag and log near-miss candidates for diagnosis."""
     ps=pivots(df, 2, 2)
     found=[]
@@ -142,7 +142,9 @@ def find_latest_flag(df):
               "geometry_ok":geometry_ok,"size_ok":size_ok,
               "ratio_ok":ratio_ok,"age_ok":age_ok,"reasons":reasons}
         candidates.append(item)
-        if geometry_ok and size_ok and ratio_ok and age_ok:
+        # An already-active flag may be older than the new-flag freshness window.
+        # Recover it only by exact ID and keep all geometric/size/ratio rules unchanged.
+        if geometry_ok and size_ok and ratio_ok and (age_ok or item["id"] == active_id):
             found.append(item)
 
     # Diagnostics make it clear whether the bottleneck is size, symmetry, or age.
@@ -258,9 +260,10 @@ def newly_confirmed_nodes(df, flag, existing, hit_time):
     ps=pivots(df,1,1)
     after=[p for p in ps if p["time"] > hit_time]
     chosen=list(existing)
-    last_idx=chosen[-1]["i"] if chosen else -1
+    # Pivot indices shift as the rolling 1m candle window advances; compare timestamps instead.
+    last_time=pd.Timestamp(chosen[-1]["time"]) if chosen else pd.Timestamp(hit_time)
     for p in after:
-        if p["i"] <= last_idx: continue
+        if pd.Timestamp(p["time"]) <= last_time: continue
         if flag["direction"]=="BULL":
             if p["kind"]!="L" or p["price"] >= flag["waist"]: continue
             if len(chosen)==1 and p["price"] >= chosen[0]["price"]: continue
@@ -269,7 +272,7 @@ def newly_confirmed_nodes(df, flag, existing, hit_time):
             if p["kind"]!="H" or p["price"] <= flag["waist"]: continue
             if len(chosen)==1 and p["price"] <= chosen[0]["price"]: continue
             if len(chosen)==2 and p["price"] <= chosen[1]["price"]: continue
-        chosen.append(p); last_idx=p["i"]
+        chosen.append(p); last_time=pd.Timestamp(p["time"])
         if len(chosen)==2: break
     return chosen
 
@@ -278,12 +281,14 @@ def main():
         logging.warning("Telegram token/chat ID not configured; scanner will still run and render charts.")
     f15=fetch_klines(INTERVAL_FLAG,LOOKBACK_FLAG)
     f1=fetch_klines(INTERVAL_NODES,LOOKBACK_1M)
-    flag=find_latest_flag(f15)
-    if not flag:
-        logging.info("No valid BTC flag found.")
-        return
     state=load_state()
     active=state.get("active")
+    # Continue monitoring the exact previously activated flag even when no new
+    # 15m flag currently passes the freshness filter.
+    flag=find_latest_flag(f15, active.get("id") if active else None)
+    if not flag:
+        logging.info("No valid new BTC flag and no recoverable active flag.")
+        return
     if not active or active.get("id")!=flag["id"]:
         state["active"]={"id":flag["id"],"direction":flag["direction"],"nodes":[],"waist_alerted":False}
         active=state["active"]
