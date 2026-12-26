@@ -5,15 +5,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 import requests
 
-VERSION="1.2.0"; SYMBOL="PF_XBTUSD"
+VERSION="1.3.0"; SYMBOL="PF_XBTUSD"
 BASE="https://futures.kraken.com/api/charts/v1/trade"
 DAYS=30; START_BALANCE=100.0
 LOT=0.01; BTC_PER_LOT=1.0; LEVERAGE=50.0
 MAINTENANCE_RATE=0.50
 LEFT=RIGHT=2; MAX_AGE_H4=12; START_EXTREME=5
-GAPS=[5.00]
+GAPS=[3.00,5.00,7.00,10.00,15.00]
 MAX_ADDS_LIST=[1,2,3,4,5,7,10]
-NET_TARGET_PCT=0.05; COST_SIDE_PCT=0.04; MAX_HOURS=24
+NET_TARGET_PCTS=[0.05,0.10,0.20,0.30]; COST_SIDE_PCT=0.04; MAX_HOURS=24
 OUT=Path("btc_nds_averaging_results"); OUT.mkdir(exist_ok=True)
 S=requests.Session(); S.headers.update({"User-Agent":"BTC-NDS-Averaging-Backtest/1.0","Accept":"application/json"})
 
@@ -135,7 +135,7 @@ def finish(active,candle,reason,gap):
       "max_dd_usd":active["max_dd"],"max_margin_usd":active["max_margin"],
       "margin_call":active["margin_call"],"reason":reason}
 
-def run_one(candles,gap,side,max_adds):
+def run_one(candles,gap,side,max_adds,net_target_pct):
     balance=START_BALANCE; active=None; trades=[]; peak_equity=START_BALANCE
     account_stopped=False; stopout_reason=None; stopout_time=None
     max_account_dd=0.0; max_entries=0; q=LOT*BTC_PER_LOT; step=gap/100
@@ -216,7 +216,7 @@ def run_one(candles,gap,side,max_adds):
         max_account_dd=max(max_account_dd,dd)
         active["max_dd"]=max(active["max_dd"],dd)
         z=stats(active["pos"],side,px)
-        wanted=z["entry_notional"]*NET_TARGET_PCT/100
+        wanted=z["entry_notional"]*net_target_pct/100
         delta=(wanted+z["costs"])/z["qty"]
         target=z["avg"]+delta if side=="LONG" else z["avg"]-delta
         hit=c["high"]>=target if side=="LONG" else c["low"]<=target
@@ -246,7 +246,7 @@ def run_one(candles,gap,side,max_adds):
                 "margin_call":False}
     wins=sum(t["net_usd"]>0 for t in trades); n=len(trades)
     durations=[t["hours"] for t in trades]
-    summary={"direction":side,"gap_pct":gap,"max_adds":max_adds,"closed_baskets":n,"wins":wins,"losses":n-wins,
+    summary={"direction":side,"gap_pct":gap,"net_target_pct":net_target_pct,"max_adds":max_adds,"closed_baskets":n,"wins":wins,"losses":n-wins,
       "win_rate_pct":round(wins/n*100,2) if n else 0,
       "closed_within_24h_pct":round(sum(t["hours"]<=24 for t in trades)/n*100,2) if n else 0,
       "avg_hours":round(sum(durations)/len(durations),2) if durations else None,
@@ -268,8 +268,9 @@ def main():
     # No overall direction filter: compare independent LONG-only and SHORT-only runs.
     for side in ("LONG","SHORT"):
         for gap in GAPS:
-            for max_adds in MAX_ADDS_LIST:
-                summary,trades=run_one(m5,gap,side,max_adds); summaries.append(summary); trades_all.extend(trades)
+            for target_pct in NET_TARGET_PCTS:
+                for max_adds in MAX_ADDS_LIST:
+                    summary,trades=run_one(m5,gap,side,max_adds,target_pct); summaries.append(summary); trades_all.extend(trades)
                 print(json.dumps(summary,ensure_ascii=False))
     summaries.sort(key=lambda x:(x["win_rate_pct"],x["net_pnl_usd"]),reverse=True)
     with (OUT/"gap_comparison.csv").open("w",newline="",encoding="utf-8") as f:
@@ -285,7 +286,7 @@ def main():
         "fixed_margin_per_entry_usd":round(m5[0]["close"]*LOT*BTC_PER_LOT/LEVERAGE,6),
         "entry_notional_per_leg_usd":round(m5[0]["close"]*LOT*BTC_PER_LOT,6),
         "quantity_rule":"BTC quantity recalculated per add so each leg keeps the same USD notional and initial margin."},
-      "assumptions":{"add_gaps_pct":GAPS,"gap_reference":"Each add is 5% adverse from the immediately previous add price (compounded).","margin_rule":"Fixed USD margin per leg; BTC quantity recalculated at each add price.","account_stopout_rule":"Liquidate at the adverse intrabar extreme when equity is at or below 50% maintenance margin; permanently stop that simulation. Insufficient free margin blocks an add but is not itself a liquidation.","max_additional_entries_tested":MAX_ADDS_LIST,"net_target_pct":NET_TARGET_PCT,
+      "assumptions":{"add_gaps_pct":GAPS,"gap_reference":"Each add is the configured adverse percentage from the immediately previous add price (compounded).","net_target_pcts":NET_TARGET_PCTS,"margin_rule":"Fixed USD margin per leg; BTC quantity recalculated at each add price.","account_stopout_rule":"Liquidate at the adverse intrabar extreme when equity is at or below 50% maintenance margin; permanently stop that simulation. Insufficient free margin blocks an add but is not itself a liquidation.","max_additional_entries_tested":MAX_ADDS_LIST,
         "estimated_cost_per_side_pct":COST_SIDE_PCT,"max_hold_hours":MAX_HOURS,
         "direction":"No overall trend filter; independent always-LONG and always-SHORT variants.",
         "paper_only":True,"contract_size_and_costs_must_be_verified_with_broker":True},
@@ -296,14 +297,14 @@ def main():
       f"- Candles: H4={len(h4)}, M5={len(m5)}",
       "- Account: $100 (10,000 cents); first-leg reference 0.01 lot",
       f"- Fixed margin per leg: approximately ${report['account']['fixed_margin_per_entry_usd']:.4f}",
-      "- Add spacing: 5% adverse from the immediately previous entry price (compounded), not from the first entry",
+      f"- Add spacing grid: {GAPS}% adverse from the immediately previous entry price (compounded), not from the first entry",
       "- Direction: no H4 trend filter; LONG-only and SHORT-only tested independently",
-      f"- Basket target: +{NET_TARGET_PCT:.2f}% net on entry notional; maximum holding 24h",
+      f"- Basket net-target grid: {NET_TARGET_PCTS}%; maximum holding 24h",
       f"- Modeled transaction cost: {COST_SIDE_PCT:.3f}% per side","",
-      "| Gap | Baskets | Wins | Win rate | Within 24h | Avg hours | Net PnL | End balance | Max DD | Max entries | Margin calls |",
+      "| Gap | Net target | Max adds | Baskets | Wins | Win rate | Within 24h | Avg hours | Net PnL | End balance | Max DD | Max entries | Margin calls |",
       "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for x in summaries:
-        lines.append(f"| {x['gap_pct']:.2f}% | {x['closed_baskets']} | {x['wins']} | {x['win_rate_pct']:.2f}% | {x['closed_within_24h_pct']:.2f}% | {x['avg_hours']} | \${x['net_pnl_usd']:.2f} | \${x['ending_balance_usd']:.2f} | \${x['max_drawdown_usd']:.2f} | {x['max_entries']} | {x['margin_call_baskets']} |")
+        lines.append(f"| {x['gap_pct']:.2f}% | {x['net_target_pct']:.2f}% | {x['max_adds']} | {x['closed_baskets']} | {x['wins']} | {x['win_rate_pct']:.2f}% | {x['closed_within_24h_pct']:.2f}% | {x['avg_hours']} | ${x['net_pnl_usd']:.2f} | ${x['ending_balance_usd']:.2f} | ${x['max_drawdown_usd']:.2f} | {x['max_entries']} | {x['margin_call_baskets']} |")
     lines += ["","## Assumptions and limitations",
       "- Kraken Futures PF_XBTUSD is a BTC price proxy, not LiteFinance historical execution data.",
       "- First entry uses 0.01 lot as reference; subsequent BTC quantities are recalculated to keep USD notional and margin fixed.",
