@@ -169,9 +169,9 @@ def find_latest_flag(df, active_id=None):
 
     return found[-1] if found else None
 
-def load_state():
+def load_state(path=STATE_FILE):
     try:
-        with open(STATE_FILE,"r",encoding="utf-8") as f: return json.load(f)
+        with open(path,"r",encoding="utf-8") as f: return json.load(f)
     except Exception: return {"active":None,"sent":[]}
 
 def save_state(s):
@@ -184,7 +184,7 @@ def save_state(s):
         if hasattr(value, "isoformat"):
             return value.isoformat()
         return value
-    with open(STATE_FILE,"w",encoding="utf-8") as f:
+    with open(path,"w",encoding="utf-8") as f:
         json.dump(json_safe(s),f,ensure_ascii=False,indent=2)
 
 def send_photo(path):
@@ -197,7 +197,7 @@ def send_photo(path):
     r.raise_for_status()
     return True
 
-def draw_chart(df, flag, nodes, stage, node1_time=None):
+def draw_chart(df, flag, nodes, stage, node1_time=None, flag_interval=INTERVAL_FLAG, node_interval=INTERVAL_NODES):
     os.makedirs(CHART_DIR,exist_ok=True)
     if stage == "WAIST_HIT_NODE_1" and len(df):
         # Zoom tightly around A-D so the whole flag is large and readable.
@@ -235,7 +235,7 @@ def draw_chart(df, flag, nodes, stage, node1_time=None):
     mark("1",n1,"#f59e0b")
     for num,node in enumerate(nodes, start=2): mark(str(num),node,"#38bdf8")
     ax.axhline(flag["waist"],color="#f59e0b",linestyle="--",linewidth=1.1,alpha=.85)
-    ax.set_title(f"BTCUSDT | {INTERVAL_FLAG} FLAG + {INTERVAL_NODES} NODES | {flag['direction']} | {stage}",color="white",fontsize=21,fontweight="bold")
+    ax.set_title(f"BTCUSDT | {flag_interval} FLAG + {node_interval} NODES | {flag['direction']} | {stage}",color="white",fontsize=21,fontweight="bold")
     ax.set_facecolor("#0b1220"); fig.patch.set_facecolor("#0b1220")
     ax.tick_params(colors="#cbd5e1"); ax.grid(alpha=.14,color="#94a3b8")
     ax.set_ylabel("Price (USDT)",color="#cbd5e1")
@@ -276,60 +276,61 @@ def newly_confirmed_nodes(df, flag, existing, hit_time):
         if len(chosen)==2: break
     return chosen
 
-def main():
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT:
-        logging.warning("Telegram token/chat ID not configured; scanner will still run and render charts.")
-    f15=fetch_klines(INTERVAL_FLAG,LOOKBACK_FLAG)
-    f1=fetch_klines(INTERVAL_NODES,LOOKBACK_1M)
-    state=load_state()
+def monitor_timeframe(flag_df, node_df, interval, state_path):
+    """Run an independent flag/waist/node state machine for one timeframe."""
+    state=load_state(state_path)
     active=state.get("active")
-    # Continue monitoring the exact previously activated flag even when no new
-    # 15m flag currently passes the freshness filter.
-    flag=find_latest_flag(f15, active.get("id") if active else None)
+    flag=find_latest_flag(flag_df, active.get("id") if active else None)
     if not flag:
-        logging.info("No valid new BTC flag and no recoverable active flag.")
+        logging.info("%s: no valid new flag and no recoverable active flag.", interval)
         return
     if not active or active.get("id")!=flag["id"]:
-        state["active"]={"id":flag["id"],"direction":flag["direction"],"nodes":[],"waist_alerted":False}
+        state["active"]={"id":flag["id"],"direction":flag["direction"],
+                         "nodes":[],"waist_alerted":False}
         active=state["active"]
-        save_state(state)
+        save_state(state,state_path)
     if not active.get("waist_alerted"):
-        if waist_touched(f15,flag):
-            hit_rows=f15[(f15.open_time > flag["D"]["time"]) & (f15.low <= flag["waist"]*(1+WAIST_TOUCH_TOL))] if flag["direction"]=="BULL" else f15[(f15.open_time > flag["D"]["time"]) & (f15.high >= flag["waist"]*(1-WAIST_TOUCH_TOL))]
+        if waist_touched(flag_df,flag):
+            hit_rows=flag_df[(flag_df.open_time > flag["D"]["time"]) &
+                (flag_df.low <= flag["waist"]*(1+WAIST_TOUCH_TOL))] if flag["direction"]=="BULL" else flag_df[
+                (flag_df.open_time > flag["D"]["time"]) &
+                (flag_df.high >= flag["waist"]*(1-WAIST_TOUCH_TOL))]
             hit_time=hit_rows.open_time.iloc[0].isoformat() if not hit_rows.empty else datetime.now(timezone.utc).isoformat()
-            # Send the complete 15m flag and a separate 1m waist-retest chart.
-            path15=draw_chart(f15,flag,[], "WAIST_HIT_NODE_1")
-            path1=draw_chart(f1,flag,[], "M1_WAIST_HIT_NODE_1",
-                             node1_time=pd.Timestamp(hit_time))
-            sent15=send_photo(path15)
-            sent1=send_photo(path1)
-            if sent15 and sent1:
+            path=draw_chart(flag_df,flag,[],"WAIST_HIT_NODE_1",
+                            node1_time=pd.Timestamp(hit_time),
+                            flag_interval=interval,node_interval=interval)
+            if send_photo(path):
                 active["waist_alerted"]=True
                 active["waist_hit_time"]=hit_time
-                state["active"]=active; save_state(state)
+                state["active"]=active
+                save_state(state,state_path)
         else:
-            logging.info("Valid flag found; waiting for waist retest.")
-        return
-    # Backfill the 1m waist-retest chart for flags whose waist alert was
-    # already recorded by an older version that did not send the 1m image.
-    if not active.get("m1_waist_chart_sent"):
-        hit_time_saved = pd.Timestamp(active.get("waist_hit_time",flag["C"]["time"]))
-        path1=draw_chart(f1,flag,[], "M1_WAIST_HIT_NODE_1", node1_time=hit_time_saved)
-        if send_photo(path1):
-            active["m1_waist_chart_sent"]=True
-            state["active"]=active
-            save_state(state)
+            logging.info("%s: valid flag found; waiting for its own timeframe waist retest.",interval)
         return
     existing=active.get("nodes",[])
     hit_time=pd.Timestamp(active.get("waist_hit_time",flag["C"]["time"]))
-    found=newly_confirmed_nodes(f1,flag,existing,hit_time)
+    found=newly_confirmed_nodes(node_df,flag,existing,hit_time)
     if len(found)>len(existing):
         active["nodes"]=found
-        stage=f"NODE_{len(found)+1}"  # 2 then 3
-        path=draw_chart(f1,flag,found,stage)
+        stage=f"NODE_{len(found)+1}"
+        path=draw_chart(node_df,flag,found,stage,
+                        flag_interval=interval,node_interval=interval)
         if send_photo(path):
-            state["active"]=active; save_state(state)
+            state["active"]=active
+            save_state(state,state_path)
     else:
-        logging.info("No new lower/higher confirmed node.")
+        logging.info("%s: no new confirmed node.",interval)
+
+def main():
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT:
+        logging.warning("Telegram token/chat ID not configured; scanner will still run and render charts.")
+    # Each timeframe gets its own flag detection, waist retest, nodes and state.
+    f15=fetch_klines("15m",LOOKBACK_FLAG)
+    f1=fetch_klines("1m",LOOKBACK_1M)
+    logging.info("Starting independent 15m scan.")
+    monitor_timeframe(f15,f15,"15m","btc_flag_waist_state_15m.json")
+    logging.info("Starting independent 1m scan.")
+    monitor_timeframe(f1,f1,"1m","btc_flag_waist_state_1m.json")
+
 if __name__=="__main__":
     main()
