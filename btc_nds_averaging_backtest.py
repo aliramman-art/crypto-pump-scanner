@@ -178,21 +178,43 @@ def run_one(candles,gap,side,max_adds):
         # Account-wide equity and maintenance-margin stop-out check at the adverse
         # intrabar extreme. If stop-out occurs, liquidate there and never trade again.
         adverse=c["low"] if side=="LONG" else c["high"]
-        z=stats(active["pos"],side,adverse)
-        floating=balance+z["net"]
-        maintenance_required=z["entry_notional"]/LEVERAGE*MAINTENANCE_RATE
-        peak_equity=max(peak_equity,floating)
-        dd=max(0.0,peak_equity-floating)
-        max_account_dd=max(max_account_dd,dd)
-        active["max_dd"]=max(active["max_dd"],dd)
-        if floating<=maintenance_required or floating<=0:
-            tc=dict(c); tc["close"]=adverse
+        z_adverse=stats(active["pos"],side,adverse)
+        adverse_equity=balance+z_adverse["net"]
+        maintenance_required=z_adverse["entry_notional"]/LEVERAGE*MAINTENANCE_RATE
+        if adverse_equity<=maintenance_required or adverse_equity<=0:
+            # Solve the exact mark price where equity reaches maintenance margin.
+            # If the candle opens beyond that threshold, use the worse opening price
+            # to represent a gap through the stop-out level.
+            q_total=z_adverse["qty"]
+            entry_value=sum(x["price"]*x["qty"] for x in active["pos"])
+            entry_notional=z_adverse["entry_notional"]
+            cost_rate=COST_SIDE_PCT/100
+            if side=="LONG":
+                stop_price=(maintenance_required-balance+entry_value+entry_notional*cost_rate)/(q_total*(1-cost_rate))
+                liquidation_price=min(c["open"],stop_price) if c["open"]<stop_price else stop_price
+            else:
+                stop_price=(balance+entry_value-entry_notional*cost_rate-maintenance_required)/(q_total*(1+cost_rate))
+                liquidation_price=max(c["open"],stop_price) if c["open"]>stop_price else stop_price
+            if liquidation_price<=0:
+                liquidation_price=adverse
+            tc=dict(c); tc["close"]=liquidation_price
+            z_liq=stats(active["pos"],side,liquidation_price)
+            liquidation_equity=balance+z_liq["net"]
+            peak_equity=max(peak_equity,START_BALANCE)
+            dd=max(0.0,peak_equity-liquidation_equity)
+            max_account_dd=max(max_account_dd,dd)
+            active["max_dd"]=max(active["max_dd"],dd)
             t=finish(active,tc,"ACCOUNT_STOP_OUT",gap); t["margin_call"]=True
             trades.append(t); balance+=t["net_usd"]
             account_stopped=True; stopout_reason="MAINTENANCE_MARGIN_STOP_OUT"
             stopout_time=datetime.fromtimestamp(ts,timezone.utc).isoformat()
             active=None
             break
+        floating=adverse_equity
+        peak_equity=max(peak_equity,floating)
+        dd=max(0.0,peak_equity-floating)
+        max_account_dd=max(max_account_dd,dd)
+        active["max_dd"]=max(active["max_dd"],dd)
         z=stats(active["pos"],side,px)
         wanted=z["entry_notional"]*NET_TARGET_PCT/100
         delta=(wanted+z["costs"])/z["qty"]
