@@ -199,7 +199,7 @@ def send_photo(path):
 
 def draw_chart(df, flag, nodes, stage, node1_time=None, flag_interval=INTERVAL_FLAG, node_interval=INTERVAL_NODES):
     os.makedirs(CHART_DIR,exist_ok=True)
-    if stage == "WAIST_HIT_NODE_1" and len(df):
+    if stage in ("FLAG_FOUND","WAIST_HIT_NODE_1") and len(df):
         # Zoom tightly around A-D so the whole flag is large and readable.
         a_idx = int((df.open_time - pd.Timestamp(flag["A"]["time"])).abs().idxmin())
         d_idx = int((df.open_time - pd.Timestamp(flag["D"]["time"])).abs().idxmin())
@@ -316,9 +316,20 @@ def monitor_timeframe(flag_df, node_df, interval, state_path):
         return
     if not active or active.get("id")!=flag["id"]:
         state["active"]={"id":flag["id"],"direction":flag["direction"],
-                         "nodes":[],"waist_alerted":False}
+                         "nodes":[],"flag_alerted":False,"waist_alerted":False}
         active=state["active"]
         save_state(state,state_path)
+
+    # Send the chart as soon as a valid flag is detected, without waiting
+    # for the later waist retest. Persist the alert only after Telegram accepts it.
+    if not active.get("flag_alerted",False):
+        path=draw_chart(flag_df,flag,[],"FLAG_FOUND",
+                        flag_interval=interval,node_interval=interval)
+        if send_photo(path):
+            active["flag_alerted"]=True
+            state["active"]=active
+            save_state(state,state_path)
+
     if not active.get("waist_alerted"):
         if waist_touched(flag_df,flag):
             hit_rows=flag_df[(flag_df.open_time > flag["D"]["time"]) &
