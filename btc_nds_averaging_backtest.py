@@ -64,12 +64,14 @@ def pivots(cs):
     return hs,ls
 
 def nds_direction(cs, hs_all, ls_all, upto):
-    lo_idx=max(0,upto-MAX_AGE_H4)
-    hs=[p for p in hs_all if p["confirm"]<=upto and p["idx"]>=lo_idx]
-    ls=[p for p in ls_all if p["confirm"]<=upto and p["idx"]>=lo_idx]
+    # Keep the full 30-day pivot history. The 48-hour NDS age limit applies
+    # to the latest confirmed pullback-2, not to every earlier node in the structure.
+    hs=[p for p in hs_all if p["confirm"]<=upto]
+    ls=[p for p in ls_all if p["confirm"]<=upto]
     candidates=[]
     # Bull: START low, F1 high, 1 low, F2 higher high, 2 lower low.
     for f1 in hs:
+        lo_idx=max(0,f1["idx"]-MAX_AGE_H4)
         starts=range(lo_idx,f1["idx"])
         if f1["idx"]<=lo_idx: continue
         si=min(starts,key=lambda i:cs[i]["low"]); sp=cs[si]["low"]
@@ -80,10 +82,12 @@ def nds_direction(cs, hs_all, ls_all, upto):
                 if f2["idx"]<=one["idx"] or f2["price"]<=f1["price"]: continue
                 for two in ls:
                     if two["idx"]<=f2["idx"] or two["price"]>=one["price"]: continue
+                    if upto-two["confirm"]>MAX_AGE_H4: continue
                     if cs[si]["low"]>min(x["low"] for x in cs[si:two["idx"]+1]): continue
                     candidates.append((two["confirm"],f2["idx"],"LONG"))
     # Bear: START high, F1 low, 1 high, F2 lower low, 2 higher high.
     for f1 in ls:
+        lo_idx=max(0,f1["idx"]-MAX_AGE_H4)
         if f1["idx"]<=lo_idx: continue
         si=max(range(lo_idx,f1["idx"]),key=lambda i:cs[i]["high"]); sp=cs[si]["high"]
         if any(cs[j]["high"]>sp for j in range(max(lo_idx,si-START_EXTREME),min(upto+1,si+START_EXTREME+1)) if j!=si): continue
@@ -93,6 +97,7 @@ def nds_direction(cs, hs_all, ls_all, upto):
                 if f2["idx"]<=one["idx"] or f2["price"]>=f1["price"]: continue
                 for two in hs:
                     if two["idx"]<=f2["idx"] or two["price"]<=one["price"]: continue
+                    if upto-two["confirm"]>MAX_AGE_H4: continue
                     if cs[si]["high"]<max(x["high"] for x in cs[si:two["idx"]+1]): continue
                     candidates.append((two["confirm"],f2["idx"],"SHORT"))
     return max(candidates,key=lambda x:(x[0],x[1]))[2] if candidates else "NEUTRAL"
