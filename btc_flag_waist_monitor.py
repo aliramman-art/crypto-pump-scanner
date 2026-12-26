@@ -16,13 +16,14 @@ INTERVAL_FLAG = "15m"
 INTERVAL_NODES = "1m"
 STATE_FILE = "btc_flag_waist_state.json"
 CHART_DIR = "btc_flag_charts"
-LOOKBACK_FLAG = 350
+LOOKBACK_FLAG = 600
 LOOKBACK_1M = 2500
 PIVOT_LEFT = 2
 PIVOT_RIGHT = 2
 LEG_RATIO_MIN = 0.86
 LEG_RATIO_MAX = 1.14
-MIN_LEG1_PCT = 0.005  # Reject small flags: first impulse must span at least 0.5% of BTC price.
+MIN_LEG1_PCT = 0.0075  # First impulse must span at least 0.75% of BTC price.
+MAX_FLAG_AGE_HOURS = 24  # Ignore stale patterns.
 WAIST_TOUCH_TOL = 0.0015
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN")
 TELEGRAM_CHAT = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_CHAT")
@@ -119,7 +120,9 @@ def find_latest_flag(df):
         if valid:
             found.append({"direction":direction,"A":a,"B":b,"C":c,"D":d,
                           "waist":c["price"],"id":f'{direction}_{int(c["time"].timestamp())}_{int(d["time"].timestamp())}'})
-    return found[-1] if found else None
+    cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(hours=MAX_FLAG_AGE_HOURS)
+    recent = [f for f in found if pd.Timestamp(f["D"]["time"]) >= cutoff]
+    return recent[-1] if recent else None
 
 def load_state():
     try:
@@ -152,10 +155,12 @@ def send_photo(path):
 def draw_chart(df, flag, nodes, stage, node1_time=None):
     os.makedirs(CHART_DIR,exist_ok=True)
     if stage == "WAIST_HIT_NODE_1" and len(df):
-        # Show the complete 15m flag from A, with context before it.
-        a_time = pd.Timestamp(flag["A"]["time"])
-        start = max(0, int((df.open_time - a_time).abs().idxmin()) - 8)
-        view = df.iloc[start:].copy().reset_index(drop=True)
+        # Zoom tightly around A-D so the whole flag is large and readable.
+        a_idx = int((df.open_time - pd.Timestamp(flag["A"]["time"])).abs().idxmin())
+        d_idx = int((df.open_time - pd.Timestamp(flag["D"]["time"])).abs().idxmin())
+        start = max(0, a_idx - 6)
+        end = min(len(df), d_idx + 10)
+        view = df.iloc[start:end].copy().reset_index(drop=True)
     else:
         view=df.tail(500 if stage.startswith("M1_") else 180).copy().reset_index(drop=True)
     fig,ax=plt.subplots(figsize=(16,8),dpi=150)
