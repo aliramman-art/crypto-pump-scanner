@@ -174,7 +174,7 @@ def load_state(path=STATE_FILE):
         with open(path,"r",encoding="utf-8") as f: return json.load(f)
     except Exception: return {"active":None,"sent":[]}
 
-def save_state(s):
+def save_state(s, path=STATE_FILE):
     # Pandas pivot timestamps must be converted before JSON persistence.
     def json_safe(value):
         if isinstance(value, dict):
