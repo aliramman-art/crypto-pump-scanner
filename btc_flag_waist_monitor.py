@@ -12,7 +12,7 @@ from matplotlib.patches import FancyArrowPatch
 # Binance public market-data mirror; avoids regional restrictions on api.binance.com.
 BASE = "https://data-api.binance.vision/api/v3/klines"
 SYMBOL = "BTCUSDT"
-INTERVAL_FLAG = "15m"
+INTERVAL_FLAG = "30m"
 INTERVAL_NODES = "1m"
 STATE_FILE = "btc_flag_waist_state.json"
 CHART_DIR = "btc_flag_charts"
@@ -65,17 +65,17 @@ def _rows_to_frame(rows):
 
 
 def fetch_klines(interval, limit):
-    if interval == "15m":
-        # Build exact UTC 15m candles from Binance 1m data.
-        minute_rows = _request_1m_rows(limit * 15 + 30)
+    if interval == "30m":
+        # Build exact UTC 30m candles from Binance 1m data.
+        minute_rows = _request_1m_rows(limit * 30 + 30)
         minute_df = _rows_to_frame(minute_rows)
         indexed = minute_df.set_index("open_time")
-        candles = indexed.resample("15min", label="left", closed="left").agg({
+        candles = indexed.resample("30min", label="left", closed="left").agg({
             "open":"first", "high":"max", "low":"min", "close":"last", "volume":"sum"
         }).dropna(subset=["open","high","low","close"]).reset_index()
-        # Keep only fully closed 15m buckets.
+        # Keep only fully closed 30m buckets.
         now = pd.Timestamp.now(tz="UTC")
-        candles = candles[candles.open_time + pd.Timedelta(minutes=15) <= now]
+        candles = candles[candles.open_time + pd.Timedelta(minutes=30) <= now]
         return candles.tail(limit).reset_index(drop=True)
 
     rows = _request_1m_rows(limit + 1)
@@ -325,10 +325,10 @@ def main():
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT:
         logging.warning("Telegram token/chat ID not configured; scanner will still run and render charts.")
     # Each timeframe gets its own flag detection, waist retest, nodes and state.
-    f15=fetch_klines("15m",LOOKBACK_FLAG)
+    f30=fetch_klines("30m",LOOKBACK_FLAG)
     f1=fetch_klines("1m",LOOKBACK_1M)
-    logging.info("Starting independent 15m scan.")
-    monitor_timeframe(f15,f15,"15m","btc_flag_waist_state_15m.json")
+    logging.info("Starting independent 30m scan.")
+    monitor_timeframe(f30,f30,"30m","btc_flag_waist_state_30m.json")
     logging.info("Starting independent 1m scan.")
     monitor_timeframe(f1,f1,"1m","btc_flag_waist_state_1m.json")
 
