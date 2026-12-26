@@ -168,7 +168,7 @@ def draw_chart(df, flag, nodes, stage):
     mark("1",n1,"#f59e0b")
     for num,node in enumerate(nodes, start=2): mark(str(num),node,"#38bdf8")
     ax.axhline(flag["waist"],color="#f59e0b",linestyle="--",linewidth=1.1,alpha=.85)
-    ax.set_title(f"BTCUSDT | {INTERVAL_FLAG} FLAG + {INTERVAL_NODES} NODES | {flag['direction']} | {stage}",color="white",fontsize=21,fontweight="bold"
+    ax.set_title(f"BTCUSDT | {INTERVAL_FLAG} FLAG + {INTERVAL_NODES} NODES | {flag['direction']} | {stage}",color="white",fontsize=21,fontweight="bold")
     ax.set_facecolor("#0b1220"); fig.patch.set_facecolor("#0b1220")
     ax.tick_params(colors="#cbd5e1"); ax.grid(alpha=.14,color="#94a3b8")
     ax.set_ylabel("Price (USDT)",color="#cbd5e1")
