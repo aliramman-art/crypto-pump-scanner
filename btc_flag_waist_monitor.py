@@ -149,9 +149,15 @@ def send_photo(path):
     r.raise_for_status()
     return True
 
-def draw_chart(df, flag, nodes, stage):
+def draw_chart(df, flag, nodes, stage, node1_time=None):
     os.makedirs(CHART_DIR,exist_ok=True)
-    view=df.tail(80 if stage == "WAIST_HIT_NODE_1" else 180).copy().reset_index(drop=True)
+    if stage == "WAIST_HIT_NODE_1" and len(df):
+        # Show the complete 15m flag from A, with context before it.
+        a_time = pd.Timestamp(flag["A"]["time"])
+        start = max(0, int((df.open_time - a_time).abs().idxmin()) - 8)
+        view = df.iloc[start:].copy().reset_index(drop=True)
+    else:
+        view=df.tail(500 if stage.startswith("M1_") else 180).copy().reset_index(drop=True)
     fig,ax=plt.subplots(figsize=(16,8),dpi=150)
     width=0.62
     for i,row in view.iterrows():
@@ -175,7 +181,7 @@ def draw_chart(df, flag, nodes, stage):
         if 0<=x<len(view):
             ax.scatter([x],[n["price"]],s=45,color="#64748b",zorder=4)
             ax.annotate(k,(x,n["price"]),xytext=(0,8),textcoords="offset points",ha="center",fontsize=14,fontweight="bold",color="#e2e8f0")
-    n1={"time":flag["C"]["time"],"price":flag["waist"]}
+    n1={"time":node1_time if node1_time is not None else flag["C"]["time"],"price":flag["waist"]}
     mark("1",n1,"#f59e0b")
     for num,node in enumerate(nodes, start=2): mark(str(num),node,"#38bdf8")
     ax.axhline(flag["waist"],color="#f59e0b",linestyle="--",linewidth=1.1,alpha=.85)
@@ -238,8 +244,13 @@ def main():
         if waist_touched(f15,flag):
             hit_rows=f15[(f15.open_time > flag["D"]["time"]) & (f15.low <= flag["waist"]*(1+WAIST_TOUCH_TOL))] if flag["direction"]=="BULL" else f15[(f15.open_time > flag["D"]["time"]) & (f15.high >= flag["waist"]*(1-WAIST_TOUCH_TOL))]
             hit_time=hit_rows.open_time.iloc[0].isoformat() if not hit_rows.empty else datetime.now(timezone.utc).isoformat()
-            path=draw_chart(f15,flag,[], "WAIST_HIT_NODE_1")
-            if send_photo(path):
+            # Send the complete 15m flag and a separate 1m waist-retest chart.
+            path15=draw_chart(f15,flag,[], "WAIST_HIT_NODE_1")
+            path1=draw_chart(f1,flag,[], "M1_WAIST_HIT_NODE_1",
+                             node1_time=pd.Timestamp(hit_time))
+            sent15=send_photo(path15)
+            sent1=send_photo(path1)
+            if sent15 and sent1:
                 active["waist_alerted"]=True
                 active["waist_hit_time"]=hit_time
                 state["active"]=active; save_state(state)
