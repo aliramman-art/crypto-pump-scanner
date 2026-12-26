@@ -17,7 +17,8 @@
       }
     ],
     "waist_alerted": true,
-    "waist_hit_time": "2026-12-25T12:45:00+00:00"
+    "waist_hit_time": "2026-12-25T12:45:00+00:00",
+    "m1_waist_chart_sent": true
   },
   "sent": []
 }
