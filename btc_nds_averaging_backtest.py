@@ -134,19 +134,15 @@ def finish(active,candle,reason,gap):
       "max_dd_usd":active["max_dd"],"max_margin_usd":active["max_margin"],
       "margin_call":active["margin_call"],"reason":reason}
 
-def run_one(candles,states,gap):
+def run_one(candles,gap,side):
     balance=START_BALANCE; active=None; trades=[]; peak=START_BALANCE; max_entries=0
     step=gap/100; q=LOT*BTC_PER_LOT
     for c in candles:
-        ts=c["time"]; d=direction_at(states,ts); px=c["close"]
+        ts=c["time"]; px=c["close"]
         if active is None:
-            if d in ("LONG","SHORT"):
-                active={"side":d,"start":ts,"pos":[{"price":px,"qty":q}],"last_add":px,
-                        "max_dd":0.0,"max_margin":px*q/LEVERAGE,"margin_call":False}
+            active={"side":side,"start":ts,"pos":[{"price":px,"qty":q}],"last_add":px,
+                    "max_dd":0.0,"max_margin":px*q/LEVERAGE,"margin_call":False}
             continue
-        side=active["side"]
-        if d in ("LONG","SHORT") and d!=side:
-            t=finish(active,c,"NDS_DIRECTION_REVERSED",gap); trades.append(t); balance+=t["net_usd"]; active=None; continue
         # Adverse levels are processed before profit targets if both are touched in one OHLC candle.
         while True:
             level=active["last_add"]*(1-step if side=="LONG" else 1+step)
@@ -182,7 +178,7 @@ def run_one(candles,states,gap):
                 "age_hours":(candles[-1]["time"]-active["start"])/3600,"margin_call":active["margin_call"]}
     wins=sum(t["net_usd"]>0 for t in trades); n=len(trades)
     durations=[t["hours"] for t in trades]
-    summary={"gap_pct":gap,"closed_baskets":n,"wins":wins,"losses":n-wins,
+    summary={"direction":side,"gap_pct":gap,"closed_baskets":n,"wins":wins,"losses":n-wins,
       "win_rate_pct":round(wins/n*100,2) if n else 0,
       "closed_within_24h_pct":round(sum(t["hours"]<=24 for t in trades)/n*100,2) if n else 0,
       "avg_hours":round(sum(durations)/len(durations),2) if durations else None,
@@ -198,10 +194,12 @@ def main():
     print(f"BTC NDS averaging backtest v{VERSION}; period={DAYS} days; PAPER ONLY")
     h4=fetch("4h",240,start-20*86400,end); m5=fetch("5m",5,start,end)
     if len(h4)<100 or len(m5)<5000: raise RuntimeError(f"Insufficient candles: H4={len(h4)}, M5={len(m5)}")
-    states=h4_states(h4); summaries=[]; trades_all=[]
-    for gap in GAPS:
-        summary,trades=run_one(m5,states,gap); summaries.append(summary); trades_all.extend(trades)
-        print(json.dumps(summary,ensure_ascii=False))
+    summaries=[]; trades_all=[]
+    # No overall direction filter: compare independent LONG-only and SHORT-only runs.
+    for side in ("LONG","SHORT"):
+        for gap in GAPS:
+            summary,trades=run_one(m5,gap,side); summaries.append(summary); trades_all.extend(trades)
+            print(json.dumps(summary,ensure_ascii=False))
     summaries.sort(key=lambda x:(x["win_rate_pct"],x["net_pnl_usd"]),reverse=True)
     with (OUT/"gap_comparison.csv").open("w",newline="",encoding="utf-8") as f:
         w=csv.DictWriter(f,fieldnames=list(summaries[0])); w.writeheader(); w.writerows(summaries)
@@ -215,7 +213,7 @@ def main():
         "assumed_btc_per_lot":BTC_PER_LOT,"assumed_leverage":LEVERAGE},
       "assumptions":{"add_gaps_pct":GAPS,"net_target_pct":NET_TARGET_PCT,
         "estimated_cost_per_side_pct":COST_SIDE_PCT,"max_hold_hours":MAX_HOURS,
-        "direction":"latest confirmed H4 NDS structure; bullish LONG, bearish SHORT",
+        "direction":"No overall trend filter; independent always-LONG and always-SHORT variants.",
         "paper_only":True,"contract_size_and_costs_must_be_verified_with_broker":True},
       "ranked_results":summaries}
     (OUT/"report.json").write_text(json.dumps(report,indent=2,ensure_ascii=False),encoding="utf-8")
@@ -223,7 +221,7 @@ def main():
       f"- Period: {report['data']['first_m5_utc']} to {report['data']['last_m5_utc']}",
       f"- Candles: H4={len(h4)}, M5={len(m5)}",
       "- Account: $100 (10,000 cents); 0.01 lot per entry",
-      "- Direction: latest confirmed H4 NDS main structure",
+      "- Direction: no H4 trend filter; LONG-only and SHORT-only tested independently",
       f"- Basket target: +{NET_TARGET_PCT:.2f}% net on entry notional; maximum holding 24h",
       f"- Modeled transaction cost: {COST_SIDE_PCT:.3f}% per side","",
       "| Gap | Baskets | Wins | Win rate | Within 24h | Avg hours | Net PnL | End balance | Max DD | Max entries | Margin calls |",
@@ -234,7 +232,7 @@ def main():
       "- Kraken Futures PF_XBTUSD is a BTC price proxy, not LiteFinance historical execution data.",
       "- Assumed contract size: 1 BTC per lot (thus 0.01 lot = 0.01 BTC); verify BTCUSD specification in MT5.",
       "- Assumed leverage 1:50 and modeled transaction costs 0.04% per side; actual spread, commission, swaps and margin rules can change results.",
-      "- A basket closes at net-profit target, H4 NDS reversal, estimated margin call, or 24-hour time limit.",
+      "- A basket closes at net-profit target, estimated margin call, or 24-hour time limit; no NDS reversal exit.",
       "- Open basket at data end is reported separately and is not counted as a win.",
       "- OHLC intrabar ambiguity is resolved conservatively: adverse additions before profit target."]
     (OUT/"report.md").write_text("\n".join(lines)+"\n",encoding="utf-8")
