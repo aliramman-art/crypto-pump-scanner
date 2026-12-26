@@ -12,11 +12,11 @@ from matplotlib.patches import FancyArrowPatch
 # Binance public market-data mirror; avoids regional restrictions on api.binance.com.
 BASE = "https://data-api.binance.vision/api/v3/klines"
 SYMBOL = "BTCUSDT"
-INTERVAL_FLAG = "10m"
+INTERVAL_FLAG = "15m"
 INTERVAL_NODES = "1m"
 STATE_FILE = "btc_flag_waist_state.json"
 CHART_DIR = "btc_flag_charts"
-LOOKBACK_10M = 350
+LOOKBACK_FLAG = 350
 LOOKBACK_1M = 500
 PIVOT_LEFT = 2
 PIVOT_RIGHT = 2
@@ -63,17 +63,17 @@ def _rows_to_frame(rows):
 
 
 def fetch_klines(interval, limit):
-    if interval == "10m":
-        # Binance has no native 10m interval. Build exact UTC 10m candles from 1m data.
-        minute_rows = _request_1m_rows(limit * 10 + 20)
+    if interval == "15m":
+        # Binance has no native 10m interval. Build exact UTC 15m candles from 1m data.
+        minute_rows = _request_1m_rows(limit * 15 + 30)
         minute_df = _rows_to_frame(minute_rows)
         indexed = minute_df.set_index("open_time")
-        candles = indexed.resample("10min", label="left", closed="left").agg({
+        candles = indexed.resample("15min", label="left", closed="left").agg({
             "open":"first", "high":"max", "low":"min", "close":"last", "volume":"sum"
         }).dropna(subset=["open","high","low","close"]).reset_index()
         # Keep only fully closed 10m buckets.
         now = pd.Timestamp.now(tz="UTC")
-        candles = candles[candles.open_time + pd.Timedelta(minutes=10) <= now]
+        candles = candles[candles.open_time + pd.Timedelta(minutes=15) <= now]
         return candles.tail(limit).reset_index(drop=True)
 
     rows = _request_1m_rows(limit + 1)
@@ -155,20 +155,20 @@ def draw_chart(df, flag, nodes, stage):
         x=time_x(node["time"])
         if 0<=x<len(view):
             y=node["price"]
-            ax.scatter([x],[y],s=95,color=color,zorder=6,edgecolors="white",linewidths=1)
+            ax.scatter([x],[y],s=180,color=color,zorder=6,edgecolors="white",linewidths=1)
             ax.annotate(label,(x,y),xytext=(0,13 if label!="1" else -22),textcoords="offset points",
-                        ha="center",va="center",fontsize=13,fontweight="bold",color=color,
+                        ha="center",va="center",fontsize=20,fontweight="bold",color=color,
                         bbox=dict(boxstyle="round,pad=.22",fc="#111827",ec=color,alpha=.92))
     for k in ("A","B","C","D"):
         n=flag[k]; x=time_x(n["time"])
         if 0<=x<len(view):
             ax.scatter([x],[n["price"]],s=45,color="#64748b",zorder=4)
-            ax.annotate(k,(x,n["price"]),xytext=(0,8),textcoords="offset points",ha="center",fontsize=8,color="#94a3b8")
+            ax.annotate(k,(x,n["price"]),xytext=(0,8),textcoords="offset points",ha="center",fontsize=14,fontweight="bold",color="#e2e8f0")
     n1={"time":flag["C"]["time"],"price":flag["waist"]}
     mark("1",n1,"#f59e0b")
     for num,node in enumerate(nodes, start=2): mark(str(num),node,"#38bdf8")
     ax.axhline(flag["waist"],color="#f59e0b",linestyle="--",linewidth=1.1,alpha=.85)
-    ax.set_title(f"BTCUSDT | {INTERVAL_FLAG} FLAG + {INTERVAL_NODES} NODES | {flag['direction']} | {stage}",color="white",fontsize=14)
+    ax.set_title(f"BTCUSDT | {INTERVAL_FLAG} FLAG + {INTERVAL_NODES} NODES | {flag['direction']} | {stage}",color="white",fontsize=21,fontweight="bold"
     ax.set_facecolor("#0b1220"); fig.patch.set_facecolor("#0b1220")
     ax.tick_params(colors="#cbd5e1"); ax.grid(alpha=.14,color="#94a3b8")
     ax.set_ylabel("Price (USDT)",color="#cbd5e1")
@@ -211,9 +211,9 @@ def newly_confirmed_nodes(df, flag, existing, hit_time):
 def main():
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT:
         logging.warning("Telegram token/chat ID not configured; scanner will still run and render charts.")
-    f10=fetch_klines(INTERVAL_FLAG,LOOKBACK_10M)
+    f15=fetch_klines(INTERVAL_FLAG,LOOKBACK_FLAG)
     f1=fetch_klines(INTERVAL_NODES,LOOKBACK_1M)
-    flag=find_latest_flag(f10)
+    flag=find_latest_flag(f15)
     if not flag:
         logging.info("No valid BTC flag found.")
         return
@@ -224,10 +224,10 @@ def main():
         active=state["active"]
         save_state(state)
     if not active.get("waist_alerted"):
-        if waist_touched(f10,flag):
-            hit_rows=f10[(f10.open_time > flag["D"]["time"]) & (f10.low <= flag["waist"]*(1+WAIST_TOUCH_TOL))] if flag["direction"]=="BULL" else f10[(f10.open_time > flag["D"]["time"]) & (f10.high >= flag["waist"]*(1-WAIST_TOUCH_TOL))]
+        if waist_touched(f15,flag):
+            hit_rows=f15[(f10.open_time > flag["D"]["time"]) & (f10.low <= flag["waist"]*(1+WAIST_TOUCH_TOL))] if flag["direction"]=="BULL" else f10[(f10.open_time > flag["D"]["time"]) & (f10.high >= flag["waist"]*(1-WAIST_TOUCH_TOL))]
             hit_time=hit_rows.open_time.iloc[0].isoformat() if not hit_rows.empty else datetime.now(timezone.utc).isoformat()
-            path=draw_chart(f10,flag,[], "WAIST_HIT_NODE_1")
+            path=draw_chart(f15,flag,[], "WAIST_HIT_NODE_1")
             if send_photo(path):
                 active["waist_alerted"]=True
                 active["waist_hit_time"]=hit_time
