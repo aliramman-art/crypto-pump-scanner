@@ -172,7 +172,7 @@ def run_one(candles,gap,side,max_adds):
             active["pos"].append({"price":level,"qty":add_qty})
             active["last_add"]=level
             active["max_margin"]=max(active["max_margin"],used_margin+add_margin)
-            max_entries=max(max_entries,len(active["pos]))
+            max_entries=max(max_entries,len(active["pos"]))
             if len(active["pos"])>=100:
                 break
         # Account-wide equity and maintenance-margin stop-out check at the adverse
