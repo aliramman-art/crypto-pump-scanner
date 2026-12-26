@@ -64,14 +64,14 @@ def _rows_to_frame(rows):
 
 def fetch_klines(interval, limit):
     if interval == "15m":
-        # Binance has no native 10m interval. Build exact UTC 15m candles from 1m data.
+        # Build exact UTC 15m candles from Binance 1m data.
         minute_rows = _request_1m_rows(limit * 15 + 30)
         minute_df = _rows_to_frame(minute_rows)
         indexed = minute_df.set_index("open_time")
         candles = indexed.resample("15min", label="left", closed="left").agg({
             "open":"first", "high":"max", "low":"min", "close":"last", "volume":"sum"
         }).dropna(subset=["open","high","low","close"]).reset_index()
-        # Keep only fully closed 10m buckets.
+        # Keep only fully closed 15m buckets.
         now = pd.Timestamp.now(tz="UTC")
         candles = candles[candles.open_time + pd.Timedelta(minutes=15) <= now]
         return candles.tail(limit).reset_index(drop=True)
@@ -225,7 +225,7 @@ def main():
         save_state(state)
     if not active.get("waist_alerted"):
         if waist_touched(f15,flag):
-            hit_rows=f15[(f10.open_time > flag["D"]["time"]) & (f10.low <= flag["waist"]*(1+WAIST_TOUCH_TOL))] if flag["direction"]=="BULL" else f10[(f10.open_time > flag["D"]["time"]) & (f10.high >= flag["waist"]*(1-WAIST_TOUCH_TOL))]
+            hit_rows=f15[(f15.open_time > flag["D"]["time"]) & (f15.low <= flag["waist"]*(1+WAIST_TOUCH_TOL))] if flag["direction"]=="BULL" else f10[(f15.open_time > flag["D"]["time"]) & (f15.high >= flag["waist"]*(1-WAIST_TOUCH_TOL))]
             hit_time=hit_rows.open_time.iloc[0].isoformat() if not hit_rows.empty else datetime.now(timezone.utc).isoformat()
             path=draw_chart(f15,flag,[], "WAIST_HIT_NODE_1")
             if send_photo(path):
