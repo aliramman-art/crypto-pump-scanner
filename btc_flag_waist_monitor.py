@@ -17,7 +17,7 @@ INTERVAL_NODES = "1m"
 STATE_FILE = "btc_flag_waist_state.json"
 CHART_DIR = "btc_flag_charts"
 LOOKBACK_FLAG = 350
-LOOKBACK_1M = 500
+LOOKBACK_1M = 2500
 PIVOT_LEFT = 2
 PIVOT_RIGHT = 2
 LEG_RATIO_MIN = 0.86
@@ -256,6 +256,16 @@ def main():
                 state["active"]=active; save_state(state)
         else:
             logging.info("Valid flag found; waiting for waist retest.")
+        return
+    # Backfill the 1m waist-retest chart for flags whose waist alert was
+    # already recorded by an older version that did not send the 1m image.
+    if not active.get("m1_waist_chart_sent"):
+        hit_time_saved = pd.Timestamp(active.get("waist_hit_time",flag["C"]["time"]))
+        path1=draw_chart(f1,flag,[], "M1_WAIST_HIT_NODE_1", node1_time=hit_time_saved)
+        if send_photo(path1):
+            active["m1_waist_chart_sent"]=True
+            state["active"]=active
+            save_state(state)
         return
     existing=active.get("nodes",[])
     hit_time=pd.Timestamp(active.get("waist_hit_time",flag["C"]["time"]))
