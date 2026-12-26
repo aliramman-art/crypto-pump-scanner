@@ -17,7 +17,16 @@ OUT=Path("btc_nds_averaging_results"); OUT.mkdir(exist_ok=True)
 S=requests.Session(); S.headers.update({"User-Agent":"BTC-NDS-Averaging-Backtest/1.0","Accept":"application/json"})
 
 def epoch(v):
-    x=float(v); return int(x/1000) if x>10_000_000_000 else int(x)
+    if isinstance(v, (int, float)) or str(v).strip().replace(".", "", 1).isdigit():
+        x=float(v)
+        return int(x/1000) if x>10_000_000_000 else int(x)
+    raw=str(v).strip()
+    if raw.endswith("Z"):
+        raw=raw[:-1]+"+00:00"
+    dt=datetime.fromisoformat(raw)
+    if dt.tzinfo is None:
+        dt=dt.replace(tzinfo=timezone.utc)
+    return int(dt.astimezone(timezone.utc).timestamp())
 
 def fetch(interval, minutes, start, end):
     step=minutes*60; cursor=int(start); data={}; pages=0
