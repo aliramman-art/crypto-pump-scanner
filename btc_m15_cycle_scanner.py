@@ -125,24 +125,34 @@ def chart(d, cycles, ps):
         c=cycles[-1]; xx=lambda p:p["i"]-a
         color="#38bdf8" if c["dir"]=="BULLISH" else "#fb7185"
         pts=[]
+        labels=[]
         if "H1" in c and "H2" in c:
             for hook_num,key in ((1,"H1"),(2,"H2")):
-                for j,p in enumerate(c[key]):
-                    label = ("A" if j==0 else f"H{hook_num}.{j}")
-                    pts.append((label,p))
+                hook=c[key]
+                pts.extend(hook)
+                # Put the structure name at its middle pivot, not on every node.
+                labels.append((f"HOOK{hook_num}",hook[len(hook)//2]))
         elif "HOOK1" in c:
-            for j,p in enumerate(c["HOOK1"]):
-                pts.append((f"H1.{j+1}",p))
-        for key,label in (("R1","R1"),("C1","C1"),("R2","R2"),("F1","F1")):
-            if key in c: pts.append((label,c[key]))
-        pts.sort(key=lambda z:z[1]["i"])
+            hook=c["HOOK1"]
+            pts.extend(hook)
+            labels.append(("HOOK1",hook[len(hook)//2]))
+        for key in ("R1","C1","R2","F1"):
+            if key in c:
+                p=c[key]
+                pts.append(p)
+                if key in ("R1","R2"):
+                    labels.append(("RALLY",p))
+        pts.sort(key=lambda p:p["i"])
         if pts:
-            ax.plot([xx(p) for _,p in pts],[p["p"] for _,p in pts],color=color,lw=1.8,zorder=5)
-        for label,p in pts:
-            offset=10 if p["k"]=="L" else -15
+            ax.plot([xx(p) for p in pts],[p["p"] for p in pts],color=color,lw=1.8,zorder=5)
+        for label,p in labels:
+            offset=12 if p["k"]=="L" else -18
             ax.annotate(label,(xx(p),p["p"]),xytext=(0,offset),textcoords="offset points",
-                        ha="center",va="center",fontsize=11,color=color,fontweight="bold",zorder=8)
-        stage = "TWO HOOKS + FOLLOW-THROUGH" if "H2" in c else "FIRST HOOK DEVELOPING"
+                        ha="center",va="center",fontsize=13,color=color,fontweight="bold",
+                        bbox=dict(boxstyle="round,pad=0.25",fc="#0b1220",ec=color,alpha=.9),zorder=8)
+        stage = ("HOOK1 + HOOK2 + RALLY" if "H2" in c and "R1" in c
+                 else "TWO HOOKS CONFIRMED" if "H2" in c
+                 else "HOOK1 DEVELOPING")
         ax.set_title(f"BTCUSDT | M15 | {c['dir']} | {stage}",color="white",fontsize=16,fontweight="bold")
     else:
         ax.set_title("BTCUSDT | M15 | NO CONFIRMED HOOK",color="white",fontsize=17,fontweight="bold")
