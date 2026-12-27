@@ -242,13 +242,13 @@ def main():
         return
     pairs_count = sum(len(run) for run in runs)
     if runs:
-        caption = (f"BTCUSDT H4 | {len(drawn)} flags in {len(runs)} equal-size consecutive run(s)\\n"
+        caption = (f"BTCUSDT H4 | {len(drawn)} flags in {len(runs)} equal-size consecutive run(s)\n"
                    f"Leg2/Leg1: {LEG_RATIO_MIN:.2f}-{LEG_RATIO_MAX:.2f} | "
-                   f"A-D size ratio: {FLAG_SIZE_RATIO_MIN:.2f}-{FLAG_SIZE_RATIO_MAX:.2f}\\n"
+                   f"A-D size ratio: {FLAG_SIZE_RATIO_MIN:.2f}-{FLAG_SIZE_RATIO_MAX:.2f}\n"
                    f"Matching adjacent pairs: {pairs_count}")
     else:
-        caption = (f"BTCUSDT H4 | All {len(drawn)} valid flags (different colors)\\n"
-                   "No consecutive non-overlapping equal-size pair found.\\n"
+        caption = (f"BTCUSDT H4 | All {len(drawn)} valid flags (different colors)\n"
+                   "No consecutive non-overlapping equal-size pair found.\n"
                    f"Each flag: Leg2/Leg1 {LEG_RATIO_MIN:.2f}-{LEG_RATIO_MAX:.2f}; "
                    f"minimum A-D size {MIN_FLAG_SIZE_PCT:.2f}%")
     if send_photo(path, caption):
