@@ -17,14 +17,15 @@ TOKEN=os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN")
 CHAT=os.getenv("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_CHAT")
 logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
 
-def candles():
-    r=requests.get(API,params={"symbol":SYMBOL,"interval":INTERVAL,"limit":LIMIT},timeout=30)
+def candles(interval=INTERVAL):
+    r=requests.get(API,params={"symbol":SYMBOL,"interval":interval,"limit":LIMIT},timeout=30)
     r.raise_for_status()
     cols=["ms","open","high","low","close","volume","close_ms","qv","trades","tb","tq","x"]
     d=pd.DataFrame(r.json(),columns=cols)
     for c in ["open","high","low","close","volume"]: d[c]=pd.to_numeric(d[c],errors="coerce")
     d["time"]=pd.to_datetime(d.ms,unit="ms",utc=True)
-    d=d[d.time+pd.Timedelta(minutes=15)<=pd.Timestamp.now(tz="UTC")]
+    minutes={"15m":15,"1h":60,"4h":240}[interval]
+    d=d[d.time+pd.Timedelta(minutes=minutes)<=pd.Timestamp.now(tz="UTC")]
     return d.dropna().reset_index(drop=True)
 
 def pivots(d):
@@ -174,22 +175,56 @@ def send(path,caption):
     r.raise_for_status(); return True
 
 def main():
-    d=candles()
-    if len(d)<100: raise RuntimeError(f"Not enough closed M15 candles: {len(d)}")
-    cycles,ps=detect(d)
-    logging.info("Closed M15 candles=%d pivots=%d latest developing structures=%d",len(d),len(ps),len(cycles))
-    path=chart(d,cycles,ps)
-    sig=hashlib.sha256("|".join(f'{c["dir"]}:{c["start"]}:{c["end"]}' for c in cycles).encode()).hexdigest()
+    # Top-down hierarchy: H4 defines the parent cycle; M15 is inspected
+    # only inside that parent window. A child pattern without a parent is ignored.
+    h4=candles("4h")
+    if len(h4)<100: raise RuntimeError(f"Not enough closed H4 candles: {len(h4)}")
+    parents,h4p=detect(h4)
+    if not parents:
+        logging.info("No H4 parent structure; M15 scan intentionally skipped.")
+        return
+    parent=parents[-1]
+    parent_start=h4.time.iloc[parent["start"]]
+    parent_end=h4.time.iloc[parent["end"]]
+    m15=candles("15m")
+    if len(m15)<100: raise RuntimeError(f"Not enough closed M15 candles: {len(m15)}")
+    # Keep only M15 bars belonging to the active H4 parent structure.
+    mask=(m15.time>=parent_start) & (m15.time<=pd.Timestamp.now(tz="UTC"))
+    child=m15.loc[mask].copy().reset_index(drop=True)
+    if len(child)<20:
+        logging.info("H4 parent exists, but too few M15 candles are available inside it.")
+        return
+    child_cycles,child_pivots=detect(child)
+    if child_cycles:
+        offset=int(m15.index[m15.time>=parent_start][0])
+        for cyc in child_cycles:
+            cyc["start"]+=offset; cyc["end"]+=offset
+            for key in ("H1","H2","HOOK1"):
+                if key in cyc:
+                    for p in cyc[key]: p["i"]+=offset
+            for key in ("R1","C1","R2","F1"):
+                if key in cyc: cyc[key]["i"]+=offset
+    logging.info("H4 parent=%s %s..%s | M15 candles in parent=%d | child stages=%d",
+                 parent["dir"],parent_start,parent_end,len(child),len(child_cycles))
+    # If no child-stage prefix exists yet, still render the parent window's M15 candles
+    # without inventing a lower-timeframe stage.
+    cycles=child_cycles
+    ps=pivots(m15)
+    path=chart(m15,cycles,ps)
+    child_sig="NONE" if not cycles else "|".join(f'{x["dir"]}:{x["start"]}:{x["end"]}' for x in cycles)
+    sig=hashlib.sha256(f'H4:{parent["dir"]}:{parent["start"]}:{parent["end"]}|M15:{child_sig}'.encode()).hexdigest()
     try:
         with open(STATE,"r") as f: state=json.load(f)
     except Exception: state={}
-    if state.get("sig")==sig and cycles:
-        logging.info("No new confirmed cycle; duplicate notification skipped."); return
-    caption=(f"BTCUSDT M15 | latest developing structure: {len(cycles)}\n"
-             "Only confirmed pivots are labeled; unfinished structures are shown up to their latest formed point.")
+    if state.get("sig")==sig:
+        logging.info("No new hierarchical structure; duplicate notification skipped."); return
+    stage="No confirmed M15 stage yet" if not cycles else "M15 stage shown inside H4 parent"
+    caption=(f"BTCUSDT | H4 PARENT: {parent['dir']} | M15: {stage}\n"
+             f"Parent window starts {parent_start:%Y-%m-%d %H:%M} UTC. "
+             "Lower-timeframe labels are evaluated only within the higher-timeframe parent.")
     sent=send(path,caption)
     if sent:
         with open(STATE,"w") as f: json.dump({"sig":sig,"sent_at":datetime.now(timezone.utc).isoformat()},f,indent=2)
-    logging.info("Chart created: %s | telegram_sent=%s",path,sent)
+    logging.info("Hierarchical chart created: %s | telegram_sent=%s",path,sent)
 
 if __name__=="__main__": main()
