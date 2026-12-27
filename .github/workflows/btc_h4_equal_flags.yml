@@ -1,0 +1,36 @@
+name: BTC H4 Consecutive Equal Flags
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "btc_h4_equal_flags.py"
+      - ".github/workflows/btc_h4_equal_flags.yml"
+permissions:
+  contents: write
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: pip install requests pandas matplotlib
+      - name: Scan H4 flags and create chart
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python btc_h4_equal_flags.py
+      - name: Persist chart and scan state
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add btc_h4_equal_flags_state.json h4_equal_flags_charts/ || true
+          git diff --cached --quiet || git commit -m "Update BTC H4 equal flag chart"
+          git push
