@@ -1,0 +1,37 @@
+name: BTC M15 Cycle Structure Scanner
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "btc_m15_cycle_scanner.py"
+      - ".github/workflows/btc_m15_cycle_scanner.yml"
+permissions:
+  contents: write
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: pip install requests pandas matplotlib
+      - name: Scan BTC M15 cycle and create chart
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python btc_m15_cycle_scanner.py
+      - name: Persist chart and state
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A -- btc_m15_cycle_charts/ || true
+          if [ -f btc_m15_cycle_state.json ]; then git add btc_m15_cycle_state.json; fi
+          git diff --cached --quiet || git commit -m "Update BTC M15 cycle scan chart"
+          git push
