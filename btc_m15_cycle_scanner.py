@@ -24,7 +24,7 @@ def candles(interval=INTERVAL):
     d=pd.DataFrame(r.json(),columns=cols)
     for c in ["open","high","low","close","volume"]: d[c]=pd.to_numeric(d[c],errors="coerce")
     d["time"]=pd.to_datetime(d.ms,unit="ms",utc=True)
-    minutes={"15m":15,"1h":60,"4h":240}[interval]
+    minutes={"15m":15,"1h":60,"4h":240,"1w":10080}[interval]
     d=d[d.time+pd.Timedelta(minutes=minutes)<=pd.Timestamp.now(tz="UTC")]
     return d.dropna().reset_index(drop=True)
 
@@ -175,56 +175,73 @@ def send(path,caption):
     r.raise_for_status(); return True
 
 def main():
-    # Top-down hierarchy: H4 defines the parent cycle; M15 is inspected
-    # only inside that parent window. A child pattern without a parent is ignored.
-    h4=candles("4h")
-    if len(h4)<100: raise RuntimeError(f"Not enough closed H4 candles: {len(h4)}")
-    parents,h4p=detect(h4)
-    if not parents:
-        logging.info("No H4 parent structure; M15 scan intentionally skipped.")
+    # Three-level top-down hierarchy: W1 parent -> H4 child -> M15 stage.
+    w1=candles("1w")
+    if len(w1)<30: raise RuntimeError(f"Not enough closed W1 candles: {len(w1)}")
+    weekly_parents,w1p=detect(w1)
+    if not weekly_parents:
+        logging.info("No W1 parent structure; H4 and M15 scans intentionally skipped.")
         return
-    parent=parents[-1]
-    parent_start=h4.time.iloc[parent["start"]]
-    parent_end=h4.time.iloc[parent["end"]]
-    m15=candles("15m")
-    if len(m15)<100: raise RuntimeError(f"Not enough closed M15 candles: {len(m15)}")
-    # Keep only M15 bars belonging to the active H4 parent structure.
-    mask=(m15.time>=parent_start) & (m15.time<=pd.Timestamp.now(tz="UTC"))
-    child=m15.loc[mask].copy().reset_index(drop=True)
-    if len(child)<20:
-        logging.info("H4 parent exists, but too few M15 candles are available inside it.")
+    weekly=weekly_parents[-1]
+    weekly_start=w1.time.iloc[weekly["start"]]
+    weekly_end=w1.time.iloc[weekly["end"]]
+
+    h4_all=candles("4h")
+    if len(h4_all)<100: raise RuntimeError(f"Not enough closed H4 candles: {len(h4_all)}")
+    # H4 is evaluated only inside the active weekly parent.
+    h4_mask=(h4_all.time>=weekly_start) & (h4_all.time<=pd.Timestamp.now(tz="UTC"))
+    h4=h4_all.loc[h4_mask].copy().reset_index(drop=True)
+    if len(h4)<20:
+        logging.info("W1 parent exists, but too few H4 candles are available inside it.")
         return
-    child_cycles,child_pivots=detect(child)
-    if child_cycles:
-        offset=int(m15.index[m15.time>=parent_start][0])
-        for cyc in child_cycles:
-            cyc["start"]+=offset; cyc["end"]+=offset
-            for key in ("H1","H2","HOOK1"):
-                if key in cyc:
-                    for p in cyc[key]: p["i"]+=offset
-            for key in ("R1","C1","R2","F1"):
-                if key in cyc: cyc[key]["i"]+=offset
-    logging.info("H4 parent=%s %s..%s | M15 candles in parent=%d | child stages=%d",
-                 parent["dir"],parent_start,parent_end,len(child),len(child_cycles))
-    # If no child-stage prefix exists yet, still render the parent window's M15 candles
-    # without inventing a lower-timeframe stage.
-    cycles=child_cycles
-    ps=pivots(m15)
-    path=chart(m15,cycles,ps)
-    child_sig="NONE" if not cycles else "|".join(f'{x["dir"]}:{x["start"]}:{x["end"]}' for x in cycles)
-    sig=hashlib.sha256(f'H4:{parent["dir"]}:{parent["start"]}:{parent["end"]}|M15:{child_sig}'.encode()).hexdigest()
+    h4_cycles,h4p=detect(h4)
+    if not h4_cycles:
+        logging.info("W1 parent=%s %s..%s; no H4 child yet; M15 scan skipped.",
+                     weekly["dir"],weekly_start,weekly_end)
+        return
+    h4_parent=h4_cycles[-1]
+    h4_parent_start=h4.time.iloc[h4_parent["start"]]
+    h4_parent_end=h4.time.iloc[h4_parent["end"]]
+
+    m15_all=candles("15m")
+    if len(m15_all)<100: raise RuntimeError(f"Not enough closed M15 candles: {len(m15_all)}")
+    # M15 is evaluated only inside the active H4 child, itself inside W1.
+    m15_mask=(m15_all.time>=h4_parent_start) & (m15_all.time<=pd.Timestamp.now(tz="UTC"))
+    m15=m15_all.loc[m15_mask].copy().reset_index(drop=True)
+    if len(m15)<20:
+        logging.info("H4 child exists, but too few M15 candles are available inside it.")
+        return
+    cycles,child_pivots=detect(m15)
+
+    logging.info("W1 parent=%s %s..%s | H4 child=%s %s..%s | M15 stages=%d",
+                 weekly["dir"],weekly_start,weekly_end,
+                 h4_parent["dir"],h4_parent_start,h4_parent_end,len(cycles))
+
+    # Render the M15 child stage only; no lower-timeframe pattern is invented.
+    path=chart(m15,cycles,child_pivots)
+    child_sig="NONE" if not cycles else "|".join(
+        f'{x["dir"]}:{x["start"]}:{x["end"]}' for x in cycles)
+    sig=hashlib.sha256(
+        f'W1:{weekly["dir"]}:{weekly["start"]}:{weekly["end"]}|'
+        f'H4:{h4_parent["dir"]}:{h4_parent["start"]}:{h4_parent["end"]}|'
+        f'M15:{child_sig}'.encode()).hexdigest()
     try:
         with open(STATE,"r") as f: state=json.load(f)
     except Exception: state={}
     if state.get("sig")==sig:
-        logging.info("No new hierarchical structure; duplicate notification skipped."); return
-    stage="No confirmed M15 stage yet" if not cycles else "M15 stage shown inside H4 parent"
-    caption=(f"BTCUSDT | H4 PARENT: {parent['dir']} | M15: {stage}\n"
-             f"Parent window starts {parent_start:%Y-%m-%d %H:%M} UTC. "
-             "Lower-timeframe labels are evaluated only within the higher-timeframe parent.")
+        logging.info("No new three-level structure; duplicate notification skipped.")
+        return
+
+    stage="No confirmed M15 stage yet" if not cycles else "M15 stage shown inside H4 child"
+    caption=(f"BTCUSDT | W1 PARENT: {weekly['dir']} | "
+             f"H4 CHILD: {h4_parent['dir']} | M15: {stage}\n"
+             f"W1 starts {weekly_start:%Y-%m-%d} UTC; "
+             f"H4 starts {h4_parent_start:%Y-%m-%d %H:%M} UTC. "
+             "Each lower timeframe is checked only inside its higher-timeframe parent.")
     sent=send(path,caption)
     if sent:
-        with open(STATE,"w") as f: json.dump({"sig":sig,"sent_at":datetime.now(timezone.utc).isoformat()},f,indent=2)
-    logging.info("Hierarchical chart created: %s | telegram_sent=%s",path,sent)
+        with open(STATE,"w") as f:
+            json.dump({"sig":sig,"sent_at":datetime.now(timezone.utc).isoformat()},f,indent=2)
+    logging.info("Three-level chart created: %s | telegram_sent=%s",path,sent)
 
 if __name__=="__main__": main()
