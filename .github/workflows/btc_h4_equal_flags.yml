@@ -31,6 +31,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add btc_h4_equal_flags_state.json h4_equal_flags_charts/ || true
+          git add -A -- h4_equal_flags_charts/ || true
+          if [ -f btc_h4_equal_flags_state.json ]; then git add btc_h4_equal_flags_state.json; fi
           git diff --cached --quiet || git commit -m "Update BTC H4 equal flag chart"
           git push
