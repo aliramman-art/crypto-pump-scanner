@@ -34,4 +34,5 @@ jobs:
           git add -A -- btc_m15_cycle_charts/ || true
           if [ -f btc_m15_cycle_state.json ]; then git add btc_m15_cycle_state.json; fi
           git diff --cached --quiet || git commit -m "Update BTC M15 cycle scan chart"
+          git pull --rebase origin main
           git push
