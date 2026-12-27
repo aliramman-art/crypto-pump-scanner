@@ -43,49 +43,74 @@ def pivots(d):
         else: out.append(p)
     return out
 
-def detect(d):
-    ps=pivots(d); candidates=[]
-    # Keep the latest valid prefix, even when the cycle has not reached its final
-    # breakout yet. This lets the chart stop exactly at the last confirmed pivot.
-    for j in range(len(ps)):
-        q=ps[j:j+7]
-        if len(q)>=3 and [x["k"] for x in q[:3]]==["L","H","L"]:
-            r,h1,l1=q[:3]
-            if not (r["p"]<l1["p"]<h1["p"]): continue
-            c={"dir":"BULLISH","R":r,"H1":h1,"L1":l1}
-            if len(q)>=5 and [x["k"] for x in q[:5]]==["L","H","L","H","L"]:
-                h2,l2=q[3:5]
-                if h2["p"]>h1["p"] and l2["p"]>l1["p"]:
-                    c.update({"H2":h2,"L2":l2})
-                    if len(q)>=6 and q[5]["k"]=="H" and q[5]["p"]>h2["p"]:
-                        c["F"]=q[5]
-                        if len(q)>=7 and q[6]["k"]=="L" and q[6]["p"]<l2["p"]:
-                            c["X"]=q[6]
-            c["start"]=r["i"]; c["end"]=max(v["i"] for v in c.values() if isinstance(v,dict) and "i" in v)
-            candidates.append(c)
-        if len(q)>=3 and [x["k"] for x in q[:3]]==["H","L","H"]:
-            r,l1,h1=q[:3]
-            if not (r["p"]>h1["p"]>l1["p"]): continue
-            c={"dir":"BEARISH","R":r,"H1":h1,"L1":l1}
-            if len(q)>=5 and [x["k"] for x in q[:5]]==["H","L","H","L","H"]:
-                l2,h2=q[3:5]
-                if l2["p"]<l1["p"] and h2["p"]<h1["p"]:
-                    c.update({"L2":l2,"H2":h2})
-                    if len(q)>=6 and q[5]["k"]=="L" and q[5]["p"]<l2["p"]:
-                        c["F"]=q[5]
-                        if len(q)>=7 and q[6]["k"]=="H" and q[6]["p"]>h2["p"]:
-                            c["X"]=q[6]
-            c["start"]=r["i"]; c["end"]=max(v["i"] for v in c.values() if isinstance(v,dict) and "i" in v)
-            candidates.append(c)
-    # Display only the most recent coherent developing/complete structure.
-    candidates.sort(key=lambda c:(c["end"],c["start"]))
-    return (candidates[-1:] if candidates else []),ps
+def hook_ok(q, direction):
+    """A completed hook is a seven-pivot expanding arc with a deep final return."""
+    if len(q) != 7:
+        return False
+    kinds = [p["k"] for p in q]
+    if direction == "BULLISH":
+        if kinds != ["L","H","L","H","L","H","L"]:
+            return False
+        peaks = [q[1]["p"], q[3]["p"], q[5]["p"]]
+        troughs = [q[2]["p"], q[4]["p"], q[6]["p"]]
+        if not (peaks[0] < peaks[1] < peaks[2] and troughs[0] > troughs[1] > troughs[2]):
+            return False
+        retrace = (peaks[2] - troughs[2]) / (peaks[2] - q[0]["p"])
+    else:
+        if kinds != ["H","L","H","L","H","L","H"]:
+            return False
+        troughs = [q[1]["p"], q[3]["p"], q[5]["p"]]
+        peaks = [q[2]["p"], q[4]["p"], q[6]["p"]]
+        if not (troughs[0] > troughs[1] > troughs[2] and peaks[0] < peaks[1] < peaks[2]):
+            return False
+        retrace = (q[6]["p"] - q[5]["p"]) / (q[0]["p"] - q[5]["p"])
+    return 0.839 <= retrace <= 0.889
 
-def chart(d,cycles,ps):
+def detect(d):
+    ps = pivots(d)
+    found = []
+    # Two consecutive completed hooks share their joining pivot.
+    for direction, first_kind in (("BULLISH","L"),("BEARISH","H")):
+        for i in range(len(ps) - 12):
+            h1 = ps[i:i+7]
+            h2 = ps[i+6:i+13]
+            if not (hook_ok(h1,direction) and hook_ok(h2,direction)):
+                continue
+            c = {"dir":direction, "H1":h1, "H2":h2, "start":h1[0]["i"], "end":h2[-1]["i"]}
+            # After the two hooks, label only pivots that have actually confirmed:
+            # bullish: Rally 1 (high), correction (low), Rally 2 (high), F1 (low)
+            # bearish: Rally 1 (low), correction (high), Rally 2 (low), F1 (high)
+            tail = ps[i+13:]
+            expected = (["H","L","H","L"] if direction=="BULLISH" else ["L","H","L","H"])
+            names = ["R1","C1","R2","F1"]
+            last_price = h2[-1]["p"]
+            for p, k, name in zip(tail, expected, names):
+                if p["k"] != k:
+                    break
+                c[name] = p
+                c["end"] = p["i"]
+            found.append(c)
+    # If two complete hooks are not yet present, keep the latest confirmed
+    # partial hook prefix visible rather than inventing the future stages.
+    if not found:
+        for direction in ("BULLISH","BEARISH"):
+            kinds = ["L","H","L","H","L","H","L"] if direction=="BULLISH" else ["H","L","H","L","H","L","H"]
+            for i in range(len(ps)):
+                q = ps[i:i+7]
+                n = 0
+                for p, k in zip(q, kinds):
+                    if p["k"] != k: break
+                    n += 1
+                if n >= 3:
+                    c={"dir":direction,"start":q[0]["i"],"end":q[n-1]["i"],"HOOK1":q[:n]}
+                    found.append(c)
+    found.sort(key=lambda c:(c["end"],c["start"]))
+    return (found[-1:] if found else []), ps
+
+def chart(d, cycles, ps):
     os.makedirs(OUT,exist_ok=True)
     if cycles:
-        c=cycles[-1]
-        a=max(0,c["start"]-18); b=min(len(d),max(c["end"]+18,len(d)))
+        c=cycles[-1]; a=max(0,c["start"]-24); b=len(d)
     else:
         a=max(0,len(d)-180); b=len(d)
     v=d.iloc[a:b].reset_index(drop=True)
@@ -97,23 +122,30 @@ def chart(d,cycles,ps):
         bot=min(row.open,row.close); ht=max(abs(row.close-row.open),row.close*.000025)
         ax.add_patch(Rectangle((i-.31,bot),.62,ht,facecolor=col,edgecolor=col,lw=.3,zorder=2))
     if cycles:
-        c=cycles[-1]
-        xx=lambda p:p["i"]-a
-        # Connect only pivots that have actually formed; no projected/future points.
-        ordered=[("R","R"),("H1","1"),("L1","2"),("H2","1"),("L2","2"),("F","F"),("X","3")]
-        pts=[(label,c[key]) for key,label in ordered if key in c]
+        c=cycles[-1]; xx=lambda p:p["i"]-a
         color="#38bdf8" if c["dir"]=="BULLISH" else "#fb7185"
-        ax.plot([xx(p) for _,p in pts],[p["p"] for _,p in pts],color=color,lw=2.0,zorder=5)
+        pts=[]
+        if "H1" in c and "H2" in c:
+            for hook_num,key in ((1,"H1"),(2,"H2")):
+                for j,p in enumerate(c[key]):
+                    label = ("A" if j==0 else f"H{hook_num}.{j}")
+                    pts.append((label,p))
+        elif "HOOK1" in c:
+            for j,p in enumerate(c["HOOK1"]):
+                pts.append((f"H1.{j+1}",p))
+        for key,label in (("R1","R1"),("C1","C1"),("R2","R2"),("F1","F1")):
+            if key in c: pts.append((label,c[key]))
+        pts.sort(key=lambda z:z[1]["i"])
+        if pts:
+            ax.plot([xx(p) for _,p in pts],[p["p"] for _,p in pts],color=color,lw=1.8,zorder=5)
         for label,p in pts:
-            # Label only: no prices, boxes, cycle captions or target lines.
             offset=10 if p["k"]=="L" else -15
             ax.annotate(label,(xx(p),p["p"]),xytext=(0,offset),textcoords="offset points",
-                        ha="center",va="center",fontsize=13,color=color,fontweight="bold",zorder=8)
-        ax.set_title(f"BTCUSDT | M15 | {c['dir']} | DEVELOPING STRUCTURE",
-                     color="white",fontsize=17,fontweight="bold")
+                        ha="center",va="center",fontsize=11,color=color,fontweight="bold",zorder=8)
+        stage = "TWO HOOKS + FOLLOW-THROUGH" if "H2" in c else "FIRST HOOK DEVELOPING"
+        ax.set_title(f"BTCUSDT | M15 | {c['dir']} | {stage}",color="white",fontsize=16,fontweight="bold")
     else:
-        ax.set_title("BTCUSDT | M15 | NO STRUCTURE CONFIRMED YET",
-                     color="white",fontsize=17,fontweight="bold")
+        ax.set_title("BTCUSDT | M15 | NO CONFIRMED HOOK",color="white",fontsize=17,fontweight="bold")
     ticks=list(range(0,len(v),max(1,len(v)//12)))
     ax.set_xticks(ticks); ax.set_xticklabels([v.time.iloc[t].strftime("%m-%d %H:%M") for t in ticks],
         rotation=25,ha="right",color="#cbd5e1")
