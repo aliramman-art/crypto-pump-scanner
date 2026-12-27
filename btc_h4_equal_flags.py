@@ -136,14 +136,15 @@ def find_equal_consecutive_runs(flags):
     return runs
 
 
-def draw_chart(df, runs):
+def draw_chart(df, runs, flags_override=None):
     os.makedirs(CHART_DIR, exist_ok=True)
-    all_flags = []
-    for run in runs:
-        for first, second, _ in run:
-            for f in (first, second):
-                if not any(x["id"] == f["id"] for x in all_flags):
-                    all_flags.append(f)
+    all_flags = list(flags_override) if flags_override is not None else []
+    if flags_override is None:
+        for run in runs:
+            for first, second, _ in run:
+                for f in (first, second):
+                    if not any(x["id"] == f["id"] for x in all_flags):
+                        all_flags.append(f)
     start_i = max(0, min(f["A"]["i"] for f in all_flags) - 12)
     end_i = min(len(df), max(f["D"]["i"] for f in all_flags) + 18)
     view = df.iloc[start_i:end_i].reset_index(drop=True)
@@ -219,10 +220,14 @@ def main():
     runs = find_equal_consecutive_runs(flags)
     logging.info("Closed H4 candles=%d valid flags=%d matching runs=%d",
                  len(df), len(flags), len(runs))
-    if not runs:
-        logging.info("No consecutive non-overlapping flags with matching A-D size.")
+    if not flags:
+        logging.info("No valid H4 flags found; nothing to chart.")
         return
-    path, drawn = draw_chart(df, runs)
+    if not runs:
+        logging.info("No matching consecutive pairs; creating a chart of all %d valid flags.", len(flags))
+        path, drawn = draw_chart(df, [], flags_override=flags)
+    else:
+        path, drawn = draw_chart(df, runs)
     signature_data = "|".join(
         f'{f["id"]}:{f["size"]:.8f}' for f in drawn
     )
@@ -236,10 +241,16 @@ def main():
         logging.info("Same chart signature already sent; skipping duplicate Telegram alert.")
         return
     pairs_count = sum(len(run) for run in runs)
-    caption = (f"BTCUSDT H4 | {len(drawn)} flags in {len(runs)} equal-size consecutive run(s)\n"
-               f"Leg2/Leg1: {LEG_RATIO_MIN:.2f}-{LEG_RATIO_MAX:.2f} | "
-               f"A-D size ratio: {FLAG_SIZE_RATIO_MIN:.2f}-{FLAG_SIZE_RATIO_MAX:.2f}\n"
-               f"Matching adjacent pairs: {pairs_count}")
+    if runs:
+        caption = (f"BTCUSDT H4 | {len(drawn)} flags in {len(runs)} equal-size consecutive run(s)\\n"
+                   f"Leg2/Leg1: {LEG_RATIO_MIN:.2f}-{LEG_RATIO_MAX:.2f} | "
+                   f"A-D size ratio: {FLAG_SIZE_RATIO_MIN:.2f}-{FLAG_SIZE_RATIO_MAX:.2f}\\n"
+                   f"Matching adjacent pairs: {pairs_count}")
+    else:
+        caption = (f"BTCUSDT H4 | All {len(drawn)} valid flags (different colors)\\n"
+                   "No consecutive non-overlapping equal-size pair found.\\n"
+                   f"Each flag: Leg2/Leg1 {LEG_RATIO_MIN:.2f}-{LEG_RATIO_MAX:.2f}; "
+                   f"minimum A-D size {MIN_FLAG_SIZE_PCT:.2f}%")
     if send_photo(path, caption):
         with open(STATE_FILE, "w", encoding="utf-8") as f:
             json.dump({"last_signature": signature,
