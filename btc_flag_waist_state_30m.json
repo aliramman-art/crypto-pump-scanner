@@ -4,7 +4,8 @@
     "direction": "BULL",
     "nodes": [],
     "flag_alerted": true,
-    "waist_alerted": false
+    "waist_alerted": true,
+    "waist_hit_time": "2026-12-27T23:00:00+00:00"
   },
   "sent": []
 }
