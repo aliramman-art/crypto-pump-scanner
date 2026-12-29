@@ -1,0 +1,44 @@
+name: GOLD Multi-Period Charts
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gold-multi-period-charts
+  cancel-in-progress: true
+
+jobs:
+  charts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install chart dependencies
+        run: pip install requests pandas matplotlib
+
+      - name: Build and send GOLD charts
+        env:
+          TELEGRAM_BOT_TOKEN: \${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: \${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python gold_multi_period_charts.py
+
+      - name: Save chart images as workflow artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gold-multi-period-charts
+          path: gold_multi_period_charts/*.png
+          if-no-files-found: warn
+          retention-days: 7
