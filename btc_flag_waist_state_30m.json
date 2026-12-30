@@ -1,18 +1,11 @@
 {
   "active": {
-    "id": "BEAR_1798563600_1798570800",
+    "id": "BEAR_1798630200_1798635600",
     "direction": "BEAR",
-    "nodes": [
-      {
-        "i": 584,
-        "kind": "H",
-        "price": 48451.93,
-        "time": "2026-12-30T02:30:00+00:00"
-      }
-    ],
+    "nodes": [],
     "flag_alerted": true,
     "waist_alerted": true,
-    "waist_hit_time": "2026-12-30T01:30:00+00:00"
+    "waist_hit_time": "2026-12-30T14:00:00+00:00"
   },
   "sent": []
 }
