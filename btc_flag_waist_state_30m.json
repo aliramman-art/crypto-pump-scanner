@@ -4,7 +4,8 @@
     "direction": "BEAR",
     "nodes": [],
     "flag_alerted": true,
-    "waist_alerted": false
+    "waist_alerted": true,
+    "waist_hit_time": "2026-12-30T01:30:00+00:00"
   },
   "sent": []
 }
