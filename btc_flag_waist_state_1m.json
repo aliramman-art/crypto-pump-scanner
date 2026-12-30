@@ -2,7 +2,20 @@
   "active": {
     "id": "BULL_1798641960_1798642620",
     "direction": "BULL",
-    "nodes": [],
+    "nodes": [
+      {
+        "i": 2029,
+        "kind": "L",
+        "price": 48697.84,
+        "time": "2026-12-30T15:35:00+00:00"
+      },
+      {
+        "i": 2031,
+        "kind": "L",
+        "price": 48660.74,
+        "time": "2026-12-30T15:37:00+00:00"
+      }
+    ],
     "flag_alerted": true,
     "waist_alerted": true,
     "waist_hit_time": "2026-12-30T15:15:00+00:00"
