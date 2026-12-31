@@ -1,0 +1,41 @@
+name: GOLD Ichimoku Chikou M1 Backtest
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "20 0 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gold-ichimoku-chikou-backtest
+  cancel-in-progress: true
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests pandas matplotlib
+
+      - name: Run 30-day GOLD M1 backtest
+        run: python gold_ichimoku_chikou_backtest.py
+
+      - name: Upload backtest results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gold-ichimoku-chikou-m1-30d
+          path: gold_ichimoku_chikou_backtest/
+          if-no-files-found: warn
+          retention-days: 30
