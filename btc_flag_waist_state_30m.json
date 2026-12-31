@@ -1,11 +1,10 @@
 {
   "active": {
-    "id": "BEAR_1798630200_1798635600",
+    "id": "BEAR_1798702200_1798707600",
     "direction": "BEAR",
     "nodes": [],
     "flag_alerted": true,
-    "waist_alerted": true,
-    "waist_hit_time": "2026-12-30T14:00:00+00:00"
+    "waist_alerted": false
   },
   "sent": []
 }
