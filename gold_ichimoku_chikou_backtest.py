@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -134,6 +133,7 @@ def build_signals(df: pd.DataFrame) -> list[dict]:
     cross_idx = None
     cross_price = None
     a_price = None
+    a_idx = None
     first_retest_idx = None
     break_idx = None
     b_price = None
@@ -165,6 +165,7 @@ def build_signals(df: pd.DataFrame) -> list[dict]:
             # Tenkan/Kijun cross candle, not merely below current market price.
             if float(row["close"]) < cross_price:
                 a_price = float(row["close"])
+                a_idx = i
                 state = "WAIT_FIRST_RETEST"
             continue
 
@@ -200,8 +201,7 @@ def build_signals(df: pd.DataFrame) -> list[dict]:
                     reward = entry - target
                     trades.append({
                         "cross_time": df.at[cross_idx, "time"].isoformat(),
-                        "a_time": df.at[cross_idx + (0 if cross_idx is None else 0), "time"].isoformat()
-                            if cross_idx < len(df) else "",
+                        "a_time": df.at[a_idx, "time"].isoformat(),
                         "entry_time": row["time"].isoformat(),
                         "entry_index": i,
                         "cross_price": cross_price,
@@ -250,7 +250,7 @@ def build_signals(df: pd.DataFrame) -> list[dict]:
                 })
                 state = "WAIT_CROSS"
                 cross_idx = None
-                cross_price = a_price = None
+                cross_price = a_price = a_idx = None
                 first_retest_idx = break_idx = b_idx = None
                 b_price = None
                 swing_highs = []
